@@ -4,8 +4,8 @@
   "default_branch": "dranik",
   "upstream_mirror_branch": "main",
   "synchronization": "manual_on_request",
-  "upstream_main_commit": "27cfef54e50dacfba2ce49d7e2e5095ed936fe33",
-  "updated_on": "2026-11-24",
+  "upstream_main_commit": "134cbf02e02742cce08ad52cdd221fef579186b8",
+  "updated_on": "2026-11-30",
   "feature_branch_policy": {
     "base": "upstream/main",
     "integration_branch": "dranik",
@@ -20,7 +20,7 @@
       "upstream_pr": "https://github.com/agentgateway/agentgateway/pull/4349",
       "upstream_status": "open",
       "integrated_into_dranik": true,
-      "integrated_commit": "3dc2da5919ddcdf43af3904afb973fee8d5671e8"
+      "integrated_commit": "79aa29014cf0872cb6690099298e0c51c5ba735e"
     },
     {
       "branch": "feat/docs-data-bundle",
