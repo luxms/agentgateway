@@ -28,6 +28,7 @@ use crate::llm::catalog::ModelCatalog;
 use crate::{Config, ConfigSource, ConfigStoreMode, yaml};
 
 pub(crate) mod documentation;
+mod runtime_endpoints;
 
 const BASE_COSTS_FILE: &str = "base-costs.json";
 const CONFIG_SCHEMA_HEADER: &str =
@@ -244,6 +245,7 @@ struct RuntimeConfigInfo {
 	mcp: bool,
 	traffic: bool,
 	binds: bool,
+	endpoints: runtime_endpoints::RuntimeEndpoints,
 }
 
 /// Standalone config reload outcome, mirroring the `config_synchronized` metric.
@@ -440,6 +442,7 @@ async fn get_runtime(State(app): State<App>, req: axum::extract::Request) -> imp
 			mcp: set("mcp"),
 			traffic: binds || set("gateways") || set("routes") || set("tcpRoutes"),
 			binds,
+			endpoints: runtime_endpoints::endpoints(&config),
 		}
 	});
 	let build = BuildInfo::new();
@@ -868,9 +871,18 @@ async fn update_config_resource(
 		auth.authorize_write(&mut prepared, &id, old.map(|old| &old.value))?;
 
 		if old.is_none() && !is_policy {
-			return Err(resource_api_error(ConfigResourceError::Conflict(format!(
-				"file-owned config resource cannot be updated in hybrid mode: {kind}/{id}"
-			))));
+			let file_config = read_file_config(&app).await?;
+			return Err(resource_api_error(
+				if crate::config_store::file_config_resource(&file_config, kind, &id).is_some() {
+					ConfigResourceError::Conflict(format!(
+						"file-owned config resource cannot be updated in hybrid mode: {kind}/{id}"
+					))
+				} else {
+					ConfigResourceError::NotFound(format!(
+						"config resource not found: {kind}/{id}; create it with PUT /api/config/resources/{kind}"
+					))
+				},
+			));
 		}
 		let renamed = prepared.id != id;
 		let candidate = if renamed {
