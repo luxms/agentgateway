@@ -542,6 +542,206 @@ async fn setup_local_llm_config(yaml: &str) -> TestBind {
 	t
 }
 
+#[rstest::rstest]
+#[case::buffered(false)]
+#[case::streaming(true)]
+#[tokio::test]
+async fn llm_tokenization_uses_the_selected_concrete_model(#[case] streaming: bool) {
+	const PROMPT: &str = "Hello alice@example.org";
+	let mock = MockServer::start().await;
+	Mock::given(wiremock::matchers::any())
+		.respond_with(move |request: &wiremock::Request| {
+			if request.url.path() == "/choose" {
+				return ResponseTemplate::new(200).set_body_json(json!({"target": "model-on"}));
+			}
+			let request: Value = serde_json::from_slice(&request.body).unwrap();
+			let model = request["model"].as_str().unwrap();
+			let content = request["messages"][0]["content"].as_str().unwrap();
+			if model == "primary" {
+				return ResponseTemplate::new(503).insert_header("retry-after", "60");
+			}
+			if streaming {
+				let (start, end) = content.split_at(content.len() / 2);
+				let wire: String = [(start, None), (end, None), ("", Some("stop"))]
+					.into_iter()
+					.map(|(content, finish_reason)| {
+						format!("data: {}\n\n", json!({
+							"id": "echo", "object": "chat.completion.chunk", "created": 0, "model": model,
+							"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish_reason}]
+						}))
+					})
+					.collect();
+				ResponseTemplate::new(200)
+					.insert_header("content-type", "text/event-stream")
+					.set_body_string(format!("{wire}data: [DONE]\n\n"))
+			} else {
+				ResponseTemplate::new(200).set_body_json(json!({
+					"id": "echo", "object": "chat.completion", "created": 0, "model": model,
+					"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+				}))
+			}
+		})
+		.mount(&mock)
+		.await;
+	let config = format!(
+		r#"
+llm:
+  port: 0
+  policies:
+    guardrails:
+      tokenization: {{email: true}}
+  providers:
+  - name: transparent
+    provider: openAI
+    params: {{baseUrl: '{upstream}/v1'}}
+    defaults:
+      guardrails:
+        tokenization: {{email: false}}
+  - name: inherited
+    provider: openAI
+    params: {{baseUrl: '{upstream}/v1'}}
+    defaults:
+      guardrails:
+        tokenization: {{}}
+  models:
+  - name: provider-off
+    provider: {{reference: transparent}}
+  - name: model-on
+    provider: {{reference: transparent}}
+    guardrails:
+      tokenization: {{email: true}}
+  - name: global-on
+    provider: {{reference: inherited}}
+  - name: model-off
+    provider: {{reference: inherited}}
+    guardrails:
+      tokenization: {{email: false}}
+  - name: primary
+    visibility: internal
+    provider: {{reference: transparent}}
+    health:
+      eviction: {{}}
+      unhealthyExpression: 'response.code == 503'
+  virtualModels:
+  - name: weighted
+    routing:
+      weighted:
+        targets: [{{model: model-on}}]
+  - name: conditional
+    routing:
+      conditional:
+        targets:
+        - {{when: 'true', model: model-off}}
+        - {{model: global-on}}
+  - name: callout
+    routing:
+      callout:
+        host: '{upstream}/choose'
+        body: '{{}}'
+        transformation:
+          model: callout.body.target
+  - name: failover
+    routing:
+      failover:
+        targets:
+        - {{model: primary, priority: 0}}
+        - {{model: global-on, priority: 1}}
+"#,
+		upstream = mock.uri(),
+	);
+	let gateway = setup_local_llm_config(&config).await;
+	let io = gateway.serve_http(strng::literal!("bind/0"));
+	let request = async |model: &str| {
+		let body = json!({"model": model, "stream": streaming, "messages": [{"role": "user", "content": PROMPT}]});
+		send_request_body(
+			io.clone(),
+			Method::POST,
+			"http://lo/v1/chat/completions",
+			body.to_string().as_bytes(),
+		)
+		.await
+	};
+	for (requested, selected, enabled) in [
+		("provider-off", "provider-off", false),
+		("model-on", "model-on", true),
+		("global-on", "global-on", true),
+		("model-off", "model-off", false),
+		("weighted", "model-on", true),
+		("conditional", "model-off", false),
+		("callout", "model-on", true),
+		("failover", "global-on", true),
+	] {
+		let before = mock.received_requests().await.unwrap().len();
+		let response = if requested == "failover" {
+			// The endpoint health worker applies eviction asynchronously.
+			tokio::time::timeout(Duration::from_secs(3), async {
+				loop {
+					let response = request(requested).await;
+					if response.status() == StatusCode::OK {
+						break response;
+					}
+					assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("failover should select the secondary target")
+		} else {
+			request(requested).await
+		};
+		assert_eq!(response.status(), StatusCode::OK, "{requested}");
+		let body = read_body_raw(response.into_body()).await;
+		let echoed = if streaming {
+			std::str::from_utf8(&body)
+				.unwrap()
+				.lines()
+				.filter_map(|line| line.strip_prefix("data: "))
+				.filter(|data| *data != "[DONE]")
+				.map(|data| serde_json::from_str::<Value>(data).unwrap())
+				.map(|chunk| {
+					chunk["choices"][0]["delta"]["content"]
+						.as_str()
+						.unwrap_or_default()
+						.to_owned()
+				})
+				.collect::<String>()
+		} else {
+			let value: Value = serde_json::from_slice(&body).unwrap();
+			value["choices"][0]["message"]["content"]
+				.as_str()
+				.unwrap()
+				.to_owned()
+		};
+		assert_eq!(echoed, PROMPT, "{requested}");
+		let mut upstream: Vec<Value> = mock
+			.received_requests()
+			.await
+			.unwrap()
+			.iter()
+			.skip(before)
+			.filter(|req| req.url.path() != "/choose")
+			.map(|req| serde_json::from_slice(&req.body).unwrap())
+			.collect();
+		let last = upstream.pop().expect("request reached the upstream");
+		assert_eq!(last["model"], selected, "{requested}");
+		let content = last["messages"][0]["content"].as_str().unwrap();
+		if enabled {
+			assert!(
+				content.starts_with("Hello <AGW_EMAIL_"),
+				"{requested}: {content}"
+			);
+			assert!(!content.contains("alice@example.org"), "{requested}");
+		} else {
+			assert_eq!(content, PROMPT, "{requested}");
+		}
+		assert_eq!(!upstream.is_empty(), requested == "failover");
+		for primary in upstream {
+			assert_eq!(primary["model"], "primary");
+			assert_eq!(primary["messages"][0]["content"], PROMPT);
+		}
+	}
+}
+
 #[tokio::test]
 async fn llm_api_key_allowed_models_filters_discovery_and_requests() {
 	let mock = body_mock(llm_body!("response/completions/basic.json")).await;

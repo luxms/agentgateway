@@ -5,7 +5,7 @@
   "upstream_mirror_branch": "main",
   "synchronization": "manual_on_request",
   "upstream_main_commit": "974b59e03fdfb4f8529c032803c874ff755227bf",
-  "updated_on": "2026-12-02",
+  "updated_on": "2026-12-21",
   "feature_branch_policy": {
     "base": "upstream/main",
     "integration_branch": "dranik",
@@ -29,6 +29,34 @@
       "upstream_status": "needs_upstream_pr",
       "integrated_into_dranik": true,
       "integrated_commit": "01748939bcc7a25d956b961d54162601f043ef2d"
+    },
+    {
+      "id": "email-pseudonymization-overrides",
+      "title": "Email pseudonymization overrides",
+      "branch": "flow/release/task-7",
+      "branch_role": "dranik_integration",
+      "fork_pr": "https://github.com/luxms/agentgateway/pull/2",
+      "upstream_pr": null,
+      "upstream_status": "needs_upstream_pr",
+      "dranik_only": true,
+      "integrated_into_dranik": true,
+      "integrated_commit": "5430c25563520217f29667cad6a6d19aefbe53de",
+      "commits": [
+        {
+          "fork_commit": "5430c25563520217f29667cad6a6d19aefbe53de",
+          "upstream_commit": null,
+          "upstream_status": "needs_upstream_pr",
+          "kind": "implementation",
+          "purpose": "Publish the accepted configuration, routing, persistence, regression tests and documentation."
+        }
+      ],
+      "last_verified_at": "2026-12-21T14:03:50Z",
+      "evidence": {
+        "fork_pull_request": "https://github.com/luxms/agentgateway/pull/2",
+        "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Aflow%2Frelease%2Ftask-7",
+        "upstream_pr_search": "https://github.com/agentgateway/agentgateway/pulls?q=is%3Apr+%22pseudonymization%22",
+        "upstream_result": "No upstream pull request was found for this release."
+      }
     }
   ],
   "upstream_version": "1.8.1"

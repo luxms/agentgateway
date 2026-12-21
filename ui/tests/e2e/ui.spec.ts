@@ -2203,11 +2203,42 @@ test('login loads without protected API requests and preserves the return destin
 
 test('email tokenization saves and reloads without changing existing guards', async ({ page }) => {
 	const config = emptyConfig();
+	const providers = [
+		{
+			name: 'enabled',
+			provider: 'openAI',
+			defaults: { guardrails: { tokenization: { email: true } } }
+		},
+		{
+			name: 'disabled',
+			provider: 'openAI',
+			defaults: { guardrails: { tokenization: { email: false } } }
+		},
+		{ name: 'inherited', provider: 'openAI', defaults: { guardrails: { tokenization: {} } } }
+	];
+	const models = [
+		{
+			name: 'explicit-on',
+			provider: { reference: 'disabled' },
+			guardrails: { tokenization: { email: true } }
+		},
+		{
+			name: 'explicit-off',
+			provider: { reference: 'enabled' },
+			guardrails: { tokenization: { email: false } }
+		},
+		{ name: 'inherit', provider: { reference: 'inherited' }, guardrails: { tokenization: {} } }
+	];
 	const original = {
 		streaming: 'Enabled',
 		response: [{ regex: { action: 'audit', rules: [{ builtin: 'email' }] } }]
 	};
-	(config.llm as Record<string, unknown>).policies = { guardrails: original };
+	config.llm = {
+		...(config.llm as Record<string, unknown>),
+		providers,
+		models,
+		policies: { guardrails: original }
+	};
 	const gateway = await mockGateway(page, config);
 	await page.goto('/llm/guardrails');
 	await expect(
@@ -2228,6 +2259,11 @@ test('email tokenization saves and reloads without changing existing guards', as
 	await page.getByRole('button', { name: 'Save guardrails', exact: true }).click();
 	await expect.poll(() => gateway.postedConfigs.length).toBe(2);
 	expect(gateway.postedConfigs[1]).toMatchObject({ llm: { policies: { guardrails: original } } });
+	for (const saved of gateway.postedConfigs) {
+		const llm = saved.llm as Record<string, unknown>;
+		expect(llm.providers).toEqual(providers);
+		expect(llm.models).toEqual(models);
+	}
 	await page.reload();
 	await expect(page.getByRole('checkbox', { name: 'Email addresses' })).not.toBeChecked();
 });
