@@ -264,17 +264,14 @@ export function GuardrailsPage() {
 			</Panel>
 			{removeAllOpen ? (
 				<ConfirmDialog
-					title="Remove all LLM guardrails?"
+					title="Remove global LLM guardrails?"
 					destructive
 					confirmLabel="Remove guardrails"
 					confirmDisabled={saving}
 					onCancel={() => setRemoveAllOpen(false)}
 					onConfirm={remove}
 				>
-					<p>
-						Remove all request and response guardrails and data tokenization? These protections will
-						no longer apply to LLM traffic.
-					</p>
+					<p>Remove the global request and response guardrails and data tokenization defaults?</p>
 				</ConfirmDialog>
 			) : null}
 		</div>
@@ -375,6 +372,7 @@ function GuardrailsEditor(props: {
 					>
 						Email addresses
 					</Checkbox>
+					<p className="muted-copy">Provider and model settings can override this default.</p>
 					<p className="muted-copy">
 						Detects standard ASCII email addresses in message text and tool arguments. Repeated
 						addresses reuse the same token within a request. Tokens are private to each request.
