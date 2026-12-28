@@ -253,6 +253,13 @@ impl crate::store::HasExpressions for Policy {
 					.iter()
 					.flat_map(webhook_header_expressions),
 			)
+			.chain(self.prompt_guard.iter().flat_map(|g| {
+				g.request
+					.iter()
+					.map(|g| &g.rejection)
+					.chain(g.response.iter().map(|g| &g.rejection))
+					.filter_map(|r| r.body_expression.as_deref())
+			}))
 	}
 }
 
@@ -335,9 +342,13 @@ impl PromptGuard {
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		for guard in &self.request {
 			guard.validate_scope()?;
+			guard.kind.validate()?;
+			guard.rejection.validate()?;
 		}
 		for guard in &self.response {
 			guard.validate_scope()?;
+			guard.kind.validate()?;
+			guard.rejection.validate()?;
 			if self.streaming.is_enabled()
 				&& guard
 					.scope
@@ -498,6 +509,27 @@ pub enum StreamingGuardrailOutcome {
 	Blocked(Bytes),
 }
 
+impl StreamingGuardrailOutcome {
+	/// Event with the rejection under `error`; bodies that already have that key are kept as is.
+	pub(crate) fn into_event(self) -> serde_json::Map<String, serde_json::Value> {
+		let Self::Blocked(body) = self;
+		let error = match serde_json::from_slice::<serde_json::Map<_, _>>(&body) {
+			Ok(event)
+				if event.contains_key("error") || event.get("type").is_some_and(|t| t == "error") =>
+			{
+				return event;
+			},
+			Ok(error) => error.into(),
+			Err(_) => serde_json::json!({
+				"type": "guardrail_blocked",
+				"code": "guardrail_intervention",
+				"message": String::from_utf8_lossy(&body),
+			}),
+		};
+		serde_json::Map::from_iter([("error".to_string(), error)])
+	}
+}
+
 struct TextResponse {
 	content: String,
 }
@@ -608,7 +640,7 @@ impl crate::llm::RequestType for TextRequest {
 impl PromptGuard {
 	/// Apply request guards to a plain-text string extracted from a realtime WebSocket frame.
 	///
-	/// Returns the rejection body if the content should be blocked. Masking outcomes are
+	/// Returns the rejection if the content should be blocked. Masking outcomes are
 	/// treated as pass because the realtime path cannot rewrite WebSocket frames in place.
 	pub async fn apply_realtime_request_guards(
 		&self,
@@ -616,7 +648,7 @@ impl PromptGuard {
 		client: &crate::proxy::httpproxy::PolicyClient,
 		original: Option<&cel::RequestSnapshot>,
 		guardrail_log: Option<&GuardrailLog>,
-	) -> Option<Bytes> {
+	) -> Option<StreamingGuardrailOutcome> {
 		let headers = ::http::HeaderMap::new();
 		let claims = original.and_then(|s| s.jwt.clone());
 		let mut req = TextRequest {
@@ -646,7 +678,7 @@ impl PromptGuard {
 							.await
 							.map(|b| b.to_bytes())
 							.unwrap_or_else(|_| g.rejection.body.clone());
-						blocked = Some(body);
+						blocked = Some(StreamingGuardrailOutcome::Blocked(body));
 						break;
 					}
 					// The realtime path cannot rewrite the original WebSocket frame.
@@ -655,7 +687,7 @@ impl PromptGuard {
 					FailureMode::FailClosed => {
 						tracing::warn!("request guard error in realtime path, failing closed: {e}");
 						Policy::record_guardrail_trip(client, GuardrailPhase::Request, GuardrailAction::Reject);
-						blocked = Some(g.rejection.body.clone());
+						blocked = Some(StreamingGuardrailOutcome::Blocked(g.rejection.body.clone()));
 						break;
 					},
 					FailureMode::FailOpen => {
@@ -688,6 +720,7 @@ impl PromptGuard {
 		client: &crate::proxy::httpproxy::PolicyClient,
 		http_headers: &HeaderMap,
 		original: Option<Arc<cel::RequestSnapshot>>,
+		llm: Option<Arc<cel::LLMContext>>,
 		guardrail_log: GuardrailLog,
 	) -> Vec<Box<dyn StreamingEvaluator>> {
 		self
@@ -699,6 +732,7 @@ impl PromptGuard {
 					client.clone(),
 					http_headers.clone(),
 					original.clone(),
+					llm.clone(),
 					guardrail_log.clone(),
 				)
 			})
@@ -712,6 +746,7 @@ impl PromptGuard {
 		client: &crate::proxy::httpproxy::PolicyClient,
 		http_headers: &HeaderMap,
 		original: Option<&cel::RequestSnapshot>,
+		llm: Option<&cel::LLMContext>,
 		guardrail_log: Option<&GuardrailLog>,
 	) -> anyhow::Result<(Option<StreamingGuardrailOutcome>, GuardrailAction)> {
 		if window.is_empty() {
@@ -725,7 +760,7 @@ impl PromptGuard {
 			&mut resp,
 			http_headers,
 			client,
-			original,
+			webhook::EvaluationContext::response(original, llm),
 			guardrail_log,
 			true,
 		)
@@ -1061,7 +1096,22 @@ impl Policy {
 				},
 				result => result?,
 			};
-		let (action, rejection) = Self::apply_request_guard_outcome(outcome, req)?;
+		let (action, rejected) = Self::apply_request_guard_outcome(outcome, req)?;
+		let rejection = rejected.map(|rejected| {
+			let llm_request = guard
+				.rejection
+				.body_expression
+				.as_ref()
+				.filter(|expr| expr.needs_llm_request())
+				.and_then(|_| req.to_value().ok());
+			guard.rejection.render(
+				rejected,
+				GuardrailPhase::Request,
+				guard.kind.name(),
+				detail.as_ref(),
+				webhook::EvaluationContext::new(original, llm_request.as_ref()),
+			)
+		});
 		record_guardrail(
 			guardrail_log,
 			GuardrailPhase::Request,
@@ -1136,7 +1186,7 @@ impl Policy {
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let resp = moderation::send_request(content, claims, client, moderation).await?;
@@ -1196,7 +1246,7 @@ impl Policy {
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, in_scope) = Self::scoped_request_texts(req, guard_scope);
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let sent_count = content.len();
@@ -1229,7 +1279,7 @@ impl Policy {
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, in_scope) = Self::scoped_response_texts(resp, guard_scope);
 
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let sent_count = content.len();
@@ -1312,7 +1362,7 @@ impl Policy {
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let resp = google_model_armor::send_request(content, claims, client, model_armor).await?;
@@ -1347,7 +1397,7 @@ impl Policy {
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let content = content.join("\n");
@@ -1361,11 +1411,10 @@ impl Policy {
 				&content,
 			)
 			.await?;
-			let threshold = analyze_text.severity_threshold.unwrap_or(2);
-			if resp.is_blocked(threshold) {
+			if resp.is_blocked(analyze_text) {
 				return Ok((
 					reject_or_audit(audit, rejection),
-					Some(Self::azure_analyze_detail(&resp, threshold)),
+					Some(Self::azure_analyze_detail(&resp, analyze_text)),
 				));
 			}
 		}
@@ -1394,13 +1443,18 @@ impl Policy {
 	/// Severities and blocklist names only; matched text is never included.
 	fn azure_analyze_detail(
 		resp: &azure_content_safety::AnalyzeTextResponse,
-		threshold: i32,
+		config: &AnalyzeTextConfig,
 	) -> GuardDetail {
 		let categories: Vec<_> = resp
-			.categories_analysis
-			.iter()
-			.filter(|c| c.severity >= threshold)
-			.map(|c| serde_json::json!({"category": c.category, "severity": c.severity}))
+			.tripped_categories(config)
+			.into_iter()
+			.map(|(c, threshold)| {
+				serde_json::json!({
+					"category": c.category,
+					"severity": c.severity,
+					"threshold": threshold,
+				})
+			})
 			.collect();
 		let blocklists: Vec<_> = resp
 			.blocklists_match
@@ -1426,7 +1480,7 @@ impl Policy {
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 
@@ -1449,7 +1503,7 @@ impl Policy {
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
-		if content.is_empty() {
+		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 
@@ -1462,11 +1516,10 @@ impl Policy {
 				&content.join("\n"),
 			)
 			.await?;
-			let threshold = analyze_text.severity_threshold.unwrap_or(2);
-			if guardrail_resp.is_blocked(threshold) {
+			if guardrail_resp.is_blocked(analyze_text) {
 				return Ok((
 					reject_or_audit(config.action == RejectAuditAction::Audit, rejection),
-					Some(Self::azure_analyze_detail(&guardrail_resp, threshold)),
+					Some(Self::azure_analyze_detail(&guardrail_resp, analyze_text)),
 				));
 			}
 		}
@@ -1527,6 +1580,10 @@ impl Policy {
 			}
 		});
 		(texts, in_scope)
+	}
+
+	fn is_blank(texts: &[String]) -> bool {
+		texts.iter().all(|t| t.trim().is_empty())
 	}
 
 	#[cfg(test)]
@@ -1783,18 +1840,11 @@ impl Policy {
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		webhook: &Webhook,
-		original: Option<&cel::RequestSnapshot>,
+		context: webhook::EvaluationContext<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let messages = resp.to_webhook_choices();
 		let headers = Self::get_webhook_forward_headers(http_headers, &webhook.forward_header_matches);
-		let whr = webhook::send_response(
-			client,
-			webhook,
-			webhook::EvaluationContext::new(original, None),
-			&headers,
-			messages,
-		)
-		.await?;
+		let whr = webhook::send_response(client, webhook, context, &headers, messages).await?;
 		if webhook.action == RejectAuditAction::Audit {
 			let (would_action, reason) = match whr.action {
 				ResponseAction::Mask(m) => ("mask", m.reason),
@@ -1927,7 +1977,7 @@ impl Policy {
 			GuardrailPhase::Response => "response",
 		};
 
-		for r in &rgx.rules {
+		for r in rgx.rules.iter() {
 			match r {
 				RegexRule::Builtin { builtin } => {
 					let rec = match builtin {
@@ -2020,15 +2070,24 @@ impl Policy {
 		http_headers: &HeaderMap,
 		guards: &Vec<ResponseGuard>,
 		original: Option<&cel::RequestSnapshot>,
+		llm: &cel::LLMContext,
 		guardrail_log: Option<&GuardrailLog>,
 	) -> anyhow::Result<Option<Response>> {
+		let context = webhook::EvaluationContext::response(original, Some(llm));
+		// Provider arguments can include values this guard masks or calls the client never sees.
+		if guards
+			.iter()
+			.any(|guard| guard.scope.contains(&ContentScope::ToolInput))
+		{
+			resp.log_client_tool_calls();
+		}
 		for g in guards {
 			let (action, rejection) = Self::apply_single_response_guard(
 				g,
 				resp,
 				http_headers,
 				client,
-				original,
+				context,
 				guardrail_log,
 				false,
 			)
@@ -2047,26 +2106,41 @@ impl Policy {
 		resp: &mut dyn ResponseType,
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
-		original: Option<&cel::RequestSnapshot>,
+		context: webhook::EvaluationContext<'_>,
 		guardrail_log: Option<&GuardrailLog>,
 		streaming: bool,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
-		let (outcome, detail) =
-			match Self::evaluate_single_response_guard(guard, resp, http_headers, client, original).await
-			{
-				Err(e) if !streaming && guard.failure_mode() == FailureMode::FailOpen => {
-					tracing::warn!("response guard error, failing open: {e}");
-					(GuardrailOutcome::FailOpen, None)
-				},
-				result => result?,
-			};
+		let (outcome, detail) = match Self::evaluate_single_response_guard(
+			guard,
+			resp,
+			http_headers,
+			client,
+			context,
+		)
+		.await
+		{
+			Err(e) if !streaming && guard.failure_mode() == FailureMode::FailOpen => {
+				tracing::warn!("response guard error, failing open: {e}");
+				(GuardrailOutcome::FailOpen, None)
+			},
+			result => result?,
+		};
 
 		if streaming && matches!(outcome, GuardrailOutcome::Masked(_)) {
 			// Streaming cannot apply masking; do not report this as a passed check.
 			return Ok((GuardrailAction::Allow, None));
 		}
 
-		let (action, rejection) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
+		let (action, rejected) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
+		let rejection = rejected.map(|rejected| {
+			guard.rejection.render(
+				rejected,
+				GuardrailPhase::Response,
+				guard.kind.name(),
+				detail.as_ref(),
+				context,
+			)
+		});
 		record_guardrail(
 			guardrail_log,
 			GuardrailPhase::Response,
@@ -2082,7 +2156,7 @@ impl Policy {
 		resp: &mut dyn ResponseType,
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
-		original: Option<&cel::RequestSnapshot>,
+		context: webhook::EvaluationContext<'_>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		match &guard.kind {
 			ResponseGuardKind::Regex(rg) => Ok((
@@ -2090,7 +2164,7 @@ impl Policy {
 				None,
 			)),
 			ResponseGuardKind::Webhook(wh) => {
-				Self::evaluate_webhook_response(resp, http_headers, client, wh, original).await
+				Self::evaluate_webhook_response(resp, http_headers, client, wh, context).await
 			},
 			ResponseGuardKind::BedrockGuardrails(bg) => {
 				Self::evaluate_bedrock_guardrails_response(
@@ -2232,6 +2306,20 @@ impl RequestGuardKind {
 			RequestGuardKind::AzureContentSafety(_) => "azureContentSafety",
 		}
 	}
+
+	fn validate(&self) -> Result<(), String> {
+		if let RequestGuardKind::AzureContentSafety(acs) = self {
+			if acs.analyze_text.is_none() && acs.detect_jailbreak.is_none() {
+				return Err(
+					"azureContentSafety: at least one of analyzeText or detectJailbreak must be set".into(),
+				);
+			}
+			if let Some(at) = &acs.analyze_text {
+				at.validate()?;
+			}
+		}
+		Ok(())
+	}
 }
 
 #[apply(schema!)]
@@ -2240,7 +2328,7 @@ pub struct RegexRules {
 	#[serde(default)]
 	pub action: Action,
 	/// Regex or built-in patterns to evaluate.
-	pub rules: Vec<RegexRule>,
+	pub rules: Arc<Vec<RegexRule>>,
 }
 
 #[apply(schema!)]
@@ -2261,6 +2349,50 @@ pub enum RegexRule {
 }
 
 impl RequestRejection {
+	fn validate(&self) -> Result<(), String> {
+		if self.body_expression.is_some() && self.body != default_body() {
+			return Err("rejection body and bodyExpression may not both be set".into());
+		}
+		Ok(())
+	}
+
+	fn render(
+		&self,
+		rejected: Response,
+		phase: GuardrailPhase,
+		guard: &'static str,
+		detail: Option<&GuardDetail>,
+		context: webhook::EvaluationContext<'_>,
+	) -> Response {
+		let Some(expr) = &self.body_expression else {
+			return rejected;
+		};
+		let guardrails = vec![cel::GuardrailInfo {
+			phase: guardrail_phase(phase),
+			guard: strng::new(guard),
+			action: GuardrailAction::Reject,
+			detail: detail.cloned().unwrap_or_default(),
+		}];
+		let mut exec = context.executor();
+		exec.guardrails = Some(&guardrails);
+		let body = exec
+			.eval(expr)
+			.map_err(anyhow::Error::from)
+			.and_then(cel::value_as_byte_or_json);
+		match body {
+			Ok(body) => {
+				let mut response = self.as_response();
+				*response.status_mut() = rejected.status();
+				*response.body_mut() = http::Body::from(body);
+				response
+			},
+			Err(e) => {
+				warn!("guardrail rejection bodyExpression failed, using the original rejection: {e}");
+				rejected
+			},
+		}
+	}
+
 	pub fn as_response(&self) -> Response {
 		let mut response = ::http::response::Builder::new()
 			.status(self.status)
@@ -2478,12 +2610,66 @@ pub struct AzureContentSafety {
 	pub detect_jailbreak: Option<DetectJailbreakConfig>,
 }
 
+/// Per-category severity thresholds. Only listed categories are checked;
+/// omitted categories are never blocked. Mutually exclusive with `severityThreshold`.
+#[apply(schema!)]
+#[derive(Default)]
+pub struct CategoryThresholds {
+	/// Hate category threshold. Content at or above this level is blocked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub hate: Option<i32>,
+	/// SelfHarm category threshold. Content at or above this level is blocked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub self_harm: Option<i32>,
+	/// Sexual category threshold. Content at or above this level is blocked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sexual: Option<i32>,
+	/// Violence category threshold. Content at or above this level is blocked.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub violence: Option<i32>,
+}
+
+impl CategoryThresholds {
+	/// Threshold for an API category name ("Hate", "SelfHarm", "Sexual", "Violence"); None = off.
+	pub fn threshold_for(&self, category: &str) -> Option<i32> {
+		match category {
+			"Hate" => self.hate,
+			"SelfHarm" => self.self_harm,
+			"Sexual" => self.sexual,
+			"Violence" => self.violence,
+			_ => None,
+		}
+	}
+
+	/// Configured categories, for the analyze request `categories` field.
+	pub fn configured_categories(&self) -> Vec<azure_content_safety::TextCategory> {
+		let mut categories = Vec::new();
+		if self.hate.is_some() {
+			categories.push(azure_content_safety::TextCategory::Hate);
+		}
+		if self.self_harm.is_some() {
+			categories.push(azure_content_safety::TextCategory::SelfHarm);
+		}
+		if self.sexual.is_some() {
+			categories.push(azure_content_safety::TextCategory::Sexual);
+		}
+		if self.violence.is_some() {
+			categories.push(azure_content_safety::TextCategory::Violence);
+		}
+		categories
+	}
+}
+
 /// Configuration for the Analyze Text API.
 #[apply(schema!)]
 pub struct AnalyzeTextConfig {
 	/// Severity threshold (0-6 for FourSeverityLevels). Content at or above this level is blocked. Default: 2.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub severity_threshold: Option<i32>,
+	/// Per-category thresholds; omitted categories are never blocked.
+	/// Mutually exclusive with `severityThreshold`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub category_thresholds: Option<CategoryThresholds>,
 	/// API version to use (default: "2024-09-01")
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub api_version: Option<Strng>,
@@ -2493,6 +2679,15 @@ pub struct AnalyzeTextConfig {
 	/// When true, further analysis stops if a blocklist is hit
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub halt_on_blocklist_hit: Option<bool>,
+}
+
+impl AnalyzeTextConfig {
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		if self.severity_threshold.is_some() && self.category_thresholds.is_some() {
+			return Err("'severityThreshold' and 'categoryThresholds' are mutually exclusive".into());
+		}
+		Ok(())
+	}
 }
 
 /// Configuration for the Detect Jailbreak API.
@@ -2542,6 +2737,14 @@ pub struct RequestRejection {
 		deserialize_with = "de_string_or_bytes"
 	)]
 	pub body: Bytes,
+	/// CEL expression that computes the response body. Mutually exclusive with `body`.
+	/// `guardrails[0]` describes the guard that rejected.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "de_rejection_expression"
+	)]
+	pub body_expression: Option<Arc<cel::Expression>>,
 	/// HTTP status code returned when content is rejected.
 	#[serde(default = "default_code", with = "http_serde::status_code")]
 	#[cfg_attr(feature = "schema", schemars(with = "std::num::NonZeroU16"))]
@@ -2551,10 +2754,18 @@ pub struct RequestRejection {
 	pub headers: Option<HeaderModifier>,
 }
 
+fn de_rejection_expression<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Option<Arc<cel::Expression>>, D::Error> {
+	let expr = Option::<cel::Expression>::deserialize(deserializer)?;
+	Ok(expr.map(|e| Arc::new(e.without_response_attributes())))
+}
+
 impl Default for RequestRejection {
 	fn default() -> Self {
 		Self {
 			body: default_body(),
+			body_expression: None,
 			status: default_code(),
 			headers: None,
 		}
@@ -2642,6 +2853,22 @@ impl ResponseGuardKind {
 			ResponseGuardKind::GoogleModelArmor(_) => "googleModelArmor",
 			ResponseGuardKind::AzureContentSafety(_) => "azureContentSafety",
 		}
+	}
+
+	fn validate(&self) -> Result<(), String> {
+		if let ResponseGuardKind::AzureContentSafety(acs) = self {
+			// detectJailbreak is request-only, so a response guard needs analyzeText.
+			if acs.detect_jailbreak.is_some() {
+				return Err(
+					"azureContentSafety.detectJailbreak is only supported on request guards".into(),
+				);
+			}
+			let Some(at) = &acs.analyze_text else {
+				return Err("azureContentSafety: analyzeText must be set on response guards".into());
+			};
+			at.validate()?;
+		}
+		Ok(())
 	}
 }
 
@@ -2894,7 +3121,7 @@ fn test_apply_prompt_guard_regex_mask(
 		input,
 		&RegexRules {
 			action: Action::Mask,
-			rules,
+			rules: rules.into(),
 		},
 		GuardrailPhase::Request,
 	);
@@ -2913,7 +3140,7 @@ fn test_apply_prompt_guard_regex_reject(#[case] rules: Vec<RegexRule>, #[case] i
 		input,
 		&RegexRules {
 			action: Action::Reject,
-			rules,
+			rules: rules.into(),
 		},
 		GuardrailPhase::Request,
 	);

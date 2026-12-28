@@ -379,13 +379,53 @@ export function xdsDump(models: DumpModel[] = xdsDumpModels()): StoresDump {
 	};
 }
 
+async function mockAnalyticsSummary(route: Route) {
+	const now = new Date('2025-01-01T00:00:00.000Z');
+	await json(route, {
+		timeRange: {
+			from: new Date(now.getTime() - 60 * 60 * 1000).toISOString(),
+			to: now.toISOString()
+		},
+		bucketSeconds: 900,
+		buckets: [
+			{
+				start: new Date(now.getTime() - 15 * 60 * 1000).toISOString(),
+				group: { requestModel: 'resilient' },
+				errors: 0,
+				durationMs: 3500,
+				inputTokens: 120,
+				outputTokens: 220,
+				totalTokens: 340,
+				cost: 0.0042,
+				requests: 7
+			}
+		],
+		groups: [
+			{
+				group: { requestModel: 'resilient' },
+				errors: 0,
+				durationMs: 3500,
+				inputTokens: 120,
+				outputTokens: 220,
+				totalTokens: 340,
+				cost: 0.0042,
+				requests: 7
+			}
+		]
+	});
+}
+
 export async function mockXdsGateway(page: Page, dump: StoresDump = xdsDump()) {
 	const writeRequests: string[] = [];
 	page.on('request', request => {
+		const path = new URL(request.url()).pathname;
+		if (request.method() === 'POST' && path === '/api/logs/analytics/summary') return;
 		if (request.method() !== 'GET' && request.method() !== 'HEAD') {
-			writeRequests.push(`${request.method()} ${new URL(request.url()).pathname}`);
+			writeRequests.push(`${request.method()} ${path}`);
 		}
 	});
+
+	await page.route('**/api/logs/analytics/summary', mockAnalyticsSummary);
 
 	await page.route('**/api/runtime', async route => {
 		await json(route, {
@@ -466,13 +506,34 @@ export function fileResources(config: TestConfig, filter?: string) {
 		const { keys: _keys, ...policy } = record(value);
 		return { kind: 'llm.policy', id, source: 'file', value: id === 'apiKey' ? policy : value };
 	});
-	const apiKeys = array(record(record(llm.policies).apiKey).keys).map((value, index) => ({
-		kind: 'llm.apiKey',
-		id: stringValue(record(record(value).metadata)['agentgateway.dev/id']) || `@index:${index}`,
+	const apiKeys = (kind: string, values: unknown) =>
+		array(values).map((value, index) => ({
+			kind,
+			id: stringValue(record(record(value).metadata)['agentgateway.dev/id']) || `@index:${index}`,
+			source: 'file',
+			value
+		}));
+	const frontendPolicies = Object.entries(record(config.frontendPolicies)).map(([id, value]) => ({
+		kind: 'frontend.policy',
+		id,
 		source: 'file',
 		value
 	}));
-	const resources = [...lists, ...llmPolicies, ...apiKeys, ...mcpResources, ...gateways];
+	const llmSettings = Object.fromEntries(
+		llmSettingsFields.filter(field => Object.hasOwn(llm, field)).map(field => [field, llm[field]])
+	);
+	const resources = [
+		...(Object.keys(llmSettings).length
+			? [{ kind: 'llm.settings', id: 'default', value: llmSettings, source: 'file' }]
+			: []),
+		...lists,
+		...llmPolicies,
+		...apiKeys('llm.apiKey', record(record(llm.policies).apiKey).keys),
+		...apiKeys('identity.apiKey', config.apiKeys),
+		...mcpResources,
+		...gateways,
+		...frontendPolicies
+	];
 	return resources.filter(resource => !filter || resource.kind === filter);
 }
 
@@ -491,8 +552,10 @@ export function runtimeEndpoints(config: TestConfig) {
 		const surface = record(config[section]);
 		const tls = Boolean(surface.tls);
 		const own = bound(refs(surface, surface.port == null && !tls));
-		if (own.some(name => uiGateways.includes(name))) {
-			return { kind: 'sameOrigin', basePath: stringValue(ui.basePath) };
+		const shared = own.find(name => uiGateways.includes(name));
+		if (shared) {
+			const port = record(gateways[shared.split('/')[0]]).port;
+			return { kind: 'sameOrigin', basePath: stringValue(ui.basePath), port };
 		}
 		const gateway = record(gateways[own[0]?.split('/')[0]]);
 		return {
@@ -514,6 +577,7 @@ export async function mockGateway(page: Page, initialConfig: TestConfig = popula
 	const mcpRequests: Array<Record<string, unknown>> = [];
 	const mcpUrls: string[] = [];
 	const mcpHeaders: Array<Record<string, string>> = [];
+	let configStoreMode: 'file' | 'hybrid' = 'file';
 
 	await page.route('**/api/runtime', async route => {
 		await json(route, {
@@ -524,25 +588,23 @@ export async function mockGateway(page: Page, initialConfig: TestConfig = popula
 				buildProfile: 'test',
 				buildTarget: 'test'
 			},
-			ui: { gatewayMode: 'standalone', configStoreMode: 'file' },
+			ui: { gatewayMode: 'standalone', configStoreMode },
 			config: {
 				llm: Boolean(config.llm),
 				mcp: Boolean(config.mcp),
+				ui: 'ui' in config,
 				traffic:
 					array(config.binds).length > 0 ||
 					['gateways', 'routes', 'tcpRoutes'].some(key => key in config),
 				binds: array(config.binds).length > 0,
+				database: Boolean(record(config.config).database),
 				endpoints: runtimeEndpoints(config)
 			},
 			configReload: { synchronized: true, lastError: null }
 		});
 	});
 
-	await page.route('**/api/config/effective', async route => {
-		await json(route, config);
-	});
-
-	await page.route('**/config', async route => {
+	await page.route(/\/api\/config(?:\?waitForReload=true)?$/, async route => {
 		if (route.request().method() === 'GET') {
 			await json(route, config);
 			return;
@@ -558,7 +620,7 @@ export async function mockGateway(page: Page, initialConfig: TestConfig = popula
 	});
 
 	// The raw editor reads and writes the file text; the gateway validates it before saving.
-	await page.route('**/api/config/raw', async route => {
+	await page.route(/\/api\/config\/raw(?:\?waitForReload=true)?$/, async route => {
 		if (route.request().method() === 'GET') {
 			await route.fulfill({
 				status: 200,
@@ -729,37 +791,7 @@ ${Array.from({ length: 24 }, (_, index) => `/workspace/path-${index + 1}`).join(
 		});
 	});
 
-	await page.route('**/api/logs/analytics/summary', async route => {
-		const now = new Date('2025-01-01T00:00:00.000Z');
-		await json(route, {
-			timeRange: {
-				from: new Date(now.getTime() - 60 * 60 * 1000).toISOString(),
-				to: now.toISOString()
-			},
-			bucketSeconds: 900,
-			buckets: [
-				{
-					start: new Date(now.getTime() - 15 * 60 * 1000).toISOString(),
-					group: { requestModel: 'resilient' },
-					inputTokens: 120,
-					outputTokens: 220,
-					totalTokens: 340,
-					cost: 0.0042,
-					requests: 7
-				}
-			],
-			groups: [
-				{
-					group: { requestModel: 'resilient' },
-					inputTokens: 120,
-					outputTokens: 220,
-					totalTokens: 340,
-					cost: 0.0042,
-					requests: 7
-				}
-			]
-		});
-	});
+	await page.route('**/api/logs/analytics/summary', mockAnalyticsSummary);
 
 	await page.route('**/api/logs/analytics/token-usage', async route => {
 		await json(route, {
@@ -850,6 +882,10 @@ ${Array.from({ length: 24 }, (_, index) => `/workspace/path-${index + 1}`).join(
 	});
 
 	return {
+		/** Reports hybrid storage in /api/runtime; the config flags still follow the mocked config. */
+		useHybridStore() {
+			configStoreMode = 'hybrid';
+		},
 		postedConfigs,
 		postedRawConfigs,
 		chatRequests,
@@ -927,10 +963,14 @@ function upsertFileConfigResource(
 		policies[policyId] = value;
 		return;
 	}
-	if (kind === 'llm.apiKey') {
-		const policies = ensureRecord(ensureRecord(config, 'llm'), 'policies');
-		const policy = ensureRecord(policies, 'apiKey');
-		const keys = ensureArray(policy, 'keys');
+	if (kind === 'llm.apiKey' || kind === 'identity.apiKey') {
+		const keys =
+			kind === 'identity.apiKey'
+				? ensureArray(config, 'apiKeys')
+				: ensureArray(
+						ensureRecord(ensureRecord(ensureRecord(config, 'llm'), 'policies'), 'apiKey'),
+						'keys'
+					);
 		const index = previousId
 			? keys.findIndex((key, keyIndex) => {
 					const keyValue = record(key);
@@ -1022,9 +1062,11 @@ function deleteFileConfigResource(config: TestConfig, kind: string, id: string) 
 		delete record(record(config[kind.split('.')[0]]).policies)[id];
 		return;
 	}
-	if (kind === 'llm.apiKey') {
-		const policy = record(record(record(config.llm).policies).apiKey);
-		policy.keys = array(policy.keys).filter((key, index) => {
+	if (kind === 'llm.apiKey' || kind === 'identity.apiKey') {
+		const policy =
+			kind === 'identity.apiKey' ? config : record(record(record(config.llm).policies).apiKey);
+		const field = kind === 'identity.apiKey' ? 'apiKeys' : 'keys';
+		policy[field] = array(policy[field]).filter((key, index) => {
 			const value = record(key);
 			return (
 				(stringValue(record(value.metadata)['agentgateway.dev/id']) || `@index:${index}`) !== id

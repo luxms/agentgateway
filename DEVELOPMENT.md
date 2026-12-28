@@ -1,3 +1,29 @@
+# Luxms branch workflow
+
+These rules apply to the `luxms/agentgateway` fork. The branch and feature registry
+is [DRANIK_FEATURES.json](DRANIK_FEATURES.json).
+
+- `main` is an exact mirror of `agentgateway/agentgateway:main`. Keep fork-specific
+  commits and documentation on `dranik` or feature branches.
+- `dranik` is the release branch for the Luxms fork and the repository's default
+  branch. Integrate upstream updates and Luxms features here before releasing.
+- Feature branch names start with `feat/`. Merge feature branches into `dranik`.
+  Make a best effort to submit upstream PRs from the feature branches as well.
+- Delete a feature branch **only after** its feature has been merged into both
+  `dranik` **and** the upstream repository. A fork PR merge alone is insufficient.
+  Keep branches for features that remain fork-only.
+
+Synchronization is manual, on request. Fast-forward `main` to upstream `main`,
+then merge upstream updates into `dranik` when requested. For upstream-targeted
+features, start from upstream `main` where practical and merge upstream updates
+into each feature branch separately. Keep unrelated Dranik features out of
+upstream PRs.
+
+Record feature branches, PR links and verified integration commits in
+`DRANIK_FEATURES.json`. Preserve historical records, and mark a feature as
+integrated only after verifying its merge. Branch renames retain implementation
+history and require updating PR links and registry entries.
+
 # Quickstart (GitHub, no local install)
 
 1. Click **Code → Create codespace on main**.
@@ -7,7 +33,7 @@
    cargo test --all
 3. If you touched the UI:
    cd ui
-   corepack enable
+   npm install -g "$(node -p 'require("./package.json").packageManager')"
    pnpm install --frozen-lockfile
    pnpm test:e2e
 
@@ -19,16 +45,16 @@ This page contains instructions on how to run everything locally.
 
 Requirements:
 - Rust 1.86+
-- Node 24.22.1 (see `ui/.nvmrc`)
+- Node 26.15.0 (see `ui/.nvmrc`)
 
 The UI is built with [pnpm](https://pnpm.io/). The version is pinned in
-`ui/package.json` under `packageManager`, and Corepack (bundled with Node)
-installs it for you. Run `corepack enable` once per environment.
+`ui/package.json` under `packageManager`. Install it once per environment.
 
 Build the agentgateway UI:
 
 ```bash
 cd ui
+npm install -g "$(node -p 'require("./package.json").packageManager')"
 pnpm install --frozen-lockfile
 pnpm build
 ```
@@ -133,7 +159,7 @@ Requirements (in addition to the above):
 - [ctlptl](https://github.com/tilt-dev/ctlptl) - used to create a Kind cluster with a local registry
 - [cross](https://github.com/cross-rs/cross) - required for ensuring the Rust backend compiles (or cross-compiles) for Linux
 - Docker (or Podman) — required by both Kind and `cross`
-- Go 1.22+ (for the controller)
+- The Go toolchain pinned in [go.mod](go.mod) (for the controller)
 
 >NOTE: On Apple Silicon Macs, Tilt runs the `cross` build container as `linux/amd64` because the
 >default `cross` image for `aarch64-unknown-linux-gnu` does not publish a `linux/arm64` manifest.
