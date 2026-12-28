@@ -20,9 +20,10 @@
     {
       "branch": "streaming_token_reassembly",
       "upstream_pr": "https://github.com/agentgateway/agentgateway/pull/4349",
-      "upstream_status": "open",
+      "upstream_status": "closed",
       "integrated_into_dranik": true,
-      "integrated_commit": "79aa29014cf0872cb6690099298e0c51c5ba735e"
+      "integrated_commit": "79aa29014cf0872cb6690099298e0c51c5ba735e",
+      "superseded_by": "https://github.com/agentgateway/agentgateway/pull/5143"
     },
     {
       "branch": "feat/docs-data-bundle",
@@ -38,8 +39,8 @@
       "branch": "feat/scoped-email-tokenization",
       "branch_role": "feature",
       "fork_pr": "https://github.com/luxms/agentgateway/pull/3",
-      "upstream_pr": null,
-      "upstream_status": "needs_upstream_pr",
+      "upstream_pr": "https://github.com/agentgateway/agentgateway/pull/5143",
+      "upstream_status": "open",
       "dranik_only": true,
       "integrated_into_dranik": false,
       "integrated_commit": null,
@@ -47,7 +48,7 @@
         {
           "fork_commit": "5430c25563520217f29667cad6a6d19aefbe53de",
           "upstream_commit": null,
-          "upstream_status": "needs_upstream_pr",
+          "upstream_status": "open",
           "kind": "implementation",
           "purpose": "Publish the accepted configuration, routing, persistence, regression tests and documentation."
         }
@@ -55,12 +56,27 @@
       "last_verified_at": "2026-12-28",
       "evidence": {
         "fork_pull_request": "https://github.com/luxms/agentgateway/pull/3",
-        "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Afeat%2Fscoped-email-tokenization",
+        "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Afeat%2Femail-tokenization",
         "upstream_pr_search": "https://github.com/agentgateway/agentgateway/pulls?q=is%3Apr+%22pseudonymization%22",
-        "upstream_result": "No upstream pull request was found for this release.",
-        "integration_status": "Implementation commit 5430c25563520217f29667cad6a6d19aefbe53de is not an ancestor of dranik b145cc96a27407b871873c70e51f887e32515d5a; fork PR remains open."
+        "upstream_result": "Combined upstream PR #5143 is open and has not been merged.",
+        "integration_status": "Implementation commit 5430c25563520217f29667cad6a6d19aefbe53de is not an ancestor of dranik 213a7058e169989d611bb75cfe02082f85af3de3; fork PR #3 remains open."
       },
-      "previous_fork_pr": "https://github.com/luxms/agentgateway/pull/2"
+      "previous_fork_pr": "https://github.com/luxms/agentgateway/pull/2",
+      "upstream_submission_branch": "feat/email-tokenization"
+    },
+    {
+      "branch": "feat/email-tokenization",
+      "branch_role": "feature",
+      "upstream_pr": "https://github.com/agentgateway/agentgateway/pull/5143",
+      "upstream_status": "open",
+      "integrated_into_dranik": false,
+      "integrated_commit": null,
+      "source_branches": [
+        "streaming_token_reassembly",
+        "feat/scoped-email-tokenization"
+      ],
+      "head_commit": "c6cb99580f064e81a3f0859aa0bc97d617d85f70",
+      "supersedes_upstream_pr": "https://github.com/agentgateway/agentgateway/pull/4349"
     }
   ],
   "upstream_version": "1.9.0-alpha.1",
