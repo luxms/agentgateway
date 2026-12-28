@@ -1,41 +1,11 @@
-
-{{/*
-Generate a unique name for the gateway that is RFC1123 label compliant (<64 chars)
-*/}}
-{{- define "kgateway.gateway.safeLabelValue" -}}
-{{- $name := . -}}
-{{- if gt (len $name) 63 -}}
-{{- $hash := $name | sha256sum | trunc 12 -}}
-{{- printf "%s-%s" ($name | trunc 50 | trimSuffix "-") $hash -}}
-{{- else -}}
-{{- $name -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Create a default fully qualified app name.
-Use safeLabelValue because some Kubernetes name fields are limited to 63 chars (by the DNS naming spec).
-*/}}
-{{- define "kgateway.gateway.name" -}}
-{{- include "kgateway.gateway.safeLabelValue" (default .Values.agentgateway.name) }}
-{{- end }}
-
-{{/*
-Create a default fully qualified app name.
-Use safeLabelValue because some Kubernetes name fields are limited to 63 chars (by the DNS naming spec).
-*/}}
-{{- define "kgateway.gateway.fullname" -}}
-{{- include "kgateway.gateway.safeLabelValue" (default .Values.agentgateway.name) }}
-
-{{- end }}
-
 {{/*
 Selector labels
 */}}
 {{- define "kgateway.gateway.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "kgateway.gateway.name" . }}
-app.kubernetes.io/instance: {{ include "kgateway.gateway.fullname" . }}
-gateway.networking.k8s.io/gateway-name: {{ include "kgateway.gateway.fullname" . }}
+{{- $name := safeLabelValue .Values.agentgateway.name -}}
+app.kubernetes.io/name: {{ $name | quote }}
+app.kubernetes.io/instance: {{ $name | quote }}
+gateway.networking.k8s.io/gateway-name: {{ $name | quote }}
 {{- end }}
 
 {{/*
@@ -50,10 +20,10 @@ All labels including selector labels, standard labels, and custom gateway labels
   (include "kgateway.gateway.selectorLabels" . | fromYaml)
   ($gateway.gatewayLabels | default dict)
 -}}
-{{- if .Chart.AppVersion -}}
-{{- $_ := set $labels "app.kubernetes.io/version" .Chart.AppVersion -}}
+{{- with .Version -}}
+{{- $_ := set $labels "app.kubernetes.io/version" . -}}
 {{- end -}}
-{{- $labels | toYaml -}}
+{{- $labels | toJson -}}
 {{- end -}}
 
 {{/*
@@ -83,6 +53,7 @@ Shared Gateway workload pod template
 */}}
 {{- define "kgateway.gateway.podTemplate" -}}
 {{- $gateway := .Values.agentgateway }}
+{{- $name := safeLabelValue $gateway.name }}
 {{- $promAnnotations := (dict
   "prometheus.io/path" "/metrics"
   "prometheus.io/port" "15020"
@@ -91,24 +62,24 @@ Shared Gateway workload pod template
 metadata:
   annotations:
   {{- /* Add managed resource checksums to trigger rollout when config changes */}}
-  {{- $managedChecksums := dict "checksum/config" (include (print $.Template.BasePath "/configmap.yaml") . | sha256sum) }}
+  {{- $managedChecksums := dict "checksum/config" (include "configmap.yaml" . | sha256sum) }}
   {{- if and $gateway.xds.tls $gateway.xds.tls.enabled }}
-  {{- $_ := set $managedChecksums "checksum/xds-ca" (include (print $.Template.BasePath "/xds-ca-configmap.yaml") . | sha256sum) }}
+  {{- $_ := set $managedChecksums "checksum/xds-ca" (include "xds-ca-configmap.yaml" . | sha256sum) }}
   {{- end }}
-  {{- toYaml (merge
+  {{- toJson (merge
       $managedChecksums
       (deepCopy ($gateway.gatewayAnnotations | default dict))
       $promAnnotations
    ) | nindent 4 }}
   labels:
-    {{- toYaml (merge
+    {{- toJson (merge
       (dict "gateway.networking.k8s.io/gateway-class-name" .Values.agentgateway.gatewayClassName)
       (include "kgateway.gateway.selectorLabels" . | fromYaml)
       ($gateway.gatewayLabels | default dict)
       ((hasKey $gateway "istio") | ternary (dict "istio.io/dataplane-mode" "none" "sidecar.istio.io/inject" "false") (dict))
     ) | nindent 4 }}
 spec:
-  serviceAccountName: {{ include "kgateway.gateway.fullname" . }}
+  serviceAccountName: {{ $name }}
   securityContext:
     seccompProfile:
       type: RuntimeDefault
@@ -117,7 +88,7 @@ spec:
         value: "0"
   containers:
     - name: agentgateway
-      image: "{{ template "kgateway.gateway.image" $gateway.image }}"
+      image: {{ include "kgateway.gateway.image" $gateway.image | quote }}
       {{- if $gateway.image.pullPolicy }}
       imagePullPolicy: {{ $gateway.image.pullPolicy | quote }}
       {{- end }}
@@ -151,8 +122,7 @@ spec:
         name: metrics
         protocol: TCP
       {{- with $gateway.resources }}
-      resources:
-        {{- toYaml . | nindent 8 }}
+      resources: {{ toJson . }}
       {{- end }}
       args:
         - -f
@@ -198,18 +168,11 @@ spec:
         - name: RUST_LOG
           value: {{ ($gateway.logging).level | default "info" | quote }}
         {{- end }}
-        {{- if $gateway.sessionKeySecretName }}
-        - name: SESSION_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ required "agentgateway.sessionKeySecretName is required" $gateway.sessionKeySecretName }}
-              key: key
-        {{- end }}
         - name: XDS_ADDRESS
           {{- if and $gateway.xds.tls $gateway.xds.tls.enabled }}
-          value: "https://{{ $gateway.xds.host }}:{{ $gateway.xds.port }}"
+          value: {{ printf "https://%s:%v" $gateway.xds.host $gateway.xds.port | quote }}
           {{- else }}
-          value: "http://{{ $gateway.xds.host }}:{{ $gateway.xds.port }}"
+          value: {{ printf "http://%s:%v" $gateway.xds.host $gateway.xds.port | quote }}
           {{- end }}
         {{- if and $gateway.xds.tls $gateway.xds.tls.enabled }}
         - name: XDS_ROOT_CA
@@ -223,7 +186,7 @@ spec:
         {{- end }}
         {{- if not (hasKey $userEnvNames "GATEWAY") }}
         - name: GATEWAY
-          value: {{ include "kgateway.gateway.fullname" . }}
+          value: {{ $name | quote }}
         {{- end }}
         {{- if not (hasKey $userEnvNames "CPU_LIMIT") }}
         - name: CPU_LIMIT
@@ -265,8 +228,8 @@ spec:
           value: {{ $gateway.istio.network | quote }}
         {{- end }}
       {{- /* User-specified env vars */}}
-      {{- with $gateway.env }}
-        {{- toYaml . | nindent 8 }}
+      {{- range $gateway.env }}
+        - {{ toJson . }}
       {{- end }}
       volumeMounts:
         - name: config-volume
@@ -292,8 +255,8 @@ spec:
         {{- end }}
         {{- range ($gateway.modelCatalog).sources }}
         {{- if .configMap }}
-        - name: model-catalog-{{ .configMap.name }}
-          mountPath: /etc/agentgateway/model-catalog/{{ .configMap.name }}
+        - name: {{ printf "model-catalog-%s" .configMap.name | quote }}
+          mountPath: {{ printf "/etc/agentgateway/model-catalog/%s" .configMap.name | quote }}
           readOnly: true
         {{- end }}
         {{- end }}
@@ -303,10 +266,20 @@ spec:
           mountPath: {{ $spiffeSrc.mountPath | default "/spiffe-workload-api" | quote }}
           readOnly: true
         {{- end }}
+        {{- if $gateway.sessionKeySecretName }}
+        - name: session-key
+          mountPath: /var/run/secrets/agentgateway/session-key
+          readOnly: true
+        {{- end }}
+        {{- if $gateway.oidcCookieKeySecretName }}
+        - name: oidc-cookie-key
+          mountPath: /var/run/secrets/agentgateway/oidc-cookie-key
+          readOnly: true
+        {{- end }}
   volumes:
     - name: config-volume
       configMap:
-        name: {{ include "kgateway.gateway.fullname" . }}
+        name: {{ $name }}
     - name: xds-token
       projected:
         sources:
@@ -319,7 +292,7 @@ spec:
     {{- if and $gateway.xds.tls $gateway.xds.tls.enabled }}
     - name: xds-ca
       configMap:
-        name: {{ include "kgateway.gateway.fullname" . }}-xds-ca
+        name: {{ $name }}-xds-ca
         items:
         - key: ca.crt
           path: ca.crt
@@ -338,12 +311,12 @@ spec:
     {{- end }}
     {{- range ($gateway.modelCatalog).sources }}
     {{- if .configMap }}
-    - name: model-catalog-{{ .configMap.name }}
+    - name: {{ printf "model-catalog-%s" .configMap.name | quote }}
       configMap:
-        name: {{ .configMap.name }}
+        name: {{ .configMap.name | quote }}
         items:
-        - key: {{ .configMap.key | default "catalog.json" }}
-          path: {{ .configMap.name }}.json
+        - key: {{ .configMap.key | default "catalog.json" | quote }}
+          path: {{ printf "%s.json" .configMap.name | quote }}
     {{- end }}
     {{- end }}
     {{- if hasKey $gateway "spiffe" }}
@@ -358,6 +331,22 @@ spec:
         driver: {{ ($spiffeSrc.csi).driver | default "csi.spiffe.io" | quote }}
         readOnly: true
       {{- end }}
+    {{- end }}
+    {{- if $gateway.sessionKeySecretName }}
+    - name: session-key
+      secret:
+        secretName: {{ $gateway.sessionKeySecretName | quote }}
+        items:
+        - key: key
+          path: key
+    {{- end }}
+    {{- if $gateway.oidcCookieKeySecretName }}
+    - name: oidc-cookie-key
+      secret:
+        secretName: {{ $gateway.oidcCookieKeySecretName | quote }}
+        items:
+        - key: key
+          path: key
     {{- end }}
   terminationGracePeriodSeconds: {{($gateway.shutdown).max|default 60|int}}
 {{- end -}}

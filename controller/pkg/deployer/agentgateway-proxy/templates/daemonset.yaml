@@ -3,10 +3,10 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ include "kgateway.gateway.fullname" . }}
+  name: {{ safeLabelValue $gateway.name }}
   {{- with $gateway.gatewayAnnotations }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- toJson . | nindent 4 }}
   {{- end }}
   labels:
     {{- include "kgateway.gateway.allLabels" . | nindent 4 }}

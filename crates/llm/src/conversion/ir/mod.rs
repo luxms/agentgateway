@@ -1,327 +1,238 @@
-//! Owned request and reply models for typed-first translation.
-//!
-//! A reader decides what each wire part means; a writer decides how to encode it. Both record
-//! what they leave out in one [`Drops`]. Streamed replies do not use these models yet.
+#![doc = include_str!("README.md")]
 
-use std::collections::{BTreeMap, HashMap};
-use std::mem::DropGuard;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
+mod drops;
+mod reply;
+mod request;
+
+pub use drops::*;
+pub use reply::*;
+pub use request::*;
+
+pub mod bedrock;
+pub mod completions;
+pub mod generate_content;
 pub mod messages;
 pub mod responses;
+pub mod stream;
 
-/// A chat request, as the client asked for it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Request {
-	pub model: String,
-	pub max_output_tokens: usize,
-	/// The leading system prompt; later system turns stay in `messages`.
-	pub instructions: Vec<TextPart>,
-	pub messages: Vec<Message>,
-	pub temperature: Option<f32>,
-	pub top_p: Option<f32>,
-	pub top_k: Option<usize>,
-	pub stop_sequences: Vec<String>,
-	pub stream: bool,
-	pub reasoning: Reasoning,
-	pub output_format: Option<OutputFormat>,
-	pub metadata: BTreeMap<String, String>,
-	pub tools: Vec<Tool>,
-	pub tool_choice: Option<ToolChoice>,
-	/// `None` keeps the destination's default.
-	pub parallel_tool_calls: Option<bool>,
-	/// Request-wide automatic cache mark.
-	pub cache: Option<CacheMark>,
+/// Reads a wire value into an IR request or reply using the source format's context.
+pub trait ReadIntoIr<Ir>: Sized {
+	type Context<'a>;
+	type Error;
+	fn into_ir(self, ctx: Self::Context<'_>) -> Result<Ir, Self::Error>;
 }
 
-/// One turn of the conversation history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-	// TODO(mk): history is grouped by role, as Messages sends it. If a Responses reader needs
-	// synthetic messages or loses item identity, switch to ordered items for messages, calls and results.
-	pub role: Role,
-	/// Indexes match the source content array.
-	pub parts: Vec<Part>,
+/// Writes an IR value to a wire format using the destination's context.
+pub trait WriteFromIr<Ir>: Sized {
+	type Context<'a>;
+	type Error;
+	fn from_ir(value: Ir, ctx: Self::Context<'_>) -> Result<Self, Self::Error>;
 }
 
-/// Who wrote a message in the history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-	User,
-	Assistant,
-	/// A system turn inside the history, not the leading instructions.
-	System,
+fn base64_data_url(media_type: &str, data: &str) -> String {
+	format!("data:{media_type};base64,{data}")
 }
 
-/// One piece of a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Part {
-	Text(TextPart),
-	Image {
-		source: Source,
-		cache: Option<CacheMark>,
-	},
-	Document(Document),
-	Reasoning {
-		text: String,
-		signature: String,
-	},
-	RedactedReasoning {
-		data: String,
-	},
-	ToolCall {
-		id: String,
-		name: String,
-		arguments: Value,
-		cache: Option<CacheMark>,
-	},
-	ToolResult {
-		call_id: String,
-		content: Vec<ToolResultPart>,
-		is_error: Option<bool>,
-		cache: Option<CacheMark>,
-	},
-	/// Keeps the index of a part the reader skipped and already recorded as dropped.
-	Unread,
+pub fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+	let raw = url.strip_prefix("data:")?;
+	let (meta, data) = raw.split_once(',')?;
+	// RFC 2397 allows media-type parameters before the encoding marker:
+	// data:<mediatype>[;param=value]*;base64,<data>
+	let idx = meta.len().checked_sub(";base64".len())?;
+	if !meta.get(idx..)?.eq_ignore_ascii_case(";base64") {
+		return None;
+	}
+	// Parameters such as charset are not part of the media type.
+	let media_type = meta.get(..idx)?.split(';').next().unwrap_or_default();
+	Some((media_type, data))
 }
 
-/// Text with optional citations and cache mark.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextPart {
-	pub text: String,
-	pub citations: Option<Value>,
-	pub cache: Option<CacheMark>,
+/// Builds a JSON object by moving each value in; `json!` would copy large payloads.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+	Value::Object(
+		fields
+			.into_iter()
+			.map(|(key, value)| (key.to_string(), value))
+			.collect(),
+	)
 }
 
-/// A document given to the model, such as a PDF or plain text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Document {
-	pub source: Source,
-	pub title: Option<String>,
-	pub context: Option<String>,
-	pub citations: Option<Value>,
-	pub cache: Option<CacheMark>,
+fn join_text(mut texts: Vec<String>) -> String {
+	if texts.len() == 1 {
+		return texts.swap_remove(0);
+	}
+	texts.join("\n")
 }
 
-/// One piece of a tool result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolResultPart {
-	Text(TextPart),
-	/// A reference to a deferred tool definition, by name.
-	ToolReference {
-		tool_name: String,
-		cache: Option<CacheMark>,
-	},
-	Image {
-		source: Source,
-		cache: Option<CacheMark>,
-	},
-	Document(Document),
-	Unread,
+fn append_text(out: &mut String, text: String) {
+	if out.is_empty() {
+		*out = text;
+	} else {
+		out.push_str(&text);
+	}
 }
 
-/// Where the bytes of an image or document come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-	Base64 {
-		media_type: String,
-		data: String,
-	},
-	Url(String),
-	/// A provider file ID.
-	File(String),
-	/// Plain text carried as a document.
-	Text(String),
-	/// A source type the reader does not know.
-	Other(String),
-	/// A known type missing a required field, with the error to give if it is sent.
-	Incomplete(&'static str),
+/// Tool input for a format that takes only JSON objects: custom tool text goes under `input`, and
+/// arguments that are not an object are dropped for an empty one.
+fn object_tool_input(
+	arguments: ToolArguments,
+	custom: bool,
+	location: Location,
+	dropped: &mut Drops,
+) -> Value {
+	if custom {
+		return object([("input", arguments.into_text().into())]);
+	}
+	match arguments.to_json() {
+		input @ Value::Object(_) => input,
+		_ => {
+			dropped.unsupported(|| format!("{location}.arguments"));
+			Value::Object(serde_json::Map::new())
+		},
+	}
 }
 
-/// Reasoning controls as the client gave them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Reasoning {
-	pub mode: Option<ReasoningMode>,
-	/// Never derived from a budget.
-	pub effort: Option<Effort>,
-	/// How the client wants reasoning shown, such as `summarized`.
-	pub display: Option<String>,
+/// Whether a cache mark becomes a breakpoint, for destinations that take breakpoints without a
+/// lifetime. Records what the destination cannot keep.
+fn keep_cache(
+	cache: Option<CacheMark>,
+	supports_cache: bool,
+	dropped: &mut Drops,
+	path: impl FnOnce() -> String,
+) -> bool {
+	let Some(CacheMark { ttl }) = cache else {
+		return false;
+	};
+	if !supports_cache {
+		dropped.unsupported(|| format!("{}.cache_control", path()));
+		return false;
+	}
+	if ttl.is_some() {
+		dropped.unsupported(|| format!("{}.cache_control.ttl", path()));
+	}
+	true
 }
 
-/// Whether and how the model may reason before it answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReasoningMode {
-	Off,
-	/// The model decides how much to reason.
-	Adaptive,
-	Budget {
-		tokens: u64,
-		/// For destinations that take an effort instead of a budget.
-		fallback_effort: Effort,
-	},
+fn attach_thought_signatures(history: &mut Vec<Item>, dropped: &mut Drops) {
+	// TODO(mk): Preserve Gemini call signatures across intervening user turns.
+	for turn in history.chunk_by_mut(|a, b| a.kind.side() == b.kind.side()) {
+		attach_turn_signatures(turn, dropped);
+	}
+	history.retain(|item| {
+		!matches!(&item.kind, ItemKind::Reasoning { signature, .. }
+			if ToolCallSignatureCarrier::is_encoded(signature))
+	});
 }
 
-/// How hard the model should reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effort {
-	Low,
-	Medium,
-	High,
-	Xhigh,
-	Max,
-}
-
-/// A required shape for the model's answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutputFormat {
-	JsonSchema { schema: Value },
-}
-
-/// A tool the model may call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Tool {
-	Function {
-		name: String,
-		description: Option<String>,
-		parameters: Value,
-		strict: Option<bool>,
-		cache: Option<CacheMark>,
-	},
-	/// A tool the source provider runs itself, such as Anthropic web search.
-	Server {
-		kind: String,
-		name: String,
-		cache: Option<CacheMark>,
-		config: HashMap<String, Value>,
-	},
-}
-
-/// Whether and which tool the model must call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolChoice {
-	Auto,
-	/// The model must call some tool.
-	Required,
-	None,
-	Tool(String),
-}
-
-/// A prompt cache breakpoint on a part, tool or the whole request.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CacheMark {
-	pub ttl: Option<String>,
-}
-
-/// A finished, non-streamed model reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reply {
-	pub id: String,
-	pub model: String,
-	pub parts: Vec<ReplyPart>,
-	pub stop_reason: StopReason,
-	/// `None` when the provider reported no usage.
-	pub usage: Option<Usage>,
-	pub service_tier: Option<String>,
-}
-
-/// One piece of a reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplyPart {
-	Text {
-		text: String,
-		citations: Vec<Citation>,
-	},
-	Refusal(String),
-	ToolCall {
-		id: String,
-		name: String,
-		arguments: Value,
-	},
-}
-
-/// A web page the reply text cites.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Citation {
-	pub url: String,
-	pub title: String,
-}
-
-/// Why the model stopped. Tool-call and refusal stops are left to the writer, which sees the parts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
-	Completed,
-	/// The output reached a token limit.
-	Length,
-	ContentFilter,
-	ContextWindow,
-}
-
-/// Token counts for one reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Usage {
-	/// All input tokens, including those read from or written to the cache.
-	pub input_tokens: u64,
-	pub output_tokens: u64,
-	/// `None` when the provider did not say, which is not the same as zero.
-	pub cache_read_tokens: Option<u64>,
-	pub cache_write_tokens: Option<u64>,
-}
-
-/// The fields and parts one translation left out, kept only while `recording`.
-#[derive(Debug)]
-pub struct Drops {
-	recording: bool,
-	list: Vec<Dropped>,
-}
-
-impl Drops {
-	/// When not `recording`, marks are ignored and their paths are never built.
-	pub const fn new(recording: bool) -> Self {
-		Self {
-			recording,
-			list: Vec::new(),
+/// Prefer the next call because Gemini may sign only one of several calls sharing an ID.
+fn attach_turn_signatures(turn: &mut [Item], dropped: &mut Drops) {
+	let mut detached = Vec::new();
+	let mut items = turn.iter_mut().peekable();
+	while let Some(Item { location, kind }) = items.next() {
+		let ItemKind::Reasoning { signature, .. } = kind else {
+			continue;
+		};
+		if !ToolCallSignatureCarrier::is_encoded(signature) {
+			continue;
+		}
+		let Some(carrier) = ToolCallSignatureCarrier::decode(signature) else {
+			dropped.unread(|| location.to_string());
+			continue;
+		};
+		if let Some((id, signature)) = items.peek_mut().and_then(|item| unsigned_call(item))
+			&& id == carrier.call_id
+		{
+			*signature = Some((*location, carrier.signature));
+		} else {
+			detached.push((*location, carrier));
 		}
 	}
-
-	/// Records only when debug logging is on, and logs the drops under `message` when the guard
-	/// goes out of scope, including when the translation fails.
-	pub fn logged(message: &'static str) -> DropGuard<Self, impl FnOnce(Self)> {
-		DropGuard::new(
-			Self::new(tracing::enabled!(tracing::Level::DEBUG)),
-			move |drops| {
-				if !drops.list.is_empty() {
-					tracing::debug!(dropped = ?drops.list, "{message}");
-				}
-			},
-		)
+	if detached.is_empty() {
+		return;
 	}
-
-	/// Notes a drop at the path `path` builds.
-	pub fn record(&mut self, reason: DropReason, path: impl FnOnce() -> String) {
-		if self.recording {
-			self.list.push(Dropped {
-				path: path(),
-				reason,
-			});
+	let mut calls: HashMap<_, VecDeque<_>> = HashMap::new();
+	for (id, signature) in turn.iter_mut().filter_map(unsigned_call) {
+		calls.entry(id).or_default().push_back(signature);
+	}
+	for (location, carrier) in detached {
+		match calls
+			.get_mut(carrier.call_id.as_str())
+			.and_then(VecDeque::pop_front)
+		{
+			Some(signature) => *signature = Some((location, carrier.signature)),
+			None => dropped.unsupported(|| location.to_string()),
 		}
 	}
 }
 
-/// A supplied field or part that did not reach the destination. Holds no content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dropped {
-	path: String,
-	reason: DropReason,
+const fn unsigned_call(item: &mut Item) -> Option<(&str, &mut Option<(Location, String)>)> {
+	match &mut item.kind {
+		ItemKind::ToolCall {
+			id,
+			thought_signature: signature @ None,
+			..
+		} => Some((id.as_str(), signature)),
+		_ => None,
+	}
 }
 
-/// Why a field or part did not reach the destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropReason {
-	/// The source adapter does not model this field or part.
-	Unread,
-	/// The model holds it, but the destination cannot express it.
-	Unsupported,
+/// Keeps its Gemini name: clients replay carriers already in their histories.
+const CARRIER_PREFIX: &str = "agentgateway.gemini.thought-signature.v1:";
+
+/// Opaque reasoning carries the signature through clients that lack a signature field.
+/// The call ID ties it to the right parallel call without lengthening the public ID.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ToolCallSignatureCarrier<S = String> {
+	pub call_id: S,
+	pub signature: S,
+}
+
+impl<'a> ToolCallSignatureCarrier<&'a str> {
+	pub fn encode(call_id: &'a str, signature: &'a str) -> String {
+		let json = serde_json::to_string(&Self { call_id, signature })
+			.expect("serializing two strings cannot fail");
+		format!("{CARRIER_PREFIX}{json}")
+	}
+}
+
+impl ToolCallSignatureCarrier {
+	/// Recognizes the prefix even when the payload fails to decode.
+	pub fn is_encoded(value: &str) -> bool {
+		value.starts_with(CARRIER_PREFIX)
+	}
+
+	pub fn decode(carrier: &str) -> Option<Self> {
+		serde_json::from_str(carrier.strip_prefix(CARRIER_PREFIX)?).ok()
+	}
+}
+
+/// Older OpenAI chat models have no reasoning support and reject any reasoning effort.
+fn supports_reasoning_effort(model: &str) -> bool {
+	!["gpt-3.5", "gpt-4", "chatgpt-4o"]
+		.iter()
+		.any(|prefix| model.starts_with(prefix))
+}
+
+/// The `(major, minor)` version for a `gpt-<major>[.<minor>][-suffix]` model name, or `None`
+/// for a name outside that scheme (a bare major with no minor parses as `(major, 0)`).
+fn gpt_series_version(model: &str) -> Option<(u32, u32)> {
+	let version = model.strip_prefix("gpt-")?.split('-').next()?;
+	let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+	Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn supports_prompt_cache_breakpoint(model: &str) -> bool {
+	gpt_series_version(model).is_some_and(|version| version >= (5, 6))
+}
+
+// OpenAI's Chat Completions refuses function tools beside reasoning for GPT-5 models after
+// GPT-5.2, so those models get a `reasoning_effort` of `none`. Other models are left unchanged.
+fn chat_completions_tools_require_no_reasoning(model: &str) -> bool {
+	gpt_series_version(model).is_some_and(|version| version >= (5, 3))
 }
 
 #[cfg(test)]

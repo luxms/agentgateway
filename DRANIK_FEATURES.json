@@ -4,8 +4,8 @@
   "default_branch": "dranik",
   "upstream_mirror_branch": "main",
   "synchronization": "manual_on_request",
-  "upstream_main_commit": "974b59e03fdfb4f8529c032803c874ff755227bf",
-  "updated_on": "2026-12-02",
+  "upstream_main_commit": "86fef7a4034564027111ff532c3616bde0888550",
+  "updated_on": "2026-12-28",
   "feature_branch_policy": {
     "base": "upstream/main",
     "integration_branch": "dranik",
@@ -31,5 +31,5 @@
       "integrated_commit": "01748939bcc7a25d956b961d54162601f043ef2d"
     }
   ],
-  "upstream_version": "1.8.1"
+  "upstream_version": "1.9.0-alpha.1"
 }

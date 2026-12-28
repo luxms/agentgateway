@@ -45,14 +45,17 @@ test('Local documentation navigation keeps the gateway sidebar visible', async (
 	await expect(page).toHaveURL(/\/documentation$/);
 	const docs = page.frameLocator('iframe[title="Documentation"]');
 	await expect(docs.getByRole('heading', { name: 'Local guide' })).toBeVisible();
-	await expect(page.locator('.breadcrumb')).toContainText('Documentation');
+	await expect(page.getByRole('link', { name: 'Documentation' })).toHaveAttribute(
+		'aria-current',
+		'page'
+	);
 	await docs.getByRole('link', { name: 'Next article' }).click();
 	await expect(docs.getByRole('heading', { name: 'Next article' })).toBeVisible();
 	await expect(page.locator('.sidebar')).toBeVisible();
 	await expect(page).toHaveURL(/\/documentation$/);
 	await page.reload();
 	await expect(docs.getByRole('heading', { name: 'Local guide' })).toBeVisible();
-	await page.locator('.nav-list').getByRole('link', { name: 'Home', exact: true }).click();
+	await page.locator('.nav-list').getByRole('link', { name: 'Overview', exact: true }).click();
 	await expect(page.locator('iframe[title="Documentation"]')).toHaveCount(0);
 });
 
