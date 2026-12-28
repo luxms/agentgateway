@@ -2515,6 +2515,12 @@ test('email tokenization saves and reloads without changing existing guards', as
 	await expect(
 		page.getByRole('heading', { name: 'Data tokenization (Beta)', exact: true })
 	).toBeVisible();
+	await expect(
+		page.getByText('Global default for email addresses: Disabled', { exact: true })
+	).toBeVisible();
+	await expect(
+		page.getByText('Provider and model settings can override this default.', { exact: true })
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
 	await expect(
 		page.getByText(/Other APIs continue normally without email tokenization/)
@@ -2527,6 +2533,9 @@ test('email tokenization saves and reloads without changing existing guards', as
 		llm: { policies: { guardrails: { ...original, tokenization: { email: true } } } }
 	});
 	await page.reload();
+	await expect(
+		page.getByText('Global default for email addresses: Enabled', { exact: true })
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
 	await expect(page.getByRole('checkbox', { name: 'Email addresses' })).toBeChecked();
 	await page.getByRole('checkbox', { name: 'Email addresses' }).uncheck();
@@ -2540,6 +2549,12 @@ test('email tokenization saves and reloads without changing existing guards', as
 		expect(llm.models).toEqual(models);
 	}
 	await page.reload();
+	await expect(
+		page.getByText('Global default for email addresses: Disabled', { exact: true })
+	).toBeVisible();
+	await expect(
+		page.getByText('Provider and model settings can override this default.', { exact: true })
+	).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
 	await expect(page.getByRole('checkbox', { name: 'Email addresses' })).not.toBeChecked();
 });
@@ -2552,7 +2567,9 @@ test('email tokenization respects file-owned guardrails in hybrid storage', asyn
 	const gateway = await mockGateway(page, config);
 	gateway.useHybridStore();
 	await page.goto('/llm/guardrails');
-	await expect(page.getByText('Email addresses: Enabled', { exact: true })).toBeVisible();
+	await expect(
+		page.getByText('Global default for email addresses: Enabled', { exact: true })
+	).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Edit tokenization', exact: true })).toBeDisabled();
 	expect(gateway.postedConfigs).toHaveLength(0);
 });

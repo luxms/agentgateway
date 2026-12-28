@@ -352,7 +352,11 @@ export function GuardrailsPage() {
 									Edit tokenization
 								</Button>
 							</header>
-							<p>Email addresses: {policy.tokenization?.email ? 'Enabled' : 'Disabled'}</p>
+							<p>
+								Global default for email addresses:{' '}
+								{policy.tokenization?.email ? 'Enabled' : 'Disabled'}
+							</p>
+							<p className="muted-copy">Provider and model settings can override this default.</p>
 						</section>
 					</Panel>
 					{drawer === 'tokenization' && !fileOwned && (
@@ -468,7 +472,6 @@ function TokenizationDrawer(props: {
 				<Checkbox checked={email} onChange={event => setEmail(event.target.checked)}>
 					Email addresses
 				</Checkbox>
-				<p className="muted-copy">Provider and model settings can override this default.</p>
 				<p className="muted-copy">
 					Detects standard ASCII email addresses in message text and tool arguments. Repeated
 					addresses reuse the same token within a request. Tokens are private to each request.

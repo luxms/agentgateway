@@ -616,6 +616,61 @@ pub(in crate::tests) async fn setup_local_llm_config(yaml: &str) -> TestBind {
 	t
 }
 
+fn tokenization_echo_response(model: &str, content: &str, streaming: bool) -> ResponseTemplate {
+	if streaming {
+		// Split inside a token to exercise restoration across SSE chunks (ASCII fixtures).
+		let (start, end) = content.split_at(
+			content
+				.find("<AGW_EMAIL_")
+				.map_or(content.len() / 2, |start| start + 15),
+		);
+		let wire: String = [(start, None), (end, None), ("", Some("stop"))]
+			.into_iter()
+			.map(|(content, finish_reason)| {
+				format!(
+					"data: {}\n\n",
+					json!({
+						"id": "echo", "object": "chat.completion.chunk", "created": 0, "model": model,
+						"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish_reason}]
+					})
+				)
+			})
+			.collect();
+		ResponseTemplate::new(200)
+			.insert_header("content-type", "text/event-stream")
+			.set_body_string(format!("{wire}data: [DONE]\n\n"))
+	} else {
+		ResponseTemplate::new(200).set_body_json(json!({
+			"id": "echo", "object": "chat.completion", "created": 0, "model": model,
+			"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+		}))
+	}
+}
+
+fn tokenization_response_text(body: &[u8], streaming: bool) -> String {
+	if streaming {
+		std::str::from_utf8(body)
+			.unwrap()
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter(|data| *data != "[DONE]")
+			.map(|data| serde_json::from_str::<Value>(data).unwrap())
+			.map(|chunk| {
+				chunk["choices"][0]["delta"]["content"]
+					.as_str()
+					.unwrap_or_default()
+					.to_owned()
+			})
+			.collect::<String>()
+	} else {
+		let value: Value = serde_json::from_slice(body).unwrap();
+		value["choices"][0]["message"]["content"]
+			.as_str()
+			.unwrap()
+			.to_owned()
+	}
+}
+
 #[rstest::rstest]
 #[case::buffered(false)]
 #[case::streaming(true)]
@@ -634,26 +689,7 @@ async fn llm_tokenization_uses_the_selected_concrete_model(#[case] streaming: bo
 			if model == "primary" {
 				return ResponseTemplate::new(503).insert_header("retry-after", "60");
 			}
-			if streaming {
-				let (start, end) = content.split_at(content.len() / 2);
-				let wire: String = [(start, None), (end, None), ("", Some("stop"))]
-					.into_iter()
-					.map(|(content, finish_reason)| {
-						format!("data: {}\n\n", json!({
-							"id": "echo", "object": "chat.completion.chunk", "created": 0, "model": model,
-							"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish_reason}]
-						}))
-					})
-					.collect();
-				ResponseTemplate::new(200)
-					.insert_header("content-type", "text/event-stream")
-					.set_body_string(format!("{wire}data: [DONE]\n\n"))
-			} else {
-				ResponseTemplate::new(200).set_body_json(json!({
-					"id": "echo", "object": "chat.completion", "created": 0, "model": model,
-					"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
-				}))
-			}
+			tokenization_echo_response(model, content, streaming)
 		})
 		.mount(&mock)
 		.await;
@@ -765,27 +801,7 @@ llm:
 		};
 		assert_eq!(response.status(), StatusCode::OK, "{requested}");
 		let body = read_body_raw(response.into_body()).await;
-		let echoed = if streaming {
-			std::str::from_utf8(&body)
-				.unwrap()
-				.lines()
-				.filter_map(|line| line.strip_prefix("data: "))
-				.filter(|data| *data != "[DONE]")
-				.map(|data| serde_json::from_str::<Value>(data).unwrap())
-				.map(|chunk| {
-					chunk["choices"][0]["delta"]["content"]
-						.as_str()
-						.unwrap_or_default()
-						.to_owned()
-				})
-				.collect::<String>()
-		} else {
-			let value: Value = serde_json::from_slice(&body).unwrap();
-			value["choices"][0]["message"]["content"]
-				.as_str()
-				.unwrap()
-				.to_owned()
-		};
+		let echoed = tokenization_response_text(&body, streaming);
 		assert_eq!(echoed, PROMPT, "{requested}");
 		let mut upstream: Vec<Value> = mock
 			.received_requests()
@@ -814,6 +830,113 @@ llm:
 			assert_eq!(primary["messages"][0]["content"], PROMPT);
 		}
 	}
+}
+
+#[rstest::rstest]
+#[case::buffered_off_on(false, false, true)]
+#[case::buffered_on_off(false, true, false)]
+#[case::buffered_on_on(false, true, true)]
+#[case::streaming_off_on(true, false, true)]
+#[case::streaming_on_off(true, true, false)]
+#[case::streaming_on_on(true, true, true)]
+#[tokio::test]
+async fn llm_tokenization_is_isolated_between_retry_attempts(
+	#[case] streaming: bool,
+	#[case] first_enabled: bool,
+	#[case] second_enabled: bool,
+) {
+	const PROMPT: &str = "Hello alice@example.org";
+	let mock = MockServer::start().await;
+	let first_content = std::sync::Mutex::new(None::<String>);
+	Mock::given(wiremock::matchers::path("/v1/chat/completions"))
+		.respond_with(move |request: &wiremock::Request| {
+			let request: Value = serde_json::from_slice(&request.body).unwrap();
+			let model = request["model"].as_str().unwrap();
+			let content = request["messages"][0]["content"].as_str().unwrap();
+			let mut first = first_content.lock().unwrap();
+			if model == "first" {
+				assert!(first.replace(content.to_owned()).is_none());
+				return ResponseTemplate::new(503);
+			}
+			assert_eq!(model, "second");
+			// A token from the failed attempt must remain literal in the successful reply.
+			let reply = format!("{content} | previous attempt: {}", first.as_ref().unwrap());
+			tokenization_echo_response(model, &reply, streaming)
+		})
+		.expect(2)
+		.mount(&mock)
+		.await;
+	let config = format!(
+		r#"
+llm:
+  port: 0
+  policies:
+    retry: {{attempts: 1, codes: [503]}}
+  models:
+  - name: first
+    provider: openAI
+    params: {{baseUrl: '{upstream}/v1'}}
+    guardrails:
+      tokenization: {{email: {first_enabled}}}
+  - name: second
+    provider: openAI
+    params: {{baseUrl: '{upstream}/v1'}}
+    guardrails:
+      tokenization: {{email: {second_enabled}}}
+  virtualModels:
+  - name: retried
+    routing:
+      conditional:
+        targets:
+        - when: "'x-retry-attempt' in request.headers"
+          model: second
+        - model: first
+"#,
+		upstream = mock.uri(),
+	);
+	let gateway = setup_local_llm_config(&config).await;
+	let io = gateway.serve_http(strng::literal!("bind/0"));
+	let body = json!({"model": "retried", "stream": streaming, "messages": [{"role": "user", "content": PROMPT}]});
+	// One client call must cause both attempts inside the gateway's retry loop.
+	let response = send_request_body(
+		io,
+		Method::POST,
+		"http://lo/v1/chat/completions",
+		body.to_string().as_bytes(),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let body = read_body_raw(response.into_body()).await;
+	let requests = mock.received_requests().await.unwrap();
+	assert_eq!(requests.len(), 2);
+	assert!(!requests[0].headers.contains_key("x-retry-attempt"));
+	assert_eq!(requests[1].headers["x-retry-attempt"], "1");
+	let contents: Vec<String> = requests
+		.iter()
+		.zip([("first", first_enabled), ("second", second_enabled)])
+		.map(|(request, (model, enabled))| {
+			let request: Value = serde_json::from_slice(&request.body).unwrap();
+			assert_eq!(request["model"], model);
+			let content = request["messages"][0]["content"].as_str().unwrap();
+			if enabled {
+				assert!(content.starts_with("Hello <AGW_EMAIL_"), "{content}");
+				assert!(!content.contains("alice@example.org"));
+			} else {
+				assert_eq!(content, PROMPT);
+			}
+			content.to_owned()
+		})
+		.collect();
+	if first_enabled && second_enabled {
+		assert_ne!(
+			contents[0], contents[1],
+			"retry must use a fresh token mapping"
+		);
+	}
+	assert_eq!(
+		tokenization_response_text(&body, streaming),
+		format!("{PROMPT} | previous attempt: {}", contents[0]),
+	);
 }
 
 #[tokio::test]
