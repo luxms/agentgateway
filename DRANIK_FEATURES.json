@@ -5,14 +5,16 @@
   "upstream_mirror_branch": "main",
   "synchronization": "manual_on_request",
   "upstream_main_commit": "974b59e03fdfb4f8529c032803c874ff755227bf",
-  "updated_on": "2026-12-21",
+  "updated_on": "2026-12-28",
   "feature_branch_policy": {
     "base": "upstream/main",
     "integration_branch": "dranik",
-    "upstream_pull_request_required": true,
+    "upstream_pull_request_required": false,
     "delete_after": "upstream_pr_merged_and_integrated_into_dranik",
     "delete_on_fork_pr_merge": false,
-    "preserve_dranik_only_changes": true
+    "preserve_dranik_only_changes": true,
+    "name_prefix": "feat/",
+    "upstream_pull_request_policy": "best_effort_from_feature_branch"
   },
   "features": [
     {
@@ -32,15 +34,15 @@
     },
     {
       "id": "email-pseudonymization-overrides",
-      "title": "Email pseudonymization overrides",
-      "branch": "flow/release/task-7",
-      "branch_role": "dranik_integration",
-      "fork_pr": "https://github.com/luxms/agentgateway/pull/2",
+      "title": "Scoped email tokenization overrides",
+      "branch": "feat/scoped-email-tokenization",
+      "branch_role": "feature",
+      "fork_pr": "https://github.com/luxms/agentgateway/pull/3",
       "upstream_pr": null,
       "upstream_status": "needs_upstream_pr",
       "dranik_only": true,
-      "integrated_into_dranik": true,
-      "integrated_commit": "5430c25563520217f29667cad6a6d19aefbe53de",
+      "integrated_into_dranik": false,
+      "integrated_commit": null,
       "commits": [
         {
           "fork_commit": "5430c25563520217f29667cad6a6d19aefbe53de",
@@ -50,14 +52,17 @@
           "purpose": "Publish the accepted configuration, routing, persistence, regression tests and documentation."
         }
       ],
-      "last_verified_at": "2026-12-21T14:03:50Z",
+      "last_verified_at": "2026-12-28",
       "evidence": {
-        "fork_pull_request": "https://github.com/luxms/agentgateway/pull/2",
-        "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Aflow%2Frelease%2Ftask-7",
+        "fork_pull_request": "https://github.com/luxms/agentgateway/pull/3",
+        "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Afeat%2Fscoped-email-tokenization",
         "upstream_pr_search": "https://github.com/agentgateway/agentgateway/pulls?q=is%3Apr+%22pseudonymization%22",
-        "upstream_result": "No upstream pull request was found for this release."
-      }
+        "upstream_result": "No upstream pull request was found for this release.",
+        "integration_status": "Implementation commit 5430c25563520217f29667cad6a6d19aefbe53de is not an ancestor of dranik b145cc96a27407b871873c70e51f887e32515d5a; fork PR remains open."
+      },
+      "previous_fork_pr": "https://github.com/luxms/agentgateway/pull/2"
     }
   ],
-  "upstream_version": "1.8.1"
+  "upstream_version": "1.8.1",
+  "release_branch": "dranik"
 }
