@@ -1,3 +1,29 @@
+# Luxms branch workflow
+
+These rules apply to the `luxms/agentgateway` fork. The branch and feature registry
+is [DRANIK_FEATURES.json](DRANIK_FEATURES.json).
+
+- `main` is an exact mirror of `agentgateway/agentgateway:main`. Keep fork-specific
+  commits and documentation on `dranik` or feature branches.
+- `dranik` is the release branch for the Luxms fork and the repository's default
+  branch. Integrate upstream updates and Luxms features here before releasing.
+- Feature branch names start with `feat/`. Merge feature branches into `dranik`.
+  Make a best effort to submit upstream PRs from the feature branches as well.
+- Delete a feature branch **only after** its feature has been merged into both
+  `dranik` **and** the upstream repository. A fork PR merge alone is insufficient.
+  Keep branches for features that remain fork-only.
+
+Synchronization is manual, on request. Fast-forward `main` to upstream `main`,
+then merge upstream updates into `dranik` when requested. For upstream-targeted
+features, start from upstream `main` where practical and merge upstream updates
+into each feature branch separately. Keep unrelated Dranik features out of
+upstream PRs.
+
+Record feature branches, PR links and verified integration commits in
+`DRANIK_FEATURES.json`. Preserve historical records, and mark a feature as
+integrated only after verifying its merge. Branch renames retain implementation
+history and require updating PR links and registry entries.
+
 # Quickstart (GitHub, no local install)
 
 1. Click **Code → Create codespace on main**.
