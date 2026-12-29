@@ -28,6 +28,7 @@ import { McpServersPage } from '@/pages/McpServers';
 import { ModelsPage } from '@/pages/Models';
 import { PlaygroundPage } from '@/pages/Playground';
 import { McpPoliciesPage, PoliciesPage } from '@/pages/Policies';
+import { AboutSettingsPage } from '@/pages/settings/About';
 import { AuthenticationSettingsPage } from '@/pages/settings/AuthenticationSettings';
 import { ClientSetupSettingsPage } from '@/pages/settings/ClientSetupSettings';
 import { ObservabilitySettingsPage } from '@/pages/settings/ObservabilitySettings';
@@ -278,6 +279,12 @@ const observabilitySettingsRoute = createRoute({
 	component: ObservabilitySettingsPage
 });
 
+const aboutSettingsRoute = createRoute({
+	getParentRoute: () => settingsRoute,
+	path: '/about',
+	component: AboutSettingsPage
+});
+
 function RawConfigRoute() {
 	return (
 		<React.Suspense
@@ -327,7 +334,8 @@ const router = createRouter({
 				settingsIndexRoute,
 				uiSettingsRoute,
 				clientSetupSettingsRoute,
-				observabilitySettingsRoute
+				observabilitySettingsRoute,
+				aboutSettingsRoute
 			]),
 			rawConfigRoute
 		])

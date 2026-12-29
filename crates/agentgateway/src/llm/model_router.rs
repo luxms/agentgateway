@@ -6,7 +6,6 @@ use bytes::Bytes;
 use futures_util::stream;
 use headers::{ContentEncoding, HeaderMapExt};
 use itertools::Itertools;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use rand::seq::IndexedRandom;
 use serde_json::Value;
 
@@ -154,7 +153,7 @@ static SERVING_ENDPOINTS: LazyLock<Vec<ServingEndpoint>> = LazyLock::new(|| {
 			"embedContent|batchEmbedContents",
 			Detect,
 			Op::Embeddings,
-			false,
+			true,
 		),
 	] {
 		endpoints.push(ServingEndpoint {
@@ -886,17 +885,12 @@ impl ModelRouter {
 				&& model.serves(requested_model, route)
 				&& header_matches(&model.header_matches, req)
 		};
-		let Some(model) = self
-			.models
-			.iter()
-			.find(|model| matches(model) && model_authorized(model, req))
-		else {
-			return if self.models.iter().any(matches) {
-				Err(())
-			} else {
-				Ok(None)
-			};
+		let Some(model) = self.models.iter().find(|model| matches(model)) else {
+			return Ok(None);
 		};
+		if !model_authorized(model, req) {
+			return Err(());
+		}
 		Ok(Some(ResolvedBackend {
 			backend: model.backend.clone(),
 			route_type: model
@@ -1271,25 +1265,10 @@ pub(crate) fn rewrite_uri_model(req: &mut Request, target: &str) -> RouterResult
 }
 
 pub(crate) fn rewrite_path_model(path: &str, target: &str) -> Option<String> {
-	if let Some((prefix, _, method)) = llm::types::detect::vertex_publisher_model_path(path) {
+	if let Some((prefix, _, method)) = llm::types::detect::google_model_path(path) {
 		return Some(format!(
 			"{prefix}/models/{}:{method}",
-			encode_model_path_segment(target)
-		));
-	}
-	if path.ends_with(":generateContent")
-		|| path.ends_with(":streamGenerateContent")
-		|| path.ends_with(":countTokens")
-	{
-		if path.contains("/publishers/") {
-			return None;
-		}
-		// Gemini API: /v1beta/models/{model}:{suffix}
-		let (prefix, rest) = path.split_once("/models/")?;
-		let (_, suffix) = rest.split_once(':')?;
-		return Some(format!(
-			"{prefix}/models/{}:{suffix}",
-			encode_model_path_segment(target)
+			agent_llm::model_path::encode_segment(target)
 		));
 	}
 	for suffix in [
@@ -1303,16 +1282,11 @@ pub(crate) fn rewrite_path_model(path: &str, target: &str) -> Option<String> {
 		{
 			return Some(format!(
 				"{prefix}/model/{}{suffix}",
-				encode_model_path_segment(target)
+				agent_llm::model_path::encode_segment(target)
 			));
 		}
 	}
 	None
-}
-
-fn encode_model_path_segment(model: &str) -> String {
-	const MODEL_SEGMENT: &AsciiSet = &CONTROLS.add(b'/').add(b'%');
-	utf8_percent_encode(model, MODEL_SEGMENT).to_string()
 }
 
 pub fn multipart_boundary(req: &Request) -> Option<String> {
@@ -2167,6 +2141,25 @@ mod tests {
 
 		assert!(model_authorized(&model, &allowed));
 		assert!(!model_authorized(&model, &denied));
+
+		let wildcard = ModelRoute {
+			name: "gpt-*".to_string(),
+			policies: ModelRoutePolicies {
+				authorization: None,
+				..model.policies.clone()
+			},
+			..model.clone()
+		};
+		let router = ModelRouter::new(vec![model, wildcard], vec![]);
+		assert!(matches!(
+			router.resolve_concrete_model("gpt-5-mini", None, false, &allowed),
+			Ok(Some(_))
+		));
+		assert!(
+			router
+				.resolve_concrete_model("gpt-5-mini", None, false, &denied)
+				.is_err()
+		);
 	}
 
 	#[test]
@@ -2315,10 +2308,6 @@ mod tests {
 				"/v1/projects/p/locations/global/publishers//models/virtual:countTokens",
 				"gemini-2.5-flash",
 			),
-			None
-		);
-		assert_eq!(
-			rewrite_path_model("/v1beta/models/virtual:embedContent", "gemini-2.5-flash"),
 			None
 		);
 	}

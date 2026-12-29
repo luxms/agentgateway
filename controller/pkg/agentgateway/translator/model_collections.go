@@ -61,6 +61,15 @@ func TranslateModel(ctx RouteContext, obj *agentgateway.AgentgatewayModel) (*age
 	if status == nil {
 		return &agentgateway.AgentgatewayModelStatus{}, resources
 	}
+	var deprecations []string
+	if policies := obj.Spec.Policies; policies != nil {
+		deprecations = plugins.PromptGuardDeprecations(policies.PromptGuard, "spec.policies.promptGuard")
+	}
+	for i, parent := range status.Parents {
+		if string(parent.ControllerName) == ctx.ControllerName {
+			status.Parents[i].Conditions = plugins.UpdateDeprecatedCondition(parent.Conditions, obj.Generation, deprecations)
+		}
+	}
 	return &agentgateway.AgentgatewayModelStatus{Parents: status.Parents}, resources
 }
 
@@ -975,6 +984,9 @@ func validateModelBaseURL(model *agentgateway.AgentgatewayModelSpec) error {
 	if model.Provider != nil && *model.Provider == agentgateway.ModelProviderOllama && baseURL == "" {
 		return fmt.Errorf("ollama requires baseURL")
 	}
+	if model.Provider != nil && *model.Provider == agentgateway.ModelProviderWorkersAI && baseURL == "" {
+		return fmt.Errorf("workersai requires baseURL")
+	}
 	if baseURL == "" {
 		return nil
 	}
@@ -1046,6 +1058,8 @@ func modelProviderPreset(provider agentgateway.ModelProvider) (api.AIBackend_Pro
 		return api.AIBackend_PROVIDER_PRESET_NEBIUS, true
 	case agentgateway.ModelProviderCoreWeave:
 		return api.AIBackend_PROVIDER_PRESET_COREWEAVE, true
+	case agentgateway.ModelProviderWorkersAI:
+		return api.AIBackend_PROVIDER_PRESET_WORKERSAI, true
 	default:
 		return api.AIBackend_PROVIDER_PRESET_UNSPECIFIED, false
 	}
