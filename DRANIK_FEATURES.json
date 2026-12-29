@@ -5,7 +5,7 @@
   "upstream_mirror_branch": "main",
   "synchronization": "manual_on_request",
   "upstream_main_commit": "86fef7a4034564027111ff532c3616bde0888550",
-  "updated_on": "2026-12-28",
+  "updated_on": "2026-12-29",
   "feature_branch_policy": {
     "base": "upstream/main",
     "integration_branch": "dranik",
@@ -51,15 +51,22 @@
           "upstream_status": "open",
           "kind": "implementation",
           "purpose": "Publish the accepted configuration, routing, persistence, regression tests and documentation."
+        },
+        {
+          "fork_commit": "46ea4f53612335cf036e7232090379968173bac8",
+          "upstream_commit": null,
+          "upstream_status": "open",
+          "kind": "implementation",
+          "purpose": "Add provider and model email-tokenization UI controls, inheritance previews and regression tests."
         }
       ],
-      "last_verified_at": "2026-12-28",
+      "last_verified_at": "2026-12-29",
       "evidence": {
         "fork_pull_request": "https://github.com/luxms/agentgateway/pull/3",
         "upstream_branch_query": "https://api.github.com/repos/agentgateway/agentgateway/pulls?state=all&base=main&head=luxms%3Afeat%2Femail-tokenization",
         "upstream_pr_search": "https://github.com/agentgateway/agentgateway/pulls?q=is%3Apr+%22pseudonymization%22",
         "upstream_result": "Combined upstream PR #5143 is open and has not been merged.",
-        "integration_status": "Implementation commit 5430c25563520217f29667cad6a6d19aefbe53de is not an ancestor of dranik 213a7058e169989d611bb75cfe02082f85af3de3; fork PR #3 remains open."
+        "integration_status": "UI commit 46ea4f53612335cf036e7232090379968173bac8 is not an ancestor of dranik 39ea76ff88a73e7cdd2f6b6ee17594e739221d5b; fork PR #3 remains open."
       },
       "previous_fork_pr": "https://github.com/luxms/agentgateway/pull/2",
       "upstream_submission_branch": "feat/email-tokenization"
@@ -75,8 +82,9 @@
         "streaming_token_reassembly",
         "feat/scoped-email-tokenization"
       ],
-      "head_commit": "c6cb99580f064e81a3f0859aa0bc97d617d85f70",
-      "supersedes_upstream_pr": "https://github.com/agentgateway/agentgateway/pull/4349"
+      "head_commit": "b4d7cea0eb6d77ad300d64276db6132d5f45a68d",
+      "supersedes_upstream_pr": "https://github.com/agentgateway/agentgateway/pull/4349",
+      "last_verified_at": "2026-12-29"
     }
   ],
   "upstream_version": "1.9.0-alpha.1",
