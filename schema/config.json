@@ -6206,8 +6206,7 @@
       "properties": {
         "email": {
           "description": "Replace standard email addresses in Chat Completions text with request-scoped tokens and restore them in replies, including streams.",
-          "type": "boolean",
-          "default": false
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -14508,6 +14507,17 @@
               "type": "null"
             }
           ]
+        },
+        "guardrails": {
+          "description": "Guardrail defaults for models referencing this provider.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalLLMProviderGuardrails"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -14521,6 +14531,23 @@
           }
         }
       ]
+    },
+    "LocalLLMProviderGuardrails": {
+      "type": "object",
+      "properties": {
+        "tokenization": {
+          "description": "Reversible replacement of sensitive text before provider calls.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokenization"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "LocalLLMModels": {
       "type": "object",
