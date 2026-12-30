@@ -2653,7 +2653,9 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		await page.getByRole('option', { name: mode, exact: true }).click();
 		if (mode === 'Enabled') {
 			await expect(
-				page.getByText(/contains exactly one built-in SSN Reject or Mask rule/)
+				page.getByText(
+					/contains exactly one built-in SSN or Canadian SIN rule using Reject or Mask/
+				)
 			).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
 		}
@@ -2670,27 +2672,29 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-for (const action of [undefined, 'mask']) {
-	test(`streaming guardrail settings allow a single SSN mask (${action ?? 'implicit'})`, async ({
-		page
-	}) => {
-		const config = emptyConfig();
-		const response = [{ regex: { ...(action ? { action } : {}), rules: [{ builtin: 'ssn' }] } }];
-		(config.llm as Record<string, unknown>).policies = { guardrails: { response } };
-		const gateway = await mockGateway(page, config);
-		await page.goto('/llm/guardrails');
-		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
-		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
-		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
-		await expect(
-			page.getByText(/Mask supports content and refusal; nonempty reasoning is rejected/)
-		).toBeVisible();
-		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
-		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
-		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
-			guardrails: { streaming: 'Enabled', response }
+for (const builtin of ['ssn', 'caSin']) {
+	for (const action of [undefined, 'mask']) {
+		test(`streaming guardrail settings allow a single ${builtin} mask (${action ?? 'implicit'})`, async ({
+			page
+		}) => {
+			const config = emptyConfig();
+			const response = [{ regex: { ...(action ? { action } : {}), rules: [{ builtin }] } }];
+			(config.llm as Record<string, unknown>).policies = { guardrails: { response } };
+			const gateway = await mockGateway(page, config);
+			await page.goto('/llm/guardrails');
+			await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+			await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+			await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+			await expect(
+				page.getByText(/Mask supports content and refusal; nonempty reasoning is rejected/)
+			).toBeVisible();
+			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+			await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+			expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+				guardrails: { streaming: 'Enabled', response }
+			});
 		});
-	});
+	}
 }
 
 test('streaming guardrail settings reject a combined SSN mask policy', async ({ page }) => {
@@ -2701,6 +2705,25 @@ test('streaming guardrail settings reject a combined SSN mask policy', async ({ 
 				{ regex: { action: 'mask', rules: [{ builtin: 'ssn' }] } },
 				{ regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
 			]
+		}
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+	await expect(page.getByText(/Response guard 1 uses Mask/)).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(gateway.postedConfigs).toHaveLength(0);
+});
+
+test('streaming guardrail settings reject mixed SSN and SIN rules in one mask guard', async ({
+	page
+}) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: {
+			response: [{ regex: { action: 'mask', rules: [{ builtin: 'ssn' }, { builtin: 'caSin' }] } }]
 		}
 	};
 	const gateway = await mockGateway(page, config);
