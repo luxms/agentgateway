@@ -1,16 +1,31 @@
-//! Ordered original-wire commitments for the single built-in SSN Reject capability.
+//! Ordered original-wire commitments for the single built-in SSN Reject/Mask capabilities.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Range;
 
 use agent_llm::parse::sse_decoder::SseFrame;
+use bytes::Bytes;
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
+use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 use super::streaming_ssn::{SEMANTIC_QUANTUM, SsnCommitState};
 
 type Key = (u64, &'static str);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifiedAction {
+	Reject,
+	Mask,
+}
+
+pub(super) struct PreparedRelease {
+	pub through_wire: u64,
+	pub replacements: Vec<(Range<u64>, Bytes)>,
+	pub masked: bool,
+}
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -21,10 +36,25 @@ struct Channel {
 	text: SsnCommitState,
 	waiters: VecDeque<(u64, u64)>, // original field end, retained event id
 	finished: bool,
+	edits: VecDeque<Range<u64>>,
+	released: u64,
+}
+
+struct EventField {
+	key: Key,
+	choice_position: usize,
+	source: Range<u64>,
+}
+
+struct MaskEvent {
+	value: Option<Value>,
+	fields: Vec<EventField>,
+	json_charge: usize,
 }
 
 struct RetainedEvent {
-	wire_end: u64,
+	wire: Range<u64>,
+	mask: Option<MaskEvent>,
 	unresolved: usize,
 	complete: bool,
 	terminal: bool,
@@ -47,6 +77,13 @@ struct ActiveEvent {
 
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
+	action: VerifiedAction,
+	limit: usize,
+	wire_limit: usize,
+	last_wire_end: u64,
+	json_bytes: usize,
+	retained_fields: usize,
+	edits: usize,
 	channels: BTreeMap<Key, Channel>,
 	events: BTreeMap<u64, RetainedEvent>,
 	active: Option<ActiveEvent>,
@@ -62,9 +99,19 @@ pub(super) struct CommittedChatInspection {
 }
 
 impl CommittedChatInspection {
-	pub(super) fn new(limit: usize) -> Self {
+	pub(super) fn new(limit: usize, action: VerifiedAction) -> Self {
 		Self {
 			protocol: ChatEventState::new(Some(limit)),
+			action,
+			limit,
+			wire_limit: limit
+				.checked_mul(4)
+				.and_then(|v| v.checked_add(8))
+				.unwrap_or(0),
+			last_wire_end: 0,
+			json_bytes: 0,
+			retained_fields: 0,
+			edits: 0,
 			channels: BTreeMap::new(),
 			events: BTreeMap::new(),
 			active: None,
@@ -125,6 +172,7 @@ impl CommittedChatInspection {
 		let mut finished = VecDeque::new();
 		let mut terminal = false;
 		let mut value = None;
+		let mut mask = None;
 		match frame {
 			Some(SseFrame::TooLarge) => return Err(error("verified Chat SSE event exceeds its budget")),
 			Some(SseFrame::Event(data)) if data.as_ref() == b"[DONE]" => {
@@ -132,6 +180,18 @@ impl CommittedChatInspection {
 				terminal = true;
 			},
 			Some(SseFrame::Event(data)) => {
+				if self.action == VerifiedAction::Mask {
+					self.json_bytes = self
+						.json_bytes
+						.checked_add(data.len())
+						.filter(|bytes| *bytes <= self.wire_limit)
+						.ok_or_else(|| error("verified Chat retained JSON budget exceeded"))?;
+					mask = Some(MaskEvent {
+						value: None,
+						fields: Vec::new(),
+						json_charge: data.len(),
+					});
+				}
 				let parsed = super::streaming_json::from_slice(&data)
 					.map_err(|_| error("invalid verified Chat event JSON"))?;
 				finished = self
@@ -139,6 +199,11 @@ impl CommittedChatInspection {
 					.observe_json(&parsed, self.max_choices, |text| {
 						if text.text.is_empty() {
 							return Ok(());
+						}
+						if self.action == VerifiedAction::Mask && !matches!(text.field, "content" | "refusal") {
+							return Err(error(
+								"incremental SSN masking does not support nonempty reasoning fields; use content and refusal",
+							));
 						}
 						let key = (text.choice_index, text.field);
 						if !self.channels.contains_key(&key) && self.channels.len() >= self.max_channels {
@@ -153,6 +218,17 @@ impl CommittedChatInspection {
 							.observed()
 							.checked_add(text.text.len() as u64)
 							.ok_or_else(|| error("verified Chat field offset overflow"))?;
+						if let Some(mask) = &mut mask {
+							if self.retained_fields >= self.max_fields {
+								return Err(error("verified Chat retained field limit exceeded"));
+							}
+							self.retained_fields += 1;
+							mask.fields.push(EventField {
+								key,
+								choice_position: text.choice_position,
+								source: channel.text.observed()..end,
+							});
+						}
 						channel.waiters.push_back((end, id));
 						self.associations += 1;
 						fields.push_back(ActiveField {
@@ -171,12 +247,14 @@ impl CommittedChatInspection {
 		self.events.insert(
 			id,
 			RetainedEvent {
-				wire_end,
+				wire: self.last_wire_end..wire_end,
+				mask,
 				unresolved: fields.len(),
 				complete: !active,
 				terminal,
 			},
 		);
+		self.last_wire_end = wire_end;
 		if active {
 			self.active = Some(ActiveEvent {
 				id,
@@ -203,15 +281,37 @@ impl CommittedChatInspection {
 					.expect("shared classifier checked field");
 			let remaining = &text[field.offset..];
 			let mut size = remaining.len().min(SEMANTIC_QUANTUM);
+			// Charge both the scan context and a possible new retained tail, in addition
+			// to all existing channel tails, before allocating either copy.
+			let working_limit = self.limit.saturating_sub(self.pending_bytes) / 2;
+			if self.action == VerifiedAction::Mask {
+				size =
+					size.min(working_limit.saturating_sub(self.channels[&field.key].text.retained_len()));
+			}
 			while !remaining.is_char_boundary(size) {
 				size -= 1;
+			}
+			if size == 0 {
+				return Err(error("SSN candidate text budget exceeded"));
 			}
 			let channel = self
 				.channels
 				.get_mut(&field.key)
 				.expect("registered channel");
 			let before = channel.text.retained_len();
-			let blocked = channel.text.append(&remaining[..size])?;
+			let blocked = match self.action {
+				VerifiedAction::Reject => channel.text.append(&remaining[..size])?,
+				VerifiedAction::Mask => {
+					let edits = channel.text.append_mask(
+						&remaining[..size],
+						working_limit,
+						self.max_fields.saturating_sub(self.edits),
+					)?;
+					self.edits += edits.len();
+					channel.edits.extend(edits);
+					false
+				},
+			};
 			self.inspected_text = true;
 			self.pending_bytes = self
 				.pending_bytes
@@ -228,7 +328,7 @@ impl CommittedChatInspection {
 			}
 		} else if let Some(choice) = active.finished.pop_front() {
 			for field in FIELDS {
-				if self.finish_channel((choice, field)) {
+				if self.finish_channel((choice, field))? {
 					return Ok(true);
 				}
 			}
@@ -239,7 +339,7 @@ impl CommittedChatInspection {
 			}
 			.map(|(key, _)| *key);
 			if let Some(key) = next {
-				if self.finish_channel(key) {
+				if self.finish_channel(key)? {
 					return Ok(true);
 				}
 				active.last_finished = Some(key);
@@ -247,32 +347,44 @@ impl CommittedChatInspection {
 				active.finish_all = false;
 			}
 		} else {
-			self
-				.events
-				.get_mut(&active.id)
-				.expect("active event")
-				.complete = true;
+			let event = self.events.get_mut(&active.id).expect("active event");
+			if let Some(mask) = &mut event.mask {
+				mask.value = active.value.take();
+			}
+			event.complete = true;
 			return Ok(false);
 		}
 		self.active = Some(active);
 		Ok(false)
 	}
 
-	fn finish_channel(&mut self, key: Key) -> bool {
+	fn finish_channel(&mut self, key: Key) -> Result<bool, crate::http::Error> {
 		let Some(channel) = self.channels.get_mut(&key) else {
-			return false;
+			return Ok(false);
 		};
 		if channel.finished {
-			return false;
+			return Ok(false);
 		}
 		let before = channel.text.retained_len();
-		if channel.text.finish() {
-			return true;
+		match self.action {
+			VerifiedAction::Reject => {
+				if channel.text.finish() {
+					return Ok(true);
+				}
+			},
+			VerifiedAction::Mask => {
+				let edits = channel.text.finish_mask(
+					self.limit.saturating_sub(self.pending_bytes) / 2,
+					self.max_fields.saturating_sub(self.edits),
+				)?;
+				self.edits += edits.len();
+				channel.edits.extend(edits);
+			},
 		}
 		self.pending_bytes -= before;
 		channel.finished = true;
 		self.resolve(key);
-		false
+		Ok(false)
 	}
 
 	fn resolve(&mut self, key: Key) {
@@ -292,17 +404,162 @@ impl CommittedChatInspection {
 		}
 	}
 
-	/// Retire only consecutive ready records; neither controls nor another choice may overtake.
-	pub(super) fn take_ready(&mut self) -> Option<u64> {
-		let mut end = None;
-		for _ in 0..32 {
-			if !self.events.first_key_value().is_some_and(|(_, event)| {
-				event.complete && event.unresolved == 0 && (!event.terminal || self.eof_validated)
-			}) {
+	/// Prepare a bounded consecutive prefix before retiring any state or releasing raw bytes.
+	pub(super) fn prepare_ready(
+		&mut self,
+		wire_base: u64,
+		wire: &[u8],
+	) -> Result<Option<PreparedRelease>, crate::http::Error> {
+		let mut ids = Vec::new();
+		let mut replacements = Vec::new();
+		let mut output_bytes = 0usize;
+		let mut through_wire = wire_base;
+		let mut edit_positions = BTreeMap::<Key, usize>::new();
+		for (&id, event) in self.events.iter_mut().take(32) {
+			if !(event.complete && event.unresolved == 0 && (!event.terminal || self.eof_validated)) {
 				break;
 			}
-			end = Some(self.events.pop_first().unwrap().1.wire_end);
+			let mut changed = false;
+			if let Some(mask) = &mut event.mask {
+				let value = mask.value.as_mut().expect("completed Mask event owns JSON");
+				let mut projected_bytes = 0usize;
+				for field in &mask.fields {
+					let text = value["choices"][field.choice_position]["delta"][field.key.1]
+						.as_str()
+						.expect("validated field");
+					if let Some(projected) = project_field(
+						text,
+						&field.source,
+						&self.channels[&field.key].edits,
+						edit_positions.entry(field.key).or_default(),
+						self.limit.saturating_sub(projected_bytes),
+					)? {
+						projected_bytes += projected.len();
+						value["choices"][field.choice_position]["delta"][field.key.1] =
+							Value::String(projected);
+						changed = true;
+					}
+				}
+				if changed {
+					let data = bounded_json(value, self.limit)?;
+					let start = event
+						.wire
+						.start
+						.checked_sub(wire_base)
+						.and_then(|n| usize::try_from(n).ok())
+						.ok_or_else(|| error("verified Chat release offset invalid"))?;
+					let end = event
+						.wire
+						.end
+						.checked_sub(wire_base)
+						.and_then(|n| usize::try_from(n).ok())
+						.ok_or_else(|| error("verified Chat release offset invalid"))?;
+					let raw = wire
+						.get(start..end)
+						.ok_or_else(|| error("verified Chat release range invalid"))?;
+					let mut output = LimitedWriter::new(self.wire_limit.saturating_sub(output_bytes));
+					replace_data(raw, &data, &mut output)?;
+					let bytes = Bytes::from(output.into_bytes());
+					output_bytes = output_bytes
+						.checked_add(bytes.len())
+						.ok_or_else(|| error("verified Chat prepared output budget exceeded"))?;
+					replacements.push((event.wire.clone(), bytes));
+				}
+			}
+			if !changed {
+				let size = usize::try_from(event.wire.end - event.wire.start)
+					.map_err(|_| error("verified Chat release offset invalid"))?;
+				output_bytes = output_bytes
+					.checked_add(size)
+					.filter(|n| *n <= self.wire_limit)
+					.ok_or_else(|| error("verified Chat prepared output budget exceeded"))?;
+			}
+			through_wire = event.wire.end;
+			ids.push(id);
 		}
-		end
+		if ids.is_empty() {
+			return Ok(None);
+		}
+		for id in ids {
+			let event = self.events.remove(&id).expect("prepared retained event");
+			if let Some(mask) = event.mask {
+				self.json_bytes -= mask.json_charge;
+				self.retained_fields -= mask.fields.len();
+				for field in mask.fields {
+					let channel = self
+						.channels
+						.get_mut(&field.key)
+						.expect("retained field channel");
+					channel.released = field.source.end;
+					while channel
+						.edits
+						.front()
+						.is_some_and(|edit| edit.end <= channel.released)
+					{
+						channel.edits.pop_front();
+						self.edits -= 1;
+					}
+				}
+			}
+		}
+		Ok(Some(PreparedRelease {
+			through_wire,
+			masked: !replacements.is_empty(),
+			replacements,
+		}))
 	}
+}
+
+/// Project from original source coordinates; a cross-delta edit emits its marker only once.
+fn project_field(
+	text: &str,
+	source: &Range<u64>,
+	edits: &VecDeque<Range<u64>>,
+	edit_position: &mut usize,
+	limit: usize,
+) -> Result<Option<String>, crate::http::Error> {
+	let mut output = String::new();
+	let mut cursor = source.start;
+	let mut changed = false;
+	let push = |output: &mut String, part: &str| -> Result<(), crate::http::Error> {
+		if part.len() > limit.saturating_sub(output.len()) {
+			return Err(error("verified Chat projected text budget exceeded"));
+		}
+		output.push_str(part);
+		Ok(())
+	};
+	while let Some(edit) = edits.get(*edit_position) {
+		if edit.end <= source.start {
+			*edit_position += 1;
+			continue;
+		}
+		if edit.start >= source.end {
+			break;
+		}
+		changed = true;
+		let before = edit.start.max(source.start);
+		if cursor < before {
+			let part = text
+				.get((cursor - source.start) as usize..(before - source.start) as usize)
+				.ok_or_else(|| error("verified Chat edit offset invalid"))?;
+			push(&mut output, part)?;
+		}
+		if source.start <= edit.start {
+			push(&mut output, "<SSN>")?;
+		}
+		cursor = edit.end.min(source.end);
+		if edit.end <= source.end {
+			*edit_position += 1;
+		} else {
+			break;
+		}
+	}
+	if !changed {
+		return Ok(None);
+	}
+	let remainder = text
+		.get((cursor - source.start) as usize..)
+		.ok_or_else(|| error("verified Chat edit offset invalid"))?;
+	push(&mut output, remainder)?;
+	Ok(Some(output))
 }

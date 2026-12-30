@@ -52,6 +52,42 @@ impl PatternRecognizer {
 				.is_some_and(|found| terminal || found.end() < text.len())
 		})
 	}
+
+	/// SSN-only positive-width search; complete recognizers retain captures_iter semantics.
+	pub(super) fn final_spans_from(
+		&self,
+		text: &str,
+		start: usize,
+		terminal: bool,
+		limit: usize,
+	) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
+		let mut spans = Vec::new();
+		for pattern in &self.patterns {
+			let mut cursor = start;
+			while let Some(found) = pattern.regex.find_at(text, cursor) {
+				if !terminal && found.end() == text.len() {
+					break;
+				}
+				if spans.len() >= limit {
+					return Err("SSN candidate span limit exceeded");
+				}
+				spans.push(found.range());
+				cursor = found.end();
+			}
+		}
+		spans.sort_unstable_by_key(|span| (span.start, span.end));
+		let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+		for span in spans {
+			if let Some(previous) = merged.last_mut()
+				&& span.start < previous.end
+			{
+				previous.end = previous.end.max(span.end);
+			} else {
+				merged.push(span);
+			}
+		}
+		Ok(merged)
+	}
 }
 
 impl Recognizer for PatternRecognizer {

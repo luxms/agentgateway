@@ -1,7 +1,7 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
 //! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
-//! and the explicitly selected single SSN Reject Chat capability.
+//! and the explicitly selected single SSN Reject/Mask Chat capabilities.
 //!
 //! Legacy **windowed guardrail evaluation**:
 //!
@@ -25,7 +25,8 @@
 //!
 //! The verified SSN engine instead advances real per-channel commitment frontiers,
 //! withholding every original event that intersects unresolved text. It never falls
-//! back to windows and does not certify other Enabled rule combinations or masking.
+//! back to windows. Mask additionally projects committed source edits, initially only
+//! for content/refusal; other Enabled combinations remain outside these guarantees.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -43,7 +44,7 @@ use tokio_util::codec::Decoder;
 use tracing::warn;
 
 use super::streaming_chat::{self, ChatTextField};
-use super::streaming_committed_chat::CommittedChatInspection;
+use super::streaming_committed_chat::{CommittedChatInspection, PreparedRelease, VerifiedAction};
 use super::{FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome};
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -645,9 +646,34 @@ impl GuardedSseBody {
 		buffer_limit: usize,
 		logger: Option<crate::llm::AmendOnDrop>,
 	) -> Self {
+		Self::configured_ssn(
+			inner,
+			guard,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+			VerifiedAction::Reject,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn configured_ssn(
+		inner: agent_http::RawBody,
+		guard: ResponseGuard,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+		action: VerifiedAction,
+	) -> Self {
 		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
 		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
-			inspection: CommittedChatInspection::new(buffer_limit),
+			inspection: CommittedChatInspection::new(buffer_limit, action),
 			guard,
 			metric: StreamGuardMetric {
 				client,
@@ -658,6 +684,54 @@ impl GuardedSseBody {
 			llm,
 		}));
 		body
+	}
+
+	/// Verified single SSN Mask/messages plan. Only content/refusal may contain text.
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_ssn_mask(
+		inner: agent_http::RawBody,
+		guard: ResponseGuard,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		agent_http::RawBody::new(Self::configured_verified_ssn_mask(
+			inner,
+			guard,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+		))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn configured_verified_ssn_mask(
+		inner: agent_http::RawBody,
+		guard: ResponseGuard,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		Self::configured_ssn(
+			inner,
+			guard,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+			VerifiedAction::Mask,
+		)
 	}
 
 	fn with_options(
@@ -881,15 +955,37 @@ impl http_body::Body for GuardedSseBody {
 				GuardedBodyState::Buffering => {
 					steps += 1;
 					if let InspectionEngine::Chat(chat) = this.engine {
-						let ready = chat.inspection.take_ready();
+						let ready = match chat
+							.inspection
+							.prepare_ready(*this.wire_base, this.held_wire)
+						{
+							Ok(ready) => ready,
+							Err(error) => {
+								*this.state = GuardedBodyState::Failed(error);
+								continue;
+							},
+						};
 						let complete = chat.inspection.is_complete();
 						if ready.is_some() || complete {
+							if ready.as_ref().is_some_and(|ready| ready.masked) {
+								chat.record(GuardrailAction::Mask);
+							}
 							if complete && chat.inspection.inspected_text() {
 								chat.record(GuardrailAction::Allow);
 							}
-							let release = ready.map_or(0, |end| (end - *this.wire_base) as usize);
-							let queue =
-								release_decoded(this.held_wire, this.consumed_bytes, this.wire_base, release);
+							let queue = match ready {
+								Some(ready) => {
+									match release_prepared(this.held_wire, this.consumed_bytes, this.wire_base, ready)
+									{
+										Ok(queue) => queue,
+										Err(error) => {
+											*this.state = GuardedBodyState::Failed(error);
+											continue;
+										},
+									}
+								},
+								None => VecDeque::new(),
+							};
 							*this.state = GuardedBodyState::Flushing {
 								queue,
 								eof: complete,
@@ -1053,6 +1149,47 @@ impl http_body::Body for GuardedSseBody {
 	}
 }
 
+/// Consume original offsets once; replacement lengths never change later source coordinates.
+fn release_prepared(
+	wire: &mut bytes::BytesMut,
+	consumed_bytes: &mut usize,
+	wire_base: &mut u64,
+	prepared: PreparedRelease,
+) -> Result<VecDeque<Bytes>, crate::http::Error> {
+	let length = prepared
+		.through_wire
+		.checked_sub(*wire_base)
+		.and_then(|n| usize::try_from(n).ok())
+		.filter(|n| *n <= wire.len())
+		.ok_or_else(|| inspection_error("verified Chat release prefix invalid"))?;
+	let mut previous = *wire_base;
+	for (range, _) in &prepared.replacements {
+		if range.start < previous || range.end < range.start || range.end > prepared.through_wire {
+			return Err(inspection_error("verified Chat replacement range invalid"));
+		}
+		previous = range.end;
+	}
+	let original = wire.split_to(length).freeze();
+	let base = *wire_base;
+	*wire_base = prepared.through_wire;
+	*consumed_bytes = consumed_bytes.saturating_sub(length);
+	let mut queue = VecDeque::new();
+	let mut cursor = 0;
+	for (range, bytes) in prepared.replacements {
+		let start = (range.start - base) as usize;
+		let end = (range.end - base) as usize;
+		if start > cursor {
+			queue.push_back(original.slice(cursor..start));
+		}
+		queue.push_back(bytes);
+		cursor = end;
+	}
+	if cursor < length {
+		queue.push_back(original.slice(cursor..));
+	}
+	Ok(queue)
+}
+
 /// Release only the original-wire prefix whose decoded events have passed inspection.
 fn release_decoded(
 	wire: &mut bytes::BytesMut,
@@ -1120,6 +1257,9 @@ fn take_text_delta(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod mask_tests;
 
 #[cfg(test)]
 mod committed_tests;

@@ -32,6 +32,15 @@ pub(super) fn ssn_has_final_match(text: &str, start: usize, terminal: bool) -> b
 	SSN.has_final_match_from(text, start, terminal)
 }
 
+pub(super) fn ssn_final_spans(
+	text: &str,
+	start: usize,
+	terminal: bool,
+	limit: usize,
+) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
+	SSN.final_spans_from(text, start, terminal, limit)
+}
+
 pub static CA_SIN: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 	Lazy::new(|| Box::new(ca_sin_recognizer::CaSinRecognizer::new()));
 

@@ -63,6 +63,10 @@ async fn provider(
 	(addr, release, started, server)
 }
 async fn gateway(addr: std::net::SocketAddr) -> (TestBind, MemoryClient) {
+	gateway_action(addr, "reject").await
+}
+
+async fn gateway_action(addr: std::net::SocketAddr, action: &str) -> (TestBind, MemoryClient) {
 	let mut bind = setup_proxy_test("{}")
 		.unwrap()
 		.with_bind(simple_bind())
@@ -75,7 +79,7 @@ async fn gateway(addr: std::net::SocketAddr) -> (TestBind, MemoryClient) {
 	bind
 		.attach_route_policy(
 			json!({"ai":{"routes":{"/v1/chat/completions":"completions"},"promptGuard":{
-				"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]},
+				"streaming":"Enabled","response":[{"regex":{"action":action,"rules":[{"builtin":"ssn"}]},
 					"rejection":{"status":451,"bodyExpression":"'classified by ' + guardrails[0].guard"}}]
 			}}}),
 		)
@@ -175,4 +179,124 @@ async fn verified_ssn_holds_candidate_prefix_and_renders_configured_cel_rejectio
 	} else {
 		assert_eq!(output.as_slice(), expected.as_ref());
 	}
+}
+
+fn collected_content(wire: &[u8]) -> String {
+	let mut result = String::new();
+	for payload in std::str::from_utf8(wire)
+		.unwrap()
+		.lines()
+		.filter_map(|line| line.strip_prefix("data: "))
+	{
+		if payload == "[DONE]" {
+			continue;
+		}
+		let event: Value = serde_json::from_str(payload).unwrap();
+		assert!(event.get("error").is_none());
+		for choice in event["choices"].as_array().unwrap() {
+			if let Some(text) = choice["delta"]["content"].as_str() {
+				result.push_str(text);
+			}
+		}
+	}
+	result
+}
+
+#[tokio::test]
+async fn verified_ssn_mask_releases_replacement_before_provider_completion() {
+	let before = vec![
+		event("prefix 123", false),
+		event("-45-6789 suffix ", false),
+		event("still safe   ", false),
+	];
+	let after = bytes::Bytes::from(
+		[
+			event("", true),
+			bytes::Bytes::from_static(b"data: [DONE]\n\n"),
+		]
+		.concat(),
+	);
+	let (addr, release, _started, server) = provider(before, after).await;
+	let (_bind, io) = gateway_action(addr, "mask").await;
+	let result = tokio::time::timeout(Duration::from_secs(10), async {
+		let response = RequestBuilder::new(Method::POST, "http://lo/v1/chat/completions")
+			.body(request())
+			.send(io)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		let mut body = response.into_body();
+		let mut output = Vec::new();
+		while !String::from_utf8_lossy(&output).contains("<SSN>") {
+			output.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
+		}
+		let text = String::from_utf8_lossy(&output);
+		for original in ["123", "-45", "6789"] {
+			assert!(!text.contains(original), "partial original escaped: {text}");
+		}
+		release.send(()).unwrap();
+		output.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+		output
+	})
+	.await;
+	server.abort();
+	let _ = server.await;
+	let output =
+		result.expect("committed replacement must reach the client while provider waits for it");
+	assert_eq!(
+		collected_content(&output),
+		"prefix <SSN> suffix still safe   "
+	);
+	assert_eq!(String::from_utf8_lossy(&output).matches("<SSN>").count(), 1);
+}
+
+#[tokio::test]
+async fn verified_ssn_mask_rejects_late_reasoning_after_harmless_progress() {
+	let first = event(&"safe ".repeat(12), false);
+	let next = event("more safety ", false);
+	let after = bytes::Bytes::from(format!(
+		"data: {}\n\ndata: [DONE]\n\n",
+		json!({"id":"chat-ssn","model":"test-model","created":1,"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":"123-45-6789","signature":"late-signature"},"finish_reason":"stop"}]})
+	));
+	let (addr, release, _started, server) = provider(vec![first.clone(), next], after).await;
+	let (_bind, io) = gateway_action(addr, "mask").await;
+	let result = tokio::time::timeout(Duration::from_secs(10), async {
+		let response = RequestBuilder::new(Method::POST, "http://lo/v1/chat/completions")
+			.body(request())
+			.send(io)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		let mut body = response.into_body();
+		let mut output = Vec::new();
+		while output.len() < first.len() {
+			output.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
+		}
+		release.send(()).unwrap();
+		let mut failed = false;
+		while let Some(frame) = body.frame().await {
+			match frame {
+				Ok(frame) => {
+					if let Ok(bytes) = frame.into_data() {
+						output.extend_from_slice(&bytes);
+					}
+				},
+				Err(_) => {
+					failed = true;
+					break;
+				},
+			}
+		}
+		(failed, output)
+	})
+	.await;
+	server.abort();
+	let _ = server.await;
+	let (failed, output) =
+		result.expect("late unsupported reasoning must terminate the admitted Mask operation");
+	assert!(failed);
+	let text = String::from_utf8_lossy(&output);
+	assert!(!text.contains("123-45-6789"));
+	assert!(!text.contains("late-signature"));
+	assert!(!text.contains("<SSN>"));
 }

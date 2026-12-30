@@ -159,6 +159,44 @@ fn merged_prompt_guards_reject_streaming_masks() {
 	}
 }
 
+#[test]
+fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion() {
+	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+	let mask = parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}));
+	for (shared, model) in [(mode.clone(), mask.clone()), (mask.clone(), mode)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert!(merged.streaming.is_enabled());
+		assert_eq!(merged.response.len(), 1);
+	}
+	let another = parse(
+		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]}),
+	);
+	for (shared, model) in [(mask.clone(), another.clone()), (another, mask.clone())] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+	}
+	let buffered = parse(
+		serde_json::json!({"streaming":"Buffered","response":[{"regex":{"rules":[{"pattern":"secret"}]}}]}),
+	);
+	let mut enabled_mask = mask;
+	enabled_mask.streaming = llm::policy::PromptGuardStreamingMode::Enabled;
+	for (shared, model) in [
+		(enabled_mask.clone(), buffered.clone()),
+		(buffered, enabled_mask),
+	] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			merged.streaming,
+			llm::policy::PromptGuardStreamingMode::Buffered
+		);
+		assert_eq!(merged.response.len(), 2);
+	}
+}
+
 const TEST_OIDC_JWKS: &str = r#"{"keys":[{"use":"sig","kty":"EC","kid":"kid-1","crv":"P-256","alg":"ES256","x":"WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk","y":"xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"}]}"#;
 
 struct ClearTracingEnv {

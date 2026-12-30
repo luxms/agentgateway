@@ -5311,6 +5311,36 @@ fn streaming_response_mask_validation() {
 	}
 }
 
+#[test]
+fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
+	let ssn = serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}});
+	for action in [None, Some("mask")] {
+		let mut rule = ssn.clone();
+		if let Some(action) = action {
+			rule["regex"]["action"] = action.into();
+		}
+		let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[rule],
+			"request":[{"regex":{"rules":[{"builtin":"email"}]}}]
+		}))
+		.unwrap();
+		guard.validate().unwrap();
+	}
+	for response in [
+		serde_json::json!([ssn.clone(), ssn.clone()]),
+		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
+		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
+		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
+		serde_json::json!([{"scope":["toolInput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		guard.validate_fragment().unwrap();
+		assert!(guard.validate().is_err());
+	}
+}
+
 #[tokio::test]
 async fn streaming_mask_verdict_rejects_and_records_rejection() {
 	use crate::llm::policy::streaming_guardrails::make_evaluator;

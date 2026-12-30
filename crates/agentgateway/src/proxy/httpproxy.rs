@@ -648,6 +648,20 @@ fn streaming_response_guard_plan(
 		{
 			Ok(Plan::VerifiedChatSsnReject)
 		},
+		Mode::Enabled if guard.response.iter().any(|guard| matches!(&guard.kind,
+			llm::policy::ResponseGuardKind::Regex(rules) if matches!(rules.action, llm::policy::Action::Mask))) => {
+			guard.validate().map_err(|reason| ProxyError::AIRequest(
+				llm::AIError::UnsupportedConversion(strng::new(reason))))?;
+			if !streaming && input_format != InputFormat::Realtime {
+				return Ok(Plan::Disabled);
+			}
+			if input_format != InputFormat::Completions {
+				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::literal!(
+					"Incremental SSN masking supports streaming Chat Completions content and refusal only"
+				))));
+			}
+			Ok(Plan::VerifiedChatSsnMask)
+		},
 		Mode::Enabled => Ok(Plan::Windowed),
 		Mode::Buffered if !streaming && input_format != InputFormat::Realtime => Ok(Plan::Disabled),
 		Mode::Buffered => {
@@ -4395,11 +4409,17 @@ mod tests {
 	async fn response_prompt_guards_for_streaming_mode(
 		streaming: PromptGuardStreamingMode,
 	) -> crate::store::LLMResponsePolicies {
+		// This fixture exercises mode dispatch with a policy valid under Enabled.
+		let mut guard = response_regex_guard();
+		let ResponseGuardKind::Regex(rules) = &mut guard.kind else {
+			unreachable!()
+		};
+		rules.action = llm::policy::Action::Reject;
 		let policy = llm::Policy {
 			prompt_guard: Some(PromptGuard {
 				streaming,
 				request: vec![],
-				response: vec![response_regex_guard()],
+				response: vec![guard],
 			}),
 			..Default::default()
 		};
@@ -4501,6 +4521,44 @@ mod tests {
 				Plan::Windowed
 			);
 		}
+	}
+
+	#[test]
+	fn incremental_ssn_mask_plan_never_falls_back_to_windows() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]
+		}))
+		.unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+		};
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::VerifiedChatSsnMask
+		);
+		for format in [
+			llm::InputFormat::Completions,
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Detect(None),
+		] {
+			assert_eq!(select(&guard, format, false).unwrap(), Plan::Disabled);
+			if format != llm::InputFormat::Completions {
+				assert!(select(&guard, format, true).is_err());
+			}
+		}
+		for streaming in [false, true] {
+			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
+		}
+		guard.response.push(guard.response[0].clone());
+		assert!(select(&guard, llm::InputFormat::Completions, true).is_err());
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Responses, true).unwrap(),
+			Plan::Disabled
+		);
 	}
 
 	#[test]

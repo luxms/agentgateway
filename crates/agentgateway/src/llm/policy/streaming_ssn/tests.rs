@@ -142,3 +142,142 @@ fn long_safe_input_advances_frontier_with_constant_candidate_storage() {
 	assert!(!state.finish());
 	assert_eq!(state.committed(), state.observed());
 }
+
+fn complete_mask(text: &str) -> String {
+	use crate::llm::policy::{Policy, RegexResult, RegexRules};
+	let rules: RegexRules =
+		serde_json::from_value(serde_json::json!({"action":"mask","rules":[{"builtin":"ssn"}]}))
+			.unwrap();
+	match Policy::apply_prompt_guard_regex_with_limit(
+		text,
+		&rules,
+		crate::telemetry::metrics::GuardrailPhase::Response,
+		Some(65536),
+	)
+	.unwrap()
+	{
+		Some(RegexResult::Mask(masked)) => masked,
+		None => text.to_owned(),
+		_ => panic!("Mask rule produced another action"),
+	}
+}
+fn apply_source_edits(text: &str, edits: &[std::ops::Range<u64>]) -> String {
+	let mut output = String::new();
+	let mut offset = 0;
+	for span in edits {
+		let start = usize::try_from(span.start).unwrap();
+		let end = usize::try_from(span.end).unwrap();
+		assert!(start >= offset && end > start && end <= text.len());
+		assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+		output.push_str(&text[offset..start]);
+		output.push_str("<SSN>");
+		offset = end;
+	}
+	output.push_str(&text[offset..]);
+	output
+}
+
+#[test]
+fn mask_frontier_retains_a_finalized_span_crossing_the_conservative_cut() {
+	let mut state = SsnCommitState::default();
+	assert!(state.append_mask("123-45-6789 ", 64, 8).unwrap().is_empty());
+	assert_eq!(
+		state.committed(),
+		0,
+		"real right context alone does not make the crossing edit releasable"
+	);
+	let edits = state.append_mask("abcdefghij ", 64, 8).unwrap();
+	assert_eq!(edits.len(), 1);
+	assert_eq!(edits[0], 0..11);
+	assert!(state.committed() >= 11);
+	assert!(state.finish_mask(64, 8).unwrap().is_empty());
+	let mut state = SsnCommitState::default();
+	assert!(state.append_mask("123-45-6789 ", 64, 8).unwrap().is_empty());
+	let edits = state.finish_mask(64, 8).unwrap();
+	assert_eq!(edits.len(), 1);
+	assert_eq!(edits[0], 0..11);
+}
+
+#[test]
+fn mask_frontier_edits_match_complete_rule_at_every_delta_cut_and_unicode_boundary() {
+	for number in FORMS {
+		for left in ["", "x", "9", "_", "Ж", "\u{301}", "\u{200d}", "😀"] {
+			for right in ["", "x", "0", "_", "\u{301}", "\u{200d}", " ", "😀"] {
+				let full = format!("{left}{number}{right}");
+				let expected = complete_mask(&full);
+				for cut in cuts(number) {
+					let mut state = SsnCommitState::default();
+					let mut edits = Vec::new();
+					for chunk in [left, &number[..cut], &number[cut..], right] {
+						let fresh = state.append_mask(chunk, 128, 16).unwrap();
+						assert!(fresh.iter().all(|span| span.end <= state.committed()));
+						edits.extend(fresh);
+					}
+					edits.extend(state.finish_mask(128, 16).unwrap());
+					assert_eq!(state.committed(), full.len() as u64);
+					assert_eq!(
+						apply_source_edits(&full, &edits),
+						expected,
+						"left={left:?}, number={number:?}, right={right:?}, cut={cut}"
+					);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn mask_frontier_retires_original_offsets_after_many_completed_edits() {
+	let chunk = "前 123-45-6789 後 ";
+	let mut state = SsnCommitState::default();
+	let mut edits = Vec::new();
+	let mut original = String::new();
+	for _ in 0..200 {
+		original.push_str(chunk);
+		edits.extend(state.append_mask(chunk, 256, 32).unwrap());
+		assert!(state.retained_len() <= 256);
+		assert!(state.committed() <= state.observed());
+	}
+	edits.extend(state.finish_mask(256, 32).unwrap());
+	assert_eq!(
+		edits.len(),
+		200,
+		"same-span SSN3/SSN5 matches must coalesce"
+	);
+	assert_eq!(
+		apply_source_edits(&original, &edits),
+		complete_mask(&original)
+	);
+}
+
+#[test]
+fn mask_candidate_quota_counts_raw_pattern_hits_before_coalescing() {
+	let text = "123-45-6789 safe continuation ";
+	let hits = pii::SSN.recognize(text);
+	assert_eq!(
+		hits.len(),
+		2,
+		"SSN3 and SSN5 both recognize this exact span"
+	);
+	assert!(hits.iter().all(|hit| hit.start == 0 && hit.end == 11));
+	let mut exact = SsnCommitState::default();
+	assert_eq!(
+		exact.append_mask(text, 128, hits.len()).unwrap(),
+		vec![0..11]
+	);
+	assert!(exact.finish_mask(128, hits.len()).unwrap().is_empty());
+	assert_eq!(exact.committed(), text.len() as u64);
+	let mut short = SsnCommitState::default();
+	let error = short.append_mask(text, 128, hits.len() - 1).unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("SSN candidate span limit exceeded"),
+		"{error}"
+	);
+	assert_eq!(
+		short.committed(),
+		0,
+		"quota failure cannot advance the release frontier"
+	);
+}

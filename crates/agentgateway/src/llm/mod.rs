@@ -3607,24 +3607,35 @@ impl AIProvider {
 		let inspect_windows = match response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Disabled
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
-			| policy::StreamingResponseGuardPlan::VerifiedChatSsnReject => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
+			| policy::StreamingResponseGuardPlan::VerifiedChatSsnMask => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
-		let verified_ssn = if response_policies.streaming_prompt_guard
-			== policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
-		{
+		let verified_ssn = if matches!(
+			response_policies.streaming_prompt_guard,
+			policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
+				| policy::StreamingResponseGuardPlan::VerifiedChatSsnMask
+		) {
+			let mask = response_policies.streaming_prompt_guard
+				== policy::StreamingResponseGuardPlan::VerifiedChatSsnMask;
 			let [guard] = response_policies.prompt_guard.as_slice() else {
 				return Err(AIError::UnsupportedConversion(strng::literal!(
 					"invalid admitted incremental SSN guard policy"
 				)));
 			};
-			if input_format != InputFormat::Completions || !streaming || !guard.is_streaming_ssn_reject()
-			{
+			if input_format != InputFormat::Completions
+				|| !streaming
+				|| !(if mask {
+					guard.is_streaming_ssn_mask()
+				} else {
+					guard.is_streaming_ssn_reject()
+				}) {
 				return Err(AIError::UnsupportedConversion(strng::literal!(
 					"invalid admitted incremental SSN guard policy"
 				)));
 			}
 			Some((
+				mask,
 				guard.clone(),
 				guardrail_log.clone(),
 				req_snapshot.clone(),
@@ -3700,10 +3711,15 @@ impl AIProvider {
 			}
 		};
 
-		let mut resp = if let Some((guard, guard_log, original, context)) = verified_ssn {
+		let mut resp = if let Some((mask, guard, guard_log, original, context)) = verified_ssn {
 			translated.map(|body| {
 				body.transform_stream(|body| {
-					GuardedSseBody::verified_ssn(
+					let constructor = if mask {
+						GuardedSseBody::verified_ssn_mask
+					} else {
+						GuardedSseBody::verified_ssn
+					};
+					constructor(
 						body,
 						guard,
 						client.clone(),

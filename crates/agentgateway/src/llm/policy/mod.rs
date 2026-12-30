@@ -94,6 +94,7 @@ mod streaming_chat;
 mod streaming_committed_chat;
 pub mod streaming_guardrails;
 mod streaming_json;
+mod streaming_replay;
 mod streaming_ssn;
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -359,9 +360,10 @@ impl PromptGuard {
 			}
 			if self.streaming.is_enabled()
 				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
+				&& !matches!(self.response.as_slice(), [guard] if guard.is_streaming_ssn_mask())
 			{
 				return Err(format!(
-					"response[{index}].regex.action: streaming response guards do not support masking; use reject or audit; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -419,6 +421,8 @@ pub enum StreamingResponseGuardPlan {
 	Windowed,
 	/// One local SSN reject rule over Chat message fields, using committed text frontiers.
 	VerifiedChatSsnReject,
+	/// One local SSN mask rule over Chat content/refusal, using original-source edits.
+	VerifiedChatSsnMask,
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
@@ -2958,18 +2962,37 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
-	/// The first incremental cell has one rule and no ordered mutations to compose.
-	pub(crate) fn is_streaming_ssn_reject(&self) -> bool {
-		!self.scope.is_empty()
-			&& self
+	/// Incremental SSN cells have one rule and no ordered mutations to compose.
+	fn streaming_ssn_action(&self) -> Option<&Action> {
+		if self.scope.is_empty()
+			|| self
 				.scope
 				.iter()
-				.all(|scope| *scope == ContentScope::Messages)
-			&& matches!(
-				&self.kind,
-				ResponseGuardKind::Regex(RegexRules { action: Action::Reject, rules })
-					if matches!(rules.as_slice(), [RegexRule::Builtin { builtin: Builtin::Ssn }])
-			)
+				.any(|scope| *scope != ContentScope::Messages)
+		{
+			return None;
+		}
+		match &self.kind {
+			ResponseGuardKind::Regex(RegexRules { action, rules })
+				if matches!(
+					rules.as_slice(),
+					[RegexRule::Builtin {
+						builtin: Builtin::Ssn
+					}]
+				) =>
+			{
+				Some(action)
+			},
+			_ => None,
+		}
+	}
+
+	pub(crate) fn is_streaming_ssn_reject(&self) -> bool {
+		matches!(self.streaming_ssn_action(), Some(Action::Reject))
+	}
+
+	pub(crate) fn is_streaming_ssn_mask(&self) -> bool {
+		matches!(self.streaming_ssn_action(), Some(Action::Mask))
 	}
 
 	/// Webhooks always inspect messages; other guards walk scoped response text.
