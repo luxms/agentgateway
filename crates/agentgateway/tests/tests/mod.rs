@@ -14,6 +14,7 @@ mod identity_chaining;
 mod llm;
 mod llm_buffered;
 mod llm_providers;
+mod llm_streaming_json;
 mod policy;
 mod smoke;
 mod substrate;

@@ -902,7 +902,7 @@ fn take_text_delta(
 	match frame {
 		SseFrame::Event(data) if data.as_ref() == b"[DONE]" => {},
 		SseFrame::Event(data) => {
-			let value = serde_json::from_slice(&data).map_err(crate::http::Error::new)?;
+			let value = super::streaming_json::from_slice(&data).map_err(crate::http::Error::new)?;
 			pending_text.append(&value)?;
 		},
 		SseFrame::TooLarge => {
@@ -913,6 +913,9 @@ fn take_text_delta(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod duplicate_tests;
 
 #[cfg(test)]
 mod retention_tests;

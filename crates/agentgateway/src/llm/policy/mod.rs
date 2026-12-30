@@ -91,6 +91,7 @@ mod moderation;
 mod pii;
 mod streaming_chat;
 pub mod streaming_guardrails;
+mod streaming_json;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
