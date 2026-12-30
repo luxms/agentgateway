@@ -207,3 +207,14 @@ cargo test --locked --profile ci -p agentgateway --lib --test integration buffer
 ```
 
 UI browser cases exercise explicit mode selection, Buffered eligibility, valid all-model promotion versus an unpromoted sibling, preserving masks/revisions and existing file ownership. Their configuration API is mocked: these browser cases do not establish PostgreSQL transaction behavior. Schema generation, full Rust regression, UI checks and final result counts are recorded alongside the published commit in the tracking issue.
+
+## SG-11 — Duplicate-key containment in existing SSE inspection
+
+The Buffered and existing Enabled inspectors share one private strict JSON parser. Tests use raw JSON strings so constructing a `serde_json::Value` cannot erase the duplicate before the guard receives it.
+
+- `streaming_guardrails/duplicate_tests.rs`: both existing body variants, every two-part byte split and byte-at-a-time delivery; duplicate content in either order, delta objects, choice indices, escaped key aliases, nested metadata and surrogate-pair aliases. Parser failure discards held prefixes, drops the upstream owner, never polls it again and cannot become Allow or be bypassed by a FailOpen evaluator.
+- The same tests preserve byte-exact valid numeric/scalar/nested metadata, repeated keys in different objects, and FailOpen behavior for an actual evaluator failure.
+- `tests/tests/llm_streaming_json.rs`: four real HTTP cases cover both duplicate-content orders, valid Enabled passthrough and unchanged Disabled passthrough. Enabled may fail before HTTP headers or while reading the body; neither path may release the held original bytes.
+- Existing Buffered duplicate-key, recursion and numeric-value tests remain unchanged and validate the extracted parser's other production caller.
+
+This is parser containment, not evidence that legacy overlap windows protect all sensitive prefixes or that Realtime now uses strict JSON parsing.

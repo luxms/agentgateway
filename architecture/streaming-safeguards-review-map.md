@@ -17,6 +17,7 @@ Keep these IDs stable. Update each row with its published fix commit and regress
 | SG-04 | A guard that never evaluated content can record Allow → only record an actual evaluation outcome. | [2933dd68](https://github.com/luxms/agentgateway/commit/2933dd68) | `uninspected_stream_errors_do_not_record_allow` in [stream tests](../crates/agentgateway/src/llm/policy/streaming_guardrails.rs). |
 | SG-05 | Independent Chat choices/simple text fields mixed into one window → explicit choice/field identities and bounded retained channels. | [0ed49e10](https://github.com/luxms/agentgateway/commit/0ed49e10) | `chat_email_detection_is_independent_of_other_choices_and_fields`; HTTP `llm_streaming_guard_preserves_choice_identity` in [HTTP tests](../crates/agentgateway/tests/tests/llm.rs). |
 | SG-06 | HTTP frame grouping changes scheduling; working copies/poll work grow poorly → bounded decoder feeds, consumed-event scheduling and cooperative polling. | [3107c9dc](https://github.com/luxms/agentgateway/commit/3107c9dc) | `event_thresholds_are_independent_of_transport_partitions` in [retention tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/retention_tests.rs); HTTP `llm_streaming_guard_release_is_independent_of_provider_body_grouping`. |
+| SG-11 | Duplicate JSON keys hide earlier values from inspection while original bytes remain forwardable → both existing SSE inspectors use the same strict parser as Buffered; parser failures terminate even under FailOpen. | [dd76a5d7](https://github.com/luxms/agentgateway/commit/dd76a5d7) | Every byte split/escaped/nested-key cases in [duplicate tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/duplicate_tests.rs); four [HTTP cases](../crates/agentgateway/tests/tests/llm_streaming_json.rs), including valid Enabled and unchanged Disabled controls. |
 
 ## New optional Buffered path — separate review scope
 
@@ -30,8 +31,6 @@ These are new-path guarantees, not fixes applied to every existing protocol or t
 | SG-10 | Validate effective inherited modes; reject unsupported selected operations before provider dispatch; enforce one absolute deadline with consistent 504 classification. | [406e60eb](https://github.com/luxms/agentgateway/commit/406e60eb), UI [9470d14b](https://github.com/luxms/agentgateway/commit/9470d14b): [admission](../crates/agentgateway/src/proxy/httpproxy.rs), [configuration](../crates/agentgateway/src/types/local.rs), [UI](../ui/src/pages/Guardrails.tsx). | `buffered_model_promotion_validates_all_effective_attachments`, request-only Realtime admission, active-trickle deadline and UI promotion regressions. |
 
 ## Still open — do not describe as fixed
-
-- **SG-11 (pending):** extend strict duplicate-key validation to the existing Enabled SSE inspector. Its `decode_one` still parses ordinary `serde_json::Value`; SG-09 currently protects only Buffered. This is a source-identified follow-up, not a completed all-mode fix.
 
 - Incremental safe-release frontiers and true lexical boundaries. A previously released sensitive prefix cannot be repaired by checking a later overlap window.
 - Verified incremental masking/detection for each built-in, arbitrary-rule eligibility and latency/retention limits.

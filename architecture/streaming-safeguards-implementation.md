@@ -233,3 +233,23 @@ With pinned Node 26.15.0 and pnpm 12.29.0, `pnpm lint` passed (including **53 UI
 
 > [!NOTE]
 > PostgreSQL and Keycloak dependencies were not enabled locally; some tests skip internally in addition to the six reported ignored cases. UI browser tests mock configuration APIs. The Rust test build initially ran without embedded UI assets; the UI production build was verified separately. These results do not certify production PostgreSQL, identity-service or deployment behavior. GitHub CI status is reported separately in the draft PR.
+
+## SG-11 — Strict JSON for existing Enabled inspection
+
+Commit [`dd76a5d7`](https://github.com/luxms/agentgateway/commit/dd76a5d7) extracts the already tested Buffered duplicate-key parser into `policy/streaming_json.rs` and uses it in the existing SSE inspector's `take_text_delta`. Both legacy and Chat body variants now reject duplicate decoded keys before evaluation or release of the affected held wire. The normal JSON recursion/number checks and static duplicate-key diagnostic are retained. Buffered keeps its existing parse-error mapping.
+
+This closes the specific last-key-wins ambiguity identified as SG-11. It does not change Disabled passthrough, service-failure FailOpen semantics, Realtime parsing, or the unresolved lexical-boundary limitations of legacy windows. Buffered remains an explicit operator choice.
+
+The architect and independent test engineer reviewed the extraction and its two production callers. Three new body tests cover both wrappers across all two-part byte cuts and bytewise delivery, cleanup, no false Allow, escaped/nested keys and valid scalar metadata. Four real HTTP cases cover both duplicate-content orders, valid Enabled traffic and Disabled preservation. Existing Buffered tests remained unchanged.
+
+Pinned Rust 1.100.0 validation on 2026-12-31:
+
+| Check | Result |
+| --- | --- |
+| Focused `cargo test --locked --profile ci -p agentgateway duplicate` | 11 unit and 6 integration cases passed, including all seven new cases. |
+| `cargo test --locked --profile ci --tests --benches --examples` | **4,887 passed, 0 failed, 6 ignored** across 19 standard harnesses; 2,972 gateway unit and 462 integration cases passed. |
+| Rust formatting and repository Clippy checks | Passed; Clippy reported no warnings. |
+
+No UI or schema files changed, so their S3 validation was not repeated. The full Rust build again reported missing embedded UI assets; PostgreSQL/Keycloak dependencies remained disabled and internal skips remain possible. Local results do not imply GitHub CI passed. The [review map](streaming-safeguards-review-map.md) keeps SG-11 separate from the earlier Buffered-only SG-09 protection.
+
+The next behavioral increment is verified incremental SSN rejection, followed by masking, using one transport scheduler and the existing recognizer. Other detectors, ordered mutation pipelines and protocol expansion retain their separate completion gates; this containment fix does not close S4.
