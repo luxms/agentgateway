@@ -1,0 +1,155 @@
+# Streaming safeguards: test and release gates
+
+> **Status: implementation plan.** Passing a stage proves only that stage's stated contract. Containment does not establish safe incremental detection. A future capability is unavailable until its required tests pass in the product implementation.
+
+This plan accompanies the [architecture](streaming-safeguards.md) and [implementation sequence](streaming-safeguards-implementation.md). The implementation starts from Luxms `main` at `bca645ec`. The earlier audit used `8fc31ace`; its executable probes identified useful regressions but do not certify this branch. `main` does not yet contain the separate email-token restoration feature, so restoration non-regression gates apply when shared code is integrated with that feature.
+
+## Test organization and evidence
+
+Use the smallest test layer that demonstrates a requirement, then add integration coverage where the requirement crosses layers:
+
+| Layer | Location / purpose | What it cannot establish alone |
+| --- | --- | --- |
+| Detector unit tests | Existing `crates/agentgateway/src/llm/policy/pii/` tests; recognized spans, validation and candidate completion | Protocol identity, wire ordering or client disclosure |
+| Stream state-machine tests | `crates/agentgateway/src/llm/policy/streaming_guardrails.rs`; controllable `http_body::Body`, evaluator and frame sequence | Actual HTTP header commitment and socket cancellation |
+| Decoder tests | `crates/llm/src/parse/sse_decoder.rs`; framing, UTF-8 bytes, size accounting and EOF | Whether decoded bytes were inspected before release |
+| Protocol golden tests | Existing `crates/llm/src/tests/` fixtures and protocol test modules; complete translated/re-encoded streams | Full gateway policy dispatch or database ownership |
+| Gateway integration | Existing LLM mock-provider helpers in `crates/agentgateway/tests/tests/llm.rs`, plus a controllable streaming provider where timing matters | Live provider compatibility beyond the exercised fixtures |
+| UI/database tests | Guardrail editor and existing configuration API tests; effective settings, revision control and atomic saves | Detector correctness without corresponding runtime tests |
+
+Follow `crates/llm/AGENTS.md`: extend representative golden fixtures when practical, and keep focused tests for state-machine invariants. Test synthetic values only. No paid provider calls or production configuration changes are needed.
+
+For every stage, record the tested commit, exact command, result and applicable environment in the tracking issue/PR. Separate product tests, standalone copied-source harnesses, CI, manual UI observations and deployed behavior. Historical probes that assert a defect are reproductions, not a passing security gate. Convert them to assertions of the corrected behavior before counting them as regression protection.
+
+## Common test oracle
+
+For an admitted complete logical response, compute the reference result by applying the configured guards **in order**, including their existing sequential mutations. Compare finalized streamed logical fields and rejection decisions with that reference. Do not independently union recognizer hits on the original text: earlier masks may change what later guards see.
+
+For enforcing `reject` and `mask`, no original bytes belonging to an unresolved sensitive candidate may be released before the decision. `audit` deliberately permits inspected sensitive content and records its detection. Inspection errors are a separate result, not evidence that the text passed. Preserve and test any explicit evaluator failure policy; parser/representation failures must not silently become successful inspection.
+
+Network segmentation must not change the result. Provider delta segmentation must not change finalized matches or transformed logical content. Whole-event retention can change the timing or amount of harmless prefix released before a later rejection; do not demand identical chunk sizes or timing. Buffered mode, unlike live incremental mode, releases neither response headers nor content before full validation.
+
+## S1 — Containment and terminal behavior
+
+### Required cases
+
+- A configured streaming `mask` never becomes silent `Allow`. Until real mutation support exists, validate the unsupported effective combination or return an explicit failure through the protected path. Nonstreaming masking retains its existing result.
+- An oversized event fails without forwarding its unchecked content. Test oversized first event, safe event then oversized event, oversize followed by valid content, and an unfinished oversized line.
+- Malformed JSON in a completed protected data event and truncated ordinary SSE at EOF fail without flushing held original data. Valid metadata-only objects, comments, empty output, usage events and `[DONE]` remain valid where the protocol permits them.
+- A complete ordinary event at EOF without `[DONE]` follows the explicit protocol completion contract. Do not conflate a missing optional sentinel with malformed framing.
+- Held data is evaluated/released before trailers; blocked/error paths discard held data and pending trailers. A trailer-only body retains its trailer.
+- Upstream read error, fail-closed evaluator error, parse error and rejection are terminal. Poll again at least twice: no held bytes, trailers or later upstream frames appear. Use a counting body to verify upstream polling stops after terminal failure.
+- Test `Poll::Pending` from upstream and evaluator, including resumption. No duplicate evaluation or release; no busy loop.
+- Preserve explicit evaluator `FailOpen` behavior where supported and distinguish it from detector success. A permissive evaluator cannot make another strict evaluator's rejection pass.
+
+### Exact event-limit fixture
+
+Use the event below without changing JSON whitespace:
+
+```text
+data: {"choices":[{"delta":{"content":"alice@example.com"}}]}
+
+```
+
+Compute the limit from the actual fixture's nonblank line lengths in the test rather than hard-coding a number copied from a differently serialized fixture. For a counted line size `L`, test configured limits `L-1`, `L` and `L+1`: only `L-1` is oversized. Repeat with LF, CRLF, initial BOM, comments/ignored fields, multiline `data`, and a single transport frame larger than the event budget. Line endings and initial BOM are excluded by the existing decoder accounting; field prefixes and nonblank comment/ignored lines count.
+
+Run one frame, per-event frames, every two-part byte split including both endpoints, and bytewise delivery. Assertions must inspect every emitted frame before the terminal error; collecting only the final `Result` can hide data that escaped earlier.
+
+### S1 completion
+
+All new tests pass in the actual crate, existing relevant decoder/stream tests pass, and supported normal traffic retains its bytes/order. This stage does **not** claim to fix the threshold/prefix or artificial-word-boundary defects below.
+
+## S2 — Shared protocol and channel infrastructure
+
+Test channel identity before implementing more recognizers. S2 begins with Chat Completions; the other protocol cases below become mandatory as their adapters are added in S5, not as a prerequisite for the first shared helper:
+
+- Chat Completions choice index × text/reasoning/refusal field; independent parallel tool indexes and argument kinds.
+- Responses output/item identity × content index × field.
+- Anthropic block index × text/thinking/tool field.
+- Gemini candidate × part/function-call identity, using actual protocol semantics rather than invented fallback keys.
+- Interleave two channels so one contains `alice@` then `example.com`, while the other inserts harmless text. The first channel must still match. Conversely, `alice@` in one channel and `example.com` in another must not create a match.
+- One event references multiple channels, one committed and one unresolved: keep the entire event until all required spans are safe. Metadata and terminal events cannot overtake that event.
+- Repeated/missing identifiers, unknown content-bearing shapes, explicit completion and terminal snapshots follow documented adapter behavior. Unknown non-content metadata is preserved.
+- No-op transformations preserve original frames where promised. A rewritten event retains unknown metadata, IDs, usage and ordering; JSON escaping is handled by serialization.
+
+Shared extraction must not force unchanged streams through a lossy conversion IR. Bound retained event bytes and channel count, including many tiny events and a single event holding multiple unresolved channels.
+
+When the tokenization feature is available, run its existing tests and the marker fixture `Привет <AGW_EMAIL_<request-id>_0> 世界` across every marker split, every transport-byte split, bytewise delivery and interleaved supported fields/tools. Verify exact restored text, invalid/unknown markers, explicit choice completion, raw EOF, `[DONE]`, error events and channel limits. Preserve the distinction between explicit completion flushing a literal incomplete marker and raw truncation failing. New field support requires its own test and signed-content decision; do not treat these results as all-API coverage.
+
+## S3 — Explicit Buffered mode
+
+Use a local mock provider that pauses before its last delta and exposes whether the gateway cancelled its body:
+
+1. Start the gateway request with `streaming: Buffered` and assert that headers and body are not observable while the provider is paused.
+2. Send a final violating value; assert the configured rejection status and no original response content.
+3. Repeat with permitted content and `mask`: parse replayed SSE and reconstruct each logical field. Every delta and terminal/aggregate copy must contain the sanitized result, with preserved IDs, finish information and usage.
+4. Test a remote mutation that changes choice cardinality/identity or cannot be projected safely. Return an explicit unsupported-mutation error; never replay original content after a successful mask verdict.
+5. Exercise total response budget, per-event budget, timeout, evaluator error, client disconnect and provider error. Verify bounded retained data and upstream drop/cancellation, without claiming remote generation necessarily stopped.
+
+Configuration tests cover omitted/default `Disabled`, serialization of all three modes, and monotone merged mode `Buffered > Enabled > Disabled`. Compile the effective global/provider/model attachment: a global fragment that becomes valid under model Buffered must not be rejected prematurely. A failed UI/database save changes neither persisted configuration nor the running generation; revision conflicts remain rejected.
+
+Reject Buffered Realtime before HTTP 101 when the selected protection and mode are known at upgrade. If a session selects the relevant model or operation dynamically after upgrade, reject that operation before invoking the provider; do not promise a new HTTP status on an established WebSocket. The mere existence of another Realtime route must not invalidate unrelated chat configuration. Model listing, operational APIs and API families outside the policy retain their documented routing behavior. UI shows effective mode/source, delayed-first-byte consequence and excluded coverage; it does not silently change modes when a rule is added.
+
+## S4 — Proven incremental candidates and masking
+
+Run actual built-in recognizers, not only substring evaluators. Compare against complete-response ordered-guard semantics for every admitted fixture.
+
+### Threshold and lexical regressions
+
+| Fixture, as consecutive text events | Required corrected outcome |
+| --- | --- |
+| `" " * 1018 + "alice@"`, then `"example.com"` | Email reject: no `alice@` prefix escapes. Mask: one replacement, no original email fragments. Audit: complete original text plus detection. |
+| First event adjusted to 1023, 1024 and 1025 extracted UTF-8 bytes | Same logical detection/privacy result across all transport partitions; no threshold-dependent bypass. |
+| `"x" * 768 + "4111111111111111 " + "x" * 239`, then `"y"` | No false card match caused by discarding the real preceding `x`. |
+| `" " * 1008 + "4111111111111111"`, then `"9999"` | No false rejection of the completed nonmatching 20-digit run at a temporary 16-digit end. |
+| An email-like unresolved candidate beyond the configured cap | Explicit inspection failure before releasing its unresolved prefix; no truncation to an apparently safe suffix. |
+
+Also include real preceding/following word characters, punctuation, newline, non-ASCII context, split UTF-8, adjacent values and invalid checksums. ASCII and Unicode-space phone fixtures must exercise whole-candidate partitioning, not assume the maximum single number length proves a stable prefix. A delta boundary is never semantic EOF. A semantic channel end can finalize a candidate.
+
+Run each selected fixture in one frame, per-event frames, every two-part split, bytewise input and reproducible seeded partitions. Separately vary provider content-delta boundaries at every character boundary. Exhaustive splits of a finite fixture do not imply exhaustive partitions of arbitrary input; report that scope accurately.
+
+### Mask projection and resource gates
+
+- One match spanning several deltas produces exactly one replacement. Reconstruct content to detect duplicated markers or dropped harmless text.
+- Adjacent/overlapping matches and multiple guards preserve existing ordered mutation semantics. Test a first mask that changes a later guard's input.
+- Track original offsets independently of replacement length and UTF-8/JSON encoding size. A replacement longer/shorter than the original, including escaped characters, must project correctly.
+- All terminal copies agree with sanitized deltas. Inconsistent snapshots or unsupported signed mutations fail explicitly.
+- Long harmless output is released progressively; a test that buffers the entire response does not satisfy incremental completion. A long unresolved candidate may stall or fail at its budget, but must never flush on timeout to appear responsive.
+- Include slow consumers, many channels, evaluator delays, pending-event saturation and large input frames. Validate retained structures and high-water accounting; a payload-byte bound alone is not proof of a process RSS cap.
+
+Enable a detector/action/protocol capability only after its complete gate passes. Email and phone remain unavailable for the verified incremental contract until their candidate-completion semantics are established; card/SSN/SIN finite pattern lengths still require genuine left/right lexical context.
+
+## S5 — Tools, additional protocols and Realtime
+
+For every newly advertised adapter, repeat S2–S4 for its actual wire format and conversion paths. Bedrock behind a supported client conversion is distinct from native Bedrock streaming.
+
+Tools need fragmented JSON, split escapes, JSON-in-JSON and semantic values: `alice\u0040example.com` must be inspected as the decoded email. Include strings, numbers, object keys, malformed payloads and parallel calls. Numeric-value masking cannot emit invalid JSON or silently change schema type; unsupported actions fail explicitly. Signed/opaque fields are not silently rewritten or described as inspected plaintext.
+
+For Realtime, include multiple concurrent response IDs and blocked text repeated in text-done, item-done and response-done. An intermediate done event must not reset blocked state. Confirm request masking changes the actual outgoing frame, cancellation targets the correct response and protocol-native errors are usable by a client. Exercise bounded WebSocket messages, timeouts, disconnects and final snapshots. HTTP status assertions stop being meaningful after upgrade.
+
+## S6 — Recognizer accuracy, separately reviewed
+
+Broader card prefixes/lengths, email syntax or SSN/SIN rules change the recognized language. Give each change positive and negative fixtures, including invalid checksum/structure and surrounding context. Re-run both complete-text and incremental gates against the new contract. Do not count improved transport handling as improved real-world detection accuracy, or use an accuracy change to hide an unresolved buffering defect.
+
+## Commands and reporting
+
+Run focused product tests while iterating, using the repository-pinned toolchain and lockfile:
+
+```sh
+cargo test --locked --profile ci -p agentgateway --lib streaming_guardrails
+cargo test --locked --profile ci -p agent-llm --lib sse_decoder
+cargo test --locked --profile ci -p agentgateway --lib llm::policy
+```
+
+For gateway integration changes, use the `integration` target and the new test's actual module/name filter, then the broader relevant suite. Verify filters select nonzero tests; a successful zero-test run is not evidence. When tokenization is present in the tested branch, also run its actual module filter and the boundary cases described above.
+
+Before marking an implementation increment ready, follow contribution checks:
+
+```sh
+make lint
+make test
+```
+
+Schema changes also require `make generate-schema check-clean-repo`; UI changes require the pinned pnpm dependency install, `pnpm lint` and relevant `pnpm test:e2e` tests. Current CI includes Linux, macOS and Windows proxy tests; Linux database/identity-service checks need their configured disposable dependencies. Local focused results do not imply those CI jobs passed. Never use production databases for validation.
+
+A known compatible `CARGO_TARGET_DIR` may reuse build artifacts, but do not run simultaneous builds against the same target directory, relax the lockfile or claim that a previous binary validates changed source. Record environmental blockers separately from test failures. Keep the PR draft while required gates or advertised capability cells remain incomplete.

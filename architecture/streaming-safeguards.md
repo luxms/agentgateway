@@ -1,0 +1,105 @@
+# Streaming safeguards
+
+> [!IMPORTANT]
+> **Target architecture, not a claim of implemented protection.** This proposal starts from `main` at `bca645ec`. That revision supports `streaming: Disabled | Enabled`; `Buffered` and the verified incremental guarantees below are proposed. Initial containment fixes do not make the existing window-based implementation safe at every boundary.
+
+This design was prepared with substantial AI assistance and independent agent review. Implementation status and release gates belong in the [implementation plan](streaming-safeguards-implementation.md); acceptance criteria belong in the [test plan](streaming-safeguards-tests.md).
+
+## Problem and scope
+
+Streaming guards currently operate on flat text windows. Transport boundaries can change evaluation, independent output channels can be combined, and an overlap of already released text cannot prevent disclosure of an unresolved sensitive prefix. A streaming mask can also be discarded, while oversized or uninspectable events can bypass evaluation. Correcting those faults requires explicit inspection and release decisions, not a larger buffer alone.
+
+The goal is correct enforcement of configured rules over declared semantic fields. It is not exhaustive PII recognition across every API, opaque payload or real-world identifier format. Keep existing request guards, recognizers, protocol parsers and response models. Add the smallest local state and protocol adapters needed to inspect and mutate streams correctly.
+
+## Modes and compatibility
+
+The proposed policy field remains `llm.policies.guardrails.streaming` in YAML, or `streaming` in the corresponding stored guardrails policy:
+
+| Value | Target contract |
+| --- | --- |
+| `Disabled` | Default. No streaming response inspection. Ordinary request/non-streaming response behavior remains separate. |
+| `Enabled` | Progressive inspection for explicitly supported detector/action/scope/protocol combinations. Reject/mask rules withhold unresolved sensitive candidates until their decision is stable. |
+| `Buffered` | Explicit bounded collection and whole-response inspection before returning headers or content, followed by sanitized SSE replay. Delays first byte until completion and evaluation. |
+
+There is no public best-effort mode, automatic enablement or silent fallback from Enabled to Buffered. Arbitrary regex and remote contextual guards are Buffered-only unless a separate contract establishes incremental commitment. Buffering does not automatically support arbitrary remote mutations: the result must be representable in the selected client protocol.
+
+For live Enabled responses, an eventual rejection cannot retract previously released harmless content. After headers have been committed, rejection ends the stream with the applicable protocol error and cancels upstream work; it cannot change the HTTP status. Buffered mode can return the configured rejection status because evaluation precedes response-header commitment. A body wrapper running after a 200 response is returned cannot implement that guarantee.
+
+Keep existing Enabled/Disabled spellings and Disabled default. Existing unsafe combinations receive actionable diagnostics and an explicit migration choice; do not silently preserve a bypass or change latency. During staged delivery, distinguish the existing Enabled implementation from the target verified contract. Do not declare a combination verified until its release gate passes.
+
+Compile the effective plan after policy merge. Existing guard lists are additive, so merge modes monotonically: `Buffered > Enabled > Disabled`, preserving the existing Enabled/Disabled behavior. Expose the effective value and source in the UI. Validate intrinsic configuration errors independently from execution capability: a global fragment may become valid through more restrictive model attachments. Validate known effective attachments transactionally; check dynamic protocol choices before the provider call.
+
+Use one capability definition for configuration, runtime and UI: client protocol × mode × scope × guard/action × mutation support. Distinguish unsupported protected operations from endpoints outside this guard family's advertised coverage. Do not disable `/models` or unrelated API families merely because a guard is configured. Realtime compatibility is decided for the selected operation, not because WebSockets might exist on a route.
+
+The boolean `LLMResponsePolicies.streaming_prompt_guard_enabled` must become a mode-bearing compiled plan before Buffered is wired into runtime. An `is_enabled()` test must not accidentally dispatch Buffered through the old SSE or WebSocket path.
+
+## Correctness invariants
+
+1. The same logical SSE events produce the same reconstructed content and verdict under all HTTP-frame partitions. If the provider changes delta segmentation, finalized detections/masks still agree; whole-event retention may change how much harmless prefix arrives before a later rejection. No unresolved sensitive candidate prefix may escape reject/mask enforcement.
+2. Choices, candidates, output items, content blocks, tool calls and content kinds have distinct channel identities. Never concatenate independent channels for detection.
+3. Observed, inspected, committed and released positions are distinct. Release cannot cross the stable commitment frontier of any active stage for that content.
+4. A buffer end is not a semantic field end. Preserve real left context and unresolved right context; slicing must not manufacture word, start or end boundaries.
+5. Decoded does not mean inspected. Oversize events, malformed protected content, exhausted budgets and evaluator failures never count as Allow. Explicit remote-service failure policy remains separately identified and observable; it cannot excuse local parser or release failures.
+6. Preserve event order and non-content metadata. Inspect or sanitize every relevant content copy, including final snapshots. Signed/encrypted content is not silently rewritten or claimed to be inspected plaintext.
+7. Failure is terminal for the affected response. Held original content cannot appear on subsequent polls or terminal replay. Trailers follow body data.
+8. Retention and asynchronous work have limits and cancellation paths. Exhaustion fails the protected operation; it never downgrades inspection. Audit allows successfully inspected content by design and records its findings.
+
+## Minimal implementation structure
+
+Keep these responsibilities local to the existing policy/streaming area; the names below are illustrative private types, not a new framework:
+
+| Responsibility | Proposed shape |
+| --- | --- |
+| Effective mode and support | `GuardExecutionPlan` and a compact capability table; validated after merge and carried through routing. |
+| Lossless protocol views | Original JSON/raw frames plus selected field paths, `ChannelId`, append/end/snapshot/control semantics and signed status. |
+| Recognition and commitment | Per-channel retained candidate/context, absolute offsets, finalized spans and stable frontier. |
+| Ordered delivery | `PendingEvent` queue with field-to-source mappings, mutation projection and byte/event/channel budgets. |
+| Lifecycle | Incremental body state machine and explicit pre-header Buffered collector using the same views and representability rules. |
+
+Reuse the existing SSE decoder. Follow the terminal-state, trailer and cooperative-poll patterns in [stream serving](../crates/llm/src/conversion/ir/stream/serve.rs). The existing conversion IR is not a lossless intermediate format for this job: its identity model and intentional field dropping do not preserve arbitrary passthrough events. Do not route all traffic through a new universal IR merely to apply guards.
+
+Extract small transport/channel/protocol helpers only when a second concrete consumer needs the same behavior. Share decoding, field identity, bounded event retention and lifecycle mechanics where their contracts agree. Keep a known-marker restoration engine separate from a recognizer engine: detecting possible sensitive text and restoring an exact issued token have different commitment rules.
+
+## Candidate recognition and guard ordering
+
+Neither a 1024-byte trigger nor a 256-byte overlap proves safe release. Each enabled built-in needs a recognizer-specific commitment rule equivalent to its complete-text semantics. Retain unresolved candidates with their real predecessor until a genuine following boundary or channel end settles the decision. Whitespace-only splitting is insufficient because supported values can contain spaces and punctuation.
+
+Card/SSN/SIN syntax may permit bounded lookahead, but temporary endings and validator behavior must be tested. A 16-digit run followed by more digits is not finalized merely because a delta ends. Email's current regex is unbounded; cap unresolved candidate retention and fail closed on overflow rather than truncating it. A new standard-address length restriction is a separate recognizer semantics change. Phone segmentation uses whole-candidate optimization: maximum final number length does not bound future influence on earlier segmentation. Hold the complete candidate until its boundary; count UTF-8 bytes separately from regex character repetitions.
+
+**Preserve sequential guard semantics.** Guard N evaluates the semantic output of guards 1 through N−1, as in the existing non-streaming pipeline. A later rule may match a replacement label, or no longer match an earlier masked value. Do not evaluate every guard against original input and union the resulting ranges; that would change precedence, rejection and audit behavior. Coalesce overlapping detections within an individual recognizer evaluation using its existing rules.
+
+The event projection uses original wire-content positions, while subsequent guards see transformed content. Maintain an explicit edit/source map between these coordinate spaces, including replacements spanning events. The pipeline commitment frontier must account for downstream stages seeing changed text, not just take independent minima over original-input scans. If a sequence cannot yet be projected and committed correctly, keep that combination unavailable for Enabled; Buffered is an explicit alternative when its complete pipeline can be represented. No silent original-input semantics shortcut is permitted.
+
+## Release, tools and repeated content
+
+Initially retain complete events until all protected fields they contain are committed. An event may mix committed and unresolved channels, creating head-of-line retention even with small per-channel tails. Count the entire ordered queue and fail closed on exhaustion. Event splitting is a later protocol-specific optimization.
+
+For masks spanning deltas, emit a replacement once at its first affected content position and remove covered text from subsequent positions. Preserve valid empty deltas, metadata and JSON escaping. Replacement lengths must not be confused with original offsets. Buffered mode must sanitize both deltas and terminal snapshots before replay; inspecting an assembled copy and replaying original bytes is incorrect. Reject remote transformations that change cardinality/identity/structure in ways the adapter cannot represent.
+
+Tool arguments form separate channels. Buffer a bounded complete JSON value until semantic completion, decode JSON-in-JSON, inspect supported values and re-encode correctly. Escaped and literal representations of the same string have the same result. Initially support string-value masking where representable; do not replace a number with an unquoted label or silently change its JSON type. Numeric values, keys and schema-aware coercion need explicit capabilities.
+
+Terminal snapshots must agree with previously inspected content where the protocol promises that agreement. Rebuild from canonical protected content when possible; otherwise evaluate the bounded snapshot and verify consistency. Include retained canonical content in budgets. Never strip a signature to permit mutation.
+
+Realtime has its own response-ID lifecycle. A block remains in force through text-done and aggregate response-done events; do not forward raw terminal output after blocking a delta. Allow only safe terminal metadata. Request masks must change the actual outgoing frame. Unsupported mutations fail before the relevant upstream operation; do not assume the SSE engine alone solves WebSocket behavior.
+
+## Tokenization integration boundary
+
+The base revision for this work has no email-tokenization implementation. This branch does not import or rewrite that feature as an incidental dependency. Its source and successful marker-boundary behavior remain preserved on their owning feature branch. Resolve helper adoption in a separate integration checkout and keep tokenization-specific changes on that owning branch; do not import the whole feature into this main-targeted change.
+
+During helper integration, retain the feature's established relative ordering:
+
+`request guards → tokenization → provider → response guards → restoration → client`
+
+This shows the relevant privacy stages, not every existing request transformation. Response guards inspect provider output before restoration; deliberately restored original values can therefore reach their caller. A separate final client-egress policy would be an explicit new behavior. Do not silently move guards after restoration or claim restored data has been rechecked. Run the tokenization branch's restoration/channel/split tests after any shared helper extraction.
+
+## Limits and observability
+
+Account for event-line bytes, retained wire and decoded content, pending events, channels, candidates, complete tools, total Buffered response and evaluation deadline. These are accounting dimensions, not a demand for one YAML knob each. Prefer a small set of measured existing/consolidated budgets. Document exact units and inclusive limits; payload limits alone do not establish a process RSS ceiling.
+
+Check admission before retaining large frames or parsing unbounded JSON. Apply backpressure and bound concurrent evaluations. Disconnect, timeout, rejection and exhaustion clear held content and cancel local upstream work; dropping an HTTP body alone does not prove the remote provider stopped generation.
+
+Distinguish detection reject/mask/audit from inspection error and explicit remote-service fail-open. Report rule/protocol/reason without raw sensitive text. Provider error bodies, logging privacy and unadvertised API families remain separate coverage decisions.
+
+## Source anchors
+
+The relevant implementation areas at the planning base are [policy definition/evaluation](../crates/agentgateway/src/llm/policy/mod.rs), [streaming wrapper](../crates/agentgateway/src/llm/policy/streaming_guardrails.rs), [effective policy merge](../crates/agentgateway/src/types/local.rs), [runtime dispatch](../crates/agentgateway/src/llm/mod.rs), [policy storage](../crates/agentgateway/src/store/binds.rs), [proxy routing](../crates/agentgateway/src/proxy/httpproxy.rs), [SSE decoder](../crates/llm/src/parse/sse_decoder.rs) and [Realtime parsing](../crates/agentgateway/src/parse/websocket.rs). These links identify existing code, not completed proposed capabilities.
