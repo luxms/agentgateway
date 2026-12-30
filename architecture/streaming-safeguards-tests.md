@@ -74,6 +74,21 @@ Test channel identity before implementing more recognizers. S2 begins with Chat 
 
 Shared extraction must not force unchanged streams through a lossy conversion IR. Bound retained event bytes and channel count, including many tiny events and a single event holding multiple unresolved channels.
 
+### First Chat Completions channel increment
+
+Exercise the actual response-guard evaluator with the built-in Email rule. Keep the initial fixtures below the existing evaluation threshold to distinguish channel correctness from the still-open candidate-release defect. Repeat matching and nonmatching cases with one transport frame, per-event frames, every two-way byte split and bytewise delivery:
+
+* Choice 0 emits `alice@`, choice 1 emits harmless delimited text, then choice 0 emits `example.com`: reject without releasing held original content.
+* Choice 0 emits `alice@` and choice 1 emits `example.com`: permit byte-for-byte; no invented email across choices.
+* Repeat with reordered choice arrays and with content, reasoning and reasoning_content fields on the same choice. Continuations within one field must match; halves in different fields must not.
+* Known `reasoning_details` text/summary remains inspected in its own per-choice legacy bucket. Test separation from simple fields and other choices; this does not certify identity among distinct detail items inside the bucket.
+* Missing, negative, fractional or string choice indexes on inspected nonempty text fail terminally. Empty text, role-only and usage-only metadata create no text channel and remain usable.
+* Reach the channel cap exactly, then exceed it across later events. The excess must fail before its original content can be released, even after previous clean windows have passed. Include multiple fields per choice, not just choice count.
+
+Use a gateway HTTP integration test to prove that client Chat Completions selects this path after translation. Include Disabled Chat Completions and another native client protocol as dispatch regressions. Unit tests calling a Chat-specific constructor alone cannot establish production routing.
+
+Remote evaluators still receive synthetic text windows, not a complete conversation or protocol-native choice identities. Channel separation may increase their call count. Preserve one evaluator and aggregate outcome per configured guard and response; make no claim of complete contextual equivalence until the Buffered/capability work establishes it.
+
 When the tokenization feature is available, run its existing tests and the marker fixture `Привет <AGW_EMAIL_<request-id>_0> 世界` across every marker split, every transport-byte split, bytewise delivery and interleaved supported fields/tools. Verify exact restored text, invalid/unknown markers, explicit choice completion, raw EOF, `[DONE]`, error events and channel limits. Preserve the distinction between explicit completion flushing a literal incomplete marker and raw truncation failing. New field support requires its own test and signed-content decision; do not treat these results as all-API coverage.
 
 ## S3 — Explicit Buffered mode

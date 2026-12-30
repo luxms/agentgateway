@@ -20,7 +20,7 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Planned |
+| S2 | Small protocol/channel/release helpers | First Chat channel-isolation increment locally validated; remaining infrastructure planned |
 | S3 | Explicit Buffered execution | Planned; enum value is not yet available |
 | S4 | Proven incremental built-ins and masks | Planned; current Enabled is not certified |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
@@ -49,6 +49,8 @@ Implement stages in small independently reviewable commits. A stage may be split
 * Add lossless views over original events with explicit channel identity and append/end/snapshot/control semantics. Reuse the decoder and lifecycle patterns; do not repurpose the lossy conversion IR.
 * Add bounded ordered pending events, true content offsets and original-to-transformed edit mapping. Account for whole-event head-of-line retention.
 * Keep helper extraction narrow. A second consumer must demonstrate the shared contract before relocating or generalizing it.
+
+After channel isolation, make decoder consumption the scheduling boundary: feed bounded portions of one upstream frame, process one decoded event at a time, and trigger evaluation from consumed wire/text rather than all bytes already fed. Track original wire slices for exact release and keep an unread upstream slab distinct from copied working storage. Account for CR/LF and ignored-field overhead separately from the decoder's event-line limit. Add cooperative polling and tests for exact output, high-water accounting, transport partitions, cancellation and many tiny events. These bounds must not turn large network frames containing valid small events into protocol errors merely because of their grouping.
 
 **Completion:** parser fixtures preserve non-content metadata and channel separation; chunk partitions cannot alter extraction; pending/parsed/raw retention limits are tested; lifecycle and backpressure tests use the actual body implementation. No helper implementation alone enables new public protection claims.
 
@@ -143,6 +145,31 @@ The final test-only follow-up covers deterministic upstream/evaluator Pending an
 
 A guard that evaluated a clean window before a later parser failure can still retain an Allow observation for that evaluated window: current guard metrics summarize evaluations, not whole-stream inspection success. Full inspection-error observability remains separate work. Unknown valid JSON field classification, per-channel strict retention, and protocol expansion belong to the later stages, not new S1 claims.
 
-S2–S6 remain unimplemented. The old threshold/overlap release can still disclose candidate prefixes, invent lexical boundaries and combine independent channels. Tool JSON, terminal copies and Realtime need their planned changes. `Buffered` is not an accepted configuration value yet. Email-token restoration has not been imported, rewritten or deployed by these commits.
+The S1 milestone left S2–S6 open. The next S2 increment is described below. The old threshold/overlap release can still disclose candidate prefixes and invent lexical boundaries. Tool JSON, terminal copies and Realtime need their planned changes. `Buffered` is not an accepted configuration value yet. Email-token restoration has not been imported, rewritten or deployed by these commits.
 
 No merge into `main` or `dranik`, upstream publication, release or production configuration change has occurred. The goal stays active and subsequent increments will update the same issue and draft PR.
+
+### S2 first increment — Chat Completions channel isolation
+
+Implementation and regression tests: [`0ed49e10`](https://github.com/luxms/agentgateway/commit/0ed49e10).
+
+The post-translation runtime selects a Chat-specific inspection path only for a Chat Completions client request. Each explicit choice index has separate pending text and overlap for `content`, `reasoning` and `reasoning_content`. The existing extractor remains in use for other client protocols. A small borrowed field view serves the existing extractor and the new Chat state; it does not import tokenization or introduce a new protocol framework.
+
+Known `reasoning_details` text and summary fragments remain inspected in a separate per-choice legacy bucket. They are no longer mixed with simple reasoning fields or other choices. This bucket still combines its own detail items and representations: item-level identity and signed-content handling need the later adapter work.
+
+Nonempty inspected Chat text now requires an unsigned integer choice index; array position is never a substitute. Role-only, empty-text and usage-only metadata create no inspection channel. Invalid indices and exhausted channel capacity terminate the protected body without releasing held original content. Missing/unknown rich content shapes are not newly advertised as protected.
+
+The retained channel-count limit is `max(1, floor(response_buffer_limit / 320))`: 256 bytes of overlap plus a nominal 64-byte identity/state charge. This is an internal bound derived from the existing response-buffer budget, not a new YAML setting or a claim about allocator RSS. Field identities remain counted for the body lifetime, including after clean windows are released; the cap counts fields as well as choices. Pending-byte accounting is constant-time per fragment, avoiding a scan of every retained channel on each network frame. Hard total retained-wire/accounting and cooperative-poll work remain open in S2.
+
+One evaluator instance per configured guard remains alive for the response. All pending channel windows must pass before held events are released. Separate windows can increase remote guard calls and change their order; remote evaluators still see synthetic text windows rather than a full conversation or protocol-native choice IDs. Complete contextual enforcement remains part of explicit Buffered/capability work.
+
+The architect and independent test engineer reviewed the production change and tests. Local validation on the same macOS/toolchain environment as S1:
+
+| Check | Result |
+| --- | --- |
+| `cargo test --locked --profile ci -p agentgateway --lib llm::policy::streaming` | 56 passed; helper, legacy and actual body tests, including the real Email split matrix. |
+| `cargo test --locked --profile ci -p agentgateway --test integration llm_streaming_guard_` | Five passed: cross-choice positive/negative, Disabled preservation, and native Responses pass/reject. |
+| `cargo test --locked --profile ci --tests --benches --examples` | 4,823 passed, zero failed, six ignored across standard harnesses; includes 2,922 gateway unit and 448 gateway integration tests. Benchmark smoke targets and examples also completed. This run includes the final test-client reuse and visibility/format cleanup. |
+| Repository format flags and all-target Clippy flags under `--locked --profile ci` | Both passed. |
+
+The S1 PostgreSQL/Keycloak and GitHub CI caveats still apply. No UI files changed in this increment; the prior S1 UI results were not rerun or represented as new results. This increment fixes cross-choice and simple-field mixing, not the candidate-prefix, artificial-boundary or full-response semantics addressed by later stages.
