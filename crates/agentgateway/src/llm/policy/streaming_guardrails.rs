@@ -7,16 +7,17 @@
 //! 2. When the batch reaches `eval_threshold` bytes of text (or the stream ends),
 //!    all `StreamingEvaluator`s are run against a window consisting of an
 //!    *overlap tail* from previously evaluated text plus the pending batch. The
-//!    overlap ensures patterns spanning a batch boundary are still seen
-//!    contiguously by at least one evaluation.
+//!    overlap can expose some cross-window matches, but cannot recover released
+//!    prefixes or preserve arbitrary lexical context.
 //! 3. **Pass** → the held frames are flushed to the client up to the last evaluated event, and
 //!    buffering resumes. An event split across frames stays held until it is evaluated.
 //!    **Block** → the held (never-forwarded) frames are discarded and a synthetic
 //!    SSE error event is emitted. Content flushed by earlier passing windows
-//!    cannot be retracted — an accepted accuracy/latency tradeoff.
+//!    cannot be retracted. This is a known limitation pending per-channel safe release.
 //!
-//! This is not 100% accurate: a guard that needs full-response context, or a
-//! pattern spanning more than the overlap window, can be missed.
+//! This remains windowed inspection, not a guarantee of safe incremental masking
+//! or rejection. Context-dependent matches, artificial window boundaries, and
+//! independent channels need the staged repair in architecture/streaming-safeguards.md.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -125,7 +126,7 @@ pub fn make_evaluator(
 		original,
 		llm,
 		guardrail_log,
-		worst_action: GuardrailAction::Allow,
+		worst_action: None,
 	})
 }
 
@@ -137,18 +138,24 @@ struct ResponseGuardEvaluator {
 	llm: Option<Arc<LLMContext>>,
 	guardrail_log: GuardrailLog,
 	// Fold window results into one metric for the stream.
-	worst_action: GuardrailAction,
+	worst_action: Option<GuardrailAction>,
 }
 
 impl ResponseGuardEvaluator {
 	fn observe_action(&mut self, action: GuardrailAction) {
-		self.worst_action = self.worst_action.max(action);
+		self.worst_action = Some(
+			self
+				.worst_action
+				.map_or(action, |previous| previous.max(action)),
+		);
 	}
 }
 
 impl Drop for ResponseGuardEvaluator {
 	fn drop(&mut self) {
-		Policy::record_guardrail_trip(&self.client, GuardrailPhase::Response, self.worst_action);
+		if let Some(action) = self.worst_action {
+			Policy::record_guardrail_trip(&self.client, GuardrailPhase::Response, action);
+		}
 	}
 }
 
@@ -242,6 +249,8 @@ enum GuardedBodyState {
 	Flushing { queue: VecDeque<Bytes>, eof: bool },
 	/// Send the synthetic error event then close.
 	Blocked(StreamingGuardrailOutcome),
+	/// Inspection or upstream failure; discard held data before returning the error.
+	Failed(crate::http::Error),
 	/// Done – no more frames.
 	Done,
 }
@@ -287,7 +296,7 @@ pin_project! {
 	// An `http_body::Body` wrapper that implements windowed guardrail evaluation.
 	pub struct GuardedSseBody {
 		#[pin]
-		inner: agent_http::RawBody,
+		inner: Option<agent_http::RawBody>,
 		evaluators: Vec<Box<dyn StreamingEvaluator>>,
 		eval_threshold: usize,
 		buffer_limit: usize,
@@ -297,6 +306,7 @@ pin_project! {
 		overlap_tail: ResponseDelta,
 		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
+		trailers: Option<HeaderMap>,
 		state: GuardedBodyState,
 		// Owns the rate-limit logger; dropped only when this body is fully consumed,
 		// so telemetry is recorded at the correct time.
@@ -337,7 +347,7 @@ impl GuardedSseBody {
 		eval_threshold: usize,
 	) -> agent_http::RawBody {
 		agent_http::RawBody::new(Self {
-			inner,
+			inner: Some(inner),
 			evaluators,
 			eval_threshold,
 			buffer_limit,
@@ -347,27 +357,24 @@ impl GuardedSseBody {
 			overlap_tail: ResponseDelta::default(),
 			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
+			trailers: None,
 			state: GuardedBodyState::Buffering,
 			logger,
 		})
 	}
 
 	/// Extract text and reasoning deltas from an SSE event's data if present.
-	fn extract_text_delta(data: Bytes) -> Option<ResponseDelta> {
-		if data.as_ref() == b"[DONE]" {
-			return None;
-		}
-		let v = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
+	fn extract_text_delta(v: &serde_json::Value) -> Option<ResponseDelta> {
 		let str_at = |v: &serde_json::Value, key: &str| v.get(key)?.as_str().map(str::to_string);
 		let mut out = ResponseDelta::default();
 		// OpenAI Responses
 		match v.get("type").and_then(|t| t.as_str()) {
 			Some("response.output_text.delta") => {
-				out.text = str_at(&v, "delta")?;
+				out.text = str_at(v, "delta")?;
 				return Some(out);
 			},
 			Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
-				out.reasoning = str_at(&v, "delta")?;
+				out.reasoning = str_at(v, "delta")?;
 				return Some(out);
 			},
 			_ => {},
@@ -437,7 +444,7 @@ impl http_body::Body for GuardedSseBody {
 	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let mut this = self.project();
 
-		loop {
+		'poll: loop {
 			match this.state {
 				// -----------------------------------------------------------------
 				// Flushing: yield held frames one at a time.
@@ -447,27 +454,36 @@ impl http_body::Body for GuardedSseBody {
 						return Poll::Ready(Some(Ok(Frame::data(frame))));
 					} else if *eof {
 						*this.state = GuardedBodyState::Done;
-						return Poll::Ready(None);
+						if let Some(trailers) = this.trailers.take() {
+							return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+						}
 					} else {
 						*this.state = GuardedBodyState::Buffering;
 					}
 				},
 				// -----------------------------------------------------------------
-				// Blocked: yield synthetic error event, then done.
+				// Terminal states never retain or release pending upstream content.
 				// -----------------------------------------------------------------
-				GuardedBodyState::Blocked(_) => {
-					let GuardedBodyState::Blocked(blocked) =
-						std::mem::replace(this.state, GuardedBodyState::Done)
-					else {
-						unreachable!()
+				GuardedBodyState::Blocked(_) | GuardedBodyState::Failed(_) | GuardedBodyState::Done => {
+					let result = match std::mem::replace(this.state, GuardedBodyState::Done) {
+						GuardedBodyState::Blocked(blocked) => {
+							Some(Ok(Frame::data(guardrail_blocked_sse_bytes(blocked))))
+						},
+						GuardedBodyState::Failed(error) => Some(Err(error)),
+						GuardedBodyState::Done => None,
+						_ => unreachable!(),
 					};
-					return Poll::Ready(Some(Ok(Frame::data(guardrail_blocked_sse_bytes(blocked)))));
-				},
-				// -----------------------------------------------------------------
-				// Done: stream exhausted.
-				// -----------------------------------------------------------------
-				GuardedBodyState::Done => {
-					return Poll::Ready(None);
+					this.inner.set(None);
+					this.held_frames.clear();
+					*this.held_bytes = 0;
+					*this.pending_text = ResponseDelta::default();
+					*this.overlap_tail = ResponseDelta::default();
+					this.decode_buffer.clear();
+					*this.sse_decoder = SseDecoder::new(*this.buffer_limit);
+					this.evaluators.clear();
+					this.trailers.take();
+					this.logger.take();
+					return Poll::Ready(result);
 				},
 				// -----------------------------------------------------------------
 				// Evaluating: poll the guardrail future for the current window.
@@ -477,8 +493,6 @@ impl http_body::Body for GuardedSseBody {
 					Poll::Ready((evaluators, blocked_body)) => {
 						*this.evaluators = evaluators;
 						if let Some(body) = blocked_body {
-							this.held_frames.clear();
-							*this.held_bytes = 0;
 							*this.state = GuardedBodyState::Blocked(body);
 						} else {
 							let queue = if *eof {
@@ -495,23 +509,35 @@ impl http_body::Body for GuardedSseBody {
 				// Buffering: read from upstream, holding frames until threshold.
 				// -----------------------------------------------------------------
 				GuardedBodyState::Buffering => {
-					match this.inner.as_mut().poll_frame(cx) {
+					let upstream = match this.inner.as_mut().as_pin_mut() {
+						Some(inner) => inner.poll_frame(cx),
+						None => Poll::Ready(None),
+					};
+					match upstream {
 						Poll::Pending => return Poll::Pending,
-						Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+						Poll::Ready(Some(Err(error))) => {
+							*this.state = GuardedBodyState::Failed(error);
+						},
 						Poll::Ready(Some(Ok(frame))) => {
 							let data = match frame.into_data() {
 								Ok(data) => data,
-								Err(frame) => return Poll::Ready(Some(Ok(frame))),
+								Err(frame) => {
+									*this.trailers = Some(frame.into_trailers().expect("non-data frame is trailers"));
+									this.inner.set(None);
+									continue;
+								},
 							};
 							*this.held_bytes += data.len();
 							this.decode_buffer.extend_from_slice(&data);
 							this.held_frames.push_back(data);
-							while let Some(sse_frame) = this
-								.sse_decoder
-								.decode(this.decode_buffer)
-								.expect("decoding SSE fails only at end of stream")
-							{
-								take_text_delta(sse_frame, this.pending_text);
+							if let Err(error) = decode_text(
+								this.sse_decoder,
+								this.decode_buffer,
+								this.pending_text,
+								false,
+							) {
+								*this.state = GuardedBodyState::Failed(error);
+								continue 'poll;
 							}
 
 							let over_limit = *this.held_bytes >= *this.buffer_limit;
@@ -530,15 +556,14 @@ impl http_body::Body for GuardedSseBody {
 							}
 						},
 						Poll::Ready(None) => {
-							loop {
-								match this.sse_decoder.decode_eof(this.decode_buffer) {
-									Ok(Some(sse_frame)) => take_text_delta(sse_frame, this.pending_text),
-									Ok(None) => break,
-									Err(e) => {
-										warn!("SSE decode error at EOF in streaming guardrail body: {e}");
-										break;
-									},
-								}
+							if let Err(error) = decode_text(
+								this.sse_decoder,
+								this.decode_buffer,
+								this.pending_text,
+								true,
+							) {
+								*this.state = GuardedBodyState::Failed(error);
+								continue 'poll;
 							}
 
 							if this.pending_text.is_empty() {
@@ -593,18 +618,44 @@ fn take_decoded(
 	queue
 }
 
-/// An oversized event isn't evaluated, but its bytes are still forwarded.
-fn take_text_delta(frame: SseFrame, pending_text: &mut ResponseDelta) {
+fn decode_text(
+	decoder: &mut SseDecoder,
+	buffer: &mut bytes::BytesMut,
+	pending_text: &mut ResponseDelta,
+	eof: bool,
+) -> Result<(), crate::http::Error> {
+	loop {
+		let frame = if eof {
+			decoder.decode_eof(buffer)
+		} else {
+			decoder.decode(buffer)
+		}
+		.map_err(crate::http::Error::new)?;
+		let Some(frame) = frame else { return Ok(()) };
+		take_text_delta(frame, pending_text)?;
+	}
+}
+
+/// Parse protected events before their original wire bytes become eligible for release.
+fn take_text_delta(
+	frame: SseFrame,
+	pending_text: &mut ResponseDelta,
+) -> Result<(), crate::http::Error> {
 	match frame {
+		SseFrame::Event(data) if data.as_ref() == b"[DONE]" => {},
 		SseFrame::Event(data) => {
-			if let Some(delta) = GuardedSseBody::extract_text_delta(data) {
+			let value = serde_json::from_slice(&data).map_err(crate::http::Error::new)?;
+			if let Some(delta) = GuardedSseBody::extract_text_delta(&value) {
 				pending_text.append(delta);
 			}
 		},
 		SseFrame::TooLarge => {
-			warn!("SSE event over the buffer limit in streaming guardrail body; not evaluated")
+			return Err(crate::http::Error::new(std::io::Error::other(
+				"SSE event exceeds the streaming guardrail buffer limit",
+			)));
 		},
 	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -826,16 +877,14 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn test_text_after_an_oversized_event_is_evaluated() {
+	async fn oversized_event_fails_before_later_content_is_evaluated() {
 		let mut chunk = delta_bytes(&"x".repeat(300)).to_vec();
 		chunk.extend_from_slice(&delta_bytes("my SSN is 1"));
 		let body = make_body(vec![Bytes::from(chunk)]);
 
 		let guarded = GuardedSseBody::new(body, vec![Box::new(pattern_evaluator("SSN is"))], 256, None);
 
-		let bytes = guarded.collect().await.unwrap().to_bytes();
-		assert!(contains(&bytes, b"guardrail_blocked"));
-		assert!(!contains(&bytes, b"SSN"));
+		assert!(guarded.collect().await.is_err());
 	}
 
 	fn gemini_candidates_bytes(candidates: serde_json::Value) -> Bytes {
@@ -886,7 +935,7 @@ mod tests {
 	}
 
 	fn text_delta(chunk: serde_json::Value) -> Option<Vec<String>> {
-		GuardedSseBody::extract_text_delta(Bytes::from(chunk.to_string()))
+		GuardedSseBody::extract_text_delta(&chunk)
 			.map(|mut delta| delta.take_windows(&mut ResponseDelta::default()))
 	}
 
@@ -1146,6 +1195,310 @@ mod tests {
 		let bytes = guarded.collect().await.unwrap().to_bytes();
 		assert!(contains(&bytes, b"guardrail_blocked"));
 		assert!(!contains(&bytes, b"card number"));
+	}
+
+	fn all_partitions(input: &Bytes) -> Vec<Vec<Bytes>> {
+		let mut partitions: Vec<_> = (0..=input.len())
+			.map(|split| vec![input.slice(..split), input.slice(split..)])
+			.collect();
+		partitions.push((0..input.len()).map(|i| input.slice(i..i + 1)).collect());
+		partitions
+	}
+
+	#[tokio::test]
+	async fn event_limit_is_enforced_at_every_transport_split() {
+		for newline in ["\n", "\r\n"] {
+			let event = format!(
+				"data: {{\"choices\":[{{\"delta\":{{\"content\":\"private\"}}}}]}}{newline}{newline}"
+			);
+			// The decoder counts nonblank line bytes, excluding CR/LF delimiters.
+			let event_bytes = event.len() - 2 * newline.len();
+			let event = Bytes::from(event);
+			for limit in [event_bytes - 1, event_bytes, event_bytes + 1] {
+				for chunks in all_partitions(&event) {
+					let mut guarded = GuardedSseBody::new(
+						make_body(chunks),
+						vec![Box::new(PassEvaluator)],
+						limit,
+						None,
+					);
+					if limit < event_bytes {
+						assert!(guarded.frame().await.unwrap().is_err());
+						assert!(guarded.frame().await.is_none());
+					} else {
+						assert_eq!(guarded.collect().await.unwrap().to_bytes(), event);
+					}
+				}
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn malformed_and_truncated_events_do_not_release_held_content() {
+		for invalid in [
+			b"data: {invalid}\n\n".as_slice(),
+			b"data: {\"choices\":[{\"delta\":{\"content\":\"private\"}}]}\n",
+			b"data: {\"choices\":[{\"delta\":{\"content\":\"private",
+			b"\xef\xbb",
+		] {
+			for chunks in all_partitions(&Bytes::copy_from_slice(invalid)) {
+				let mut guarded = GuardedSseBody::new(
+					make_body(chunks),
+					vec![Box::new(PassEvaluator)],
+					1024 * 1024,
+					None,
+				);
+				assert!(guarded.frame().await.unwrap().is_err());
+				assert!(guarded.frame().await.is_none());
+			}
+		}
+
+		let mut guarded = GuardedSseBody::new(
+			make_body(vec![delta_bytes("held content"), sse_bytes("{invalid}")]),
+			vec![Box::new(PassEvaluator)],
+			1024 * 1024,
+			None,
+		);
+		assert!(guarded.frame().await.unwrap().is_err());
+		assert!(guarded.frame().await.is_none());
+	}
+
+	#[tokio::test]
+	async fn metadata_and_unterminated_done_are_preserved() {
+		let input = Bytes::from_static(
+			b": heartbeat\r\n\r\ndata: {\"usage\":{\"total_tokens\":1}}\r\n\r\ndata: [DONE]",
+		);
+		for chunks in all_partitions(&input) {
+			let guarded = GuardedSseBody::new(
+				make_body(chunks),
+				vec![Box::new(BlockEvaluator)],
+				1024 * 1024,
+				None,
+			);
+			assert_eq!(guarded.collect().await.unwrap().to_bytes(), input);
+		}
+	}
+
+	struct ObservedBody {
+		frames: VecDeque<Result<Frame<Bytes>, crate::http::Error>>,
+		polls: Arc<std::sync::atomic::AtomicUsize>,
+		dropped: Arc<std::sync::atomic::AtomicBool>,
+	}
+
+	impl http_body::Body for ObservedBody {
+		type Data = Bytes;
+		type Error = crate::http::Error;
+
+		fn poll_frame(
+			mut self: Pin<&mut Self>,
+			_cx: &mut Context<'_>,
+		) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+			self
+				.polls
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			Poll::Ready(self.frames.pop_front())
+		}
+	}
+
+	impl Drop for ObservedBody {
+		fn drop(&mut self) {
+			self
+				.dropped
+				.store(true, std::sync::atomic::Ordering::Relaxed);
+		}
+	}
+
+	fn observed_body(
+		frames: Vec<Result<Frame<Bytes>, crate::http::Error>>,
+	) -> (
+		agent_http::RawBody,
+		Arc<std::sync::atomic::AtomicUsize>,
+		Arc<std::sync::atomic::AtomicBool>,
+	) {
+		let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let body = agent_http::RawBody::new(ObservedBody {
+			frames: frames.into(),
+			polls: polls.clone(),
+			dropped: dropped.clone(),
+		});
+		(body, polls, dropped)
+	}
+
+	#[tokio::test]
+	async fn upstream_error_discards_pending_data_and_stops_polling() {
+		let (body, polls, dropped) = observed_body(vec![
+			Ok(Frame::data(delta_bytes("held content"))),
+			Err(crate::http::Error::new(std::io::Error::other(
+				"upstream failed",
+			))),
+			Ok(Frame::data(delta_bytes("must not be polled"))),
+		]);
+		let mut guarded = GuardedSseBody::new(body, vec![Box::new(PassEvaluator)], 1024 * 1024, None);
+		let error = guarded.frame().await.unwrap().unwrap_err();
+		assert_eq!(error.to_string(), "upstream failed");
+		assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+		assert!(guarded.frame().await.is_none());
+		assert!(guarded.frame().await.is_none());
+		assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
+	}
+
+	#[tokio::test]
+	async fn rejection_and_closed_evaluator_error_drop_upstream_immediately() {
+		let evaluators: Vec<Box<dyn StreamingEvaluator>> = vec![
+			Box::new(BlockEvaluator),
+			Box::new(ErrorEvaluator {
+				mode: FailureMode::FailClosed,
+			}),
+		];
+		for evaluator in evaluators {
+			let (body, polls, dropped) = observed_body(vec![
+				Ok(Frame::data(delta_bytes("private content"))),
+				Ok(Frame::data(delta_bytes("must not be polled"))),
+			]);
+			let mut guarded = GuardedSseBody::with_threshold(body, vec![evaluator], 1024 * 1024, None, 1);
+			let frame = guarded.frame().await.unwrap().unwrap().into_data().unwrap();
+			assert!(contains(&frame, b"guardrail_blocked"));
+			assert!(!contains(&frame, b"private content"));
+			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+			assert!(guarded.frame().await.is_none());
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 1);
+		}
+	}
+
+	#[tokio::test]
+	async fn trailers_wait_for_held_data_and_are_discarded_on_rejection() {
+		for blocked in [false, true] {
+			let data = delta_bytes("held content");
+			let trailers = HeaderMap::from_iter([(
+				::http::HeaderName::from_static("x-checksum"),
+				::http::HeaderValue::from_static("verified"),
+			)]);
+			let (body, polls, dropped) = observed_body(vec![
+				Ok(Frame::data(data.clone())),
+				Ok(Frame::trailers(trailers.clone())),
+				Ok(Frame::data(delta_bytes(
+					"must not be polled after trailers",
+				))),
+			]);
+			let evaluator: Box<dyn StreamingEvaluator> = if blocked {
+				Box::new(BlockEvaluator)
+			} else {
+				Box::new(PassEvaluator)
+			};
+			let mut guarded = GuardedSseBody::new(body, vec![evaluator], 1024 * 1024, None);
+			let first = guarded.frame().await.unwrap().unwrap().into_data().unwrap();
+			if blocked {
+				assert!(contains(&first, b"guardrail_blocked"));
+				assert!(!contains(&first, b"held content"));
+			} else {
+				assert_eq!(first, data);
+				let second = guarded
+					.frame()
+					.await
+					.unwrap()
+					.unwrap()
+					.into_trailers()
+					.unwrap();
+				assert_eq!(second, trailers);
+			}
+			assert!(guarded.frame().await.is_none());
+			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
+		}
+	}
+
+	#[tokio::test]
+	async fn trailers_only_pass_but_cannot_finish_a_truncated_event() {
+		let trailers = HeaderMap::from_iter([(
+			::http::HeaderName::from_static("x-checksum"),
+			::http::HeaderValue::from_static("verified"),
+		)]);
+		let (body, _, _) = observed_body(vec![Ok(Frame::trailers(trailers.clone()))]);
+		let mut guarded = GuardedSseBody::new(body, vec![Box::new(BlockEvaluator)], 1024, None);
+		assert_eq!(
+			guarded
+				.frame()
+				.await
+				.unwrap()
+				.unwrap()
+				.into_trailers()
+				.unwrap(),
+			trailers
+		);
+		assert!(guarded.frame().await.is_none());
+
+		let (body, _, _) = observed_body(vec![
+			Ok(Frame::data(Bytes::from_static(b"data: {\"private\":"))),
+			Ok(Frame::trailers(trailers)),
+		]);
+		let mut guarded = GuardedSseBody::new(body, vec![Box::new(PassEvaluator)], 1024, None);
+		assert!(guarded.frame().await.unwrap().is_err());
+		assert!(guarded.frame().await.is_none());
+	}
+
+	#[tokio::test]
+	async fn uninspected_stream_errors_do_not_record_allow() {
+		use crate::llm::policy::{
+			Action, RegexRule, RegexRules, ResponseGuardKind, default_response_scope,
+		};
+		use crate::telemetry::metrics::GuardrailLabels;
+
+		let guard = ResponseGuard {
+			rejection: Default::default(),
+			scope: default_response_scope(),
+			kind: ResponseGuardKind::Regex(RegexRules {
+				action: Action::Reject,
+				rules: vec![RegexRule::Regex {
+					pattern: regex::Regex::new("private").unwrap(),
+				}]
+				.into(),
+			}),
+		};
+		for (input, limit) in [
+			(sse_bytes("{invalid}"), 1024),
+			(delta_bytes(&"private".repeat(300)), 256),
+			(Bytes::from_static(b"data: {\"private\":"), 1024),
+		] {
+			let client = crate::test_helpers::policy_client();
+			let log = GuardrailLog::default();
+			let evaluator = make_evaluator(
+				&guard,
+				client.clone(),
+				HeaderMap::new(),
+				None,
+				None,
+				log.clone(),
+			);
+			let mut guarded = GuardedSseBody::new(make_body(vec![input]), vec![evaluator], limit, None);
+			assert!(guarded.frame().await.unwrap().is_err());
+			assert!(guarded.frame().await.is_none());
+			assert!(log.take().is_none());
+			let allow = client
+				.inputs
+				.metrics
+				.guardrail_checks
+				.get_or_create(&GuardrailLabels {
+					phase: GuardrailPhase::Response,
+					action: GuardrailAction::Allow,
+				})
+				.clone();
+			assert_eq!(allow.get(), 0);
+
+			let evaluator = make_evaluator(
+				&guard,
+				client.clone(),
+				HeaderMap::new(),
+				None,
+				None,
+				GuardrailLog::default(),
+			);
+			let clean = delta_bytes("clean");
+			let guarded =
+				GuardedSseBody::new(make_body(vec![clean.clone()]), vec![evaluator], 1024, None);
+			assert_eq!(guarded.collect().await.unwrap().to_bytes(), clean);
+			assert_eq!(allow.get(), 1);
+		}
 	}
 
 	#[test]
