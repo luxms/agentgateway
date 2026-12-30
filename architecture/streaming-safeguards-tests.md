@@ -1,5 +1,7 @@
 # Streaming safeguards: test and release gates
 
+Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
+
 > **Status: implementation plan.** Passing a stage proves only that stage's stated contract. Containment does not establish safe incremental detection. A future capability is unavailable until its required tests pass in the product implementation.
 
 This plan accompanies the [architecture](streaming-safeguards.md) and [implementation sequence](streaming-safeguards-implementation.md). The implementation starts from Luxms `main` at `bca645ec`. The earlier audit used `8fc31ace`; its executable probes identified useful regressions but do not certify this branch. `main` does not yet contain the separate email-token restoration feature, so restoration non-regression gates apply when shared code is integrated with that feature.
@@ -188,3 +190,20 @@ make test
 Schema changes also require `make generate-schema check-clean-repo`; UI changes require the pinned pnpm dependency install, `pnpm lint` and relevant `pnpm test:e2e` tests. Current CI includes Linux, macOS and Windows proxy tests; Linux database/identity-service checks need their configured disposable dependencies. Local focused results do not imply those CI jobs passed. Never use production databases for validation.
 
 A known compatible `CARGO_TARGET_DIR` may reuse build artifacts, but do not run simultaneous builds against the same target directory, relax the lockfile or claim that a previous binary validates changed source. Record environmental blockers separately from test failures. Keep the PR draft while required gates or advertised capability cells remain incomplete.
+
+
+## S3 initial Buffered evidence
+
+The initial production path has three complementary test layers:
+
+- `llm/policy/buffered_chat/tests.rs`: complete choices/fields under transport and delta partitions; exact unchanged wire and escaped/coalesced replay; control headers/BOM/CRLF/multiline data; usage, finish and terminal behavior; signed/unrepresentable fields and logprob duplicates; raw/event/canonical/replay bounds; intermediate/aggregate regex growth and errors.
+- `llm/tests/buffered_tests.rs` plus policy/admission/config tests: actual runtime body ownership through verdict/replay, single guard log/metric outcome, preserved early provider usage, typed expired request/body deadlines, ordered mask effects, monotone modes, selected-operation preflight and effective attachment validation.
+- `tests/tests/llm_buffered.rs`: real gateway/provider HTTP exchanges prove delayed headers, split-email mask/reject, configured rejection status, no-provider-call admission failures, ordinary non-streaming behavior, request-only Realtime rejection, and absolute timeout despite an active trickle. Local fixture cancellation is observed without claiming remote inference cancellation.
+
+Run the focused Rust cells with:
+
+```sh
+cargo test --locked --profile ci -p agentgateway --lib --test integration buffered
+```
+
+UI browser cases exercise explicit mode selection, Buffered eligibility, valid all-model promotion versus an unpromoted sibling, preserving masks/revisions and existing file ownership. Their configuration API is mocked: these browser cases do not establish PostgreSQL transaction behavior. Schema generation, full Rust regression, UI checks and final result counts are recorded alongside the published commit in the tracking issue.

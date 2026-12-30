@@ -1,7 +1,9 @@
 # Streaming safeguards
 
+Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
+
 > [!IMPORTANT]
-> **Target architecture, not a claim of implemented protection.** This proposal starts from `main` at `bca645ec`. That revision supports `streaming: Disabled | Enabled`; `Buffered` and the verified incremental guarantees below are proposed. Initial containment fixes do not make the existing window-based implementation safe at every boundary.
+> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds a limited [Buffered Chat Completions implementation](streaming-safeguards-buffered.md); the broader incremental guarantees below remain targets. Initial containment fixes do not make the existing window-based implementation safe at every boundary.
 
 This design was prepared with substantial AI assistance and independent agent review. Implementation status and release gates belong in the [implementation plan](streaming-safeguards-implementation.md); acceptance criteria belong in the [test plan](streaming-safeguards-tests.md).
 
@@ -33,7 +35,7 @@ Compile the effective plan after policy merge. Existing guard lists are additive
 
 Use one capability definition for configuration, runtime and UI: client protocol × mode × scope × guard/action × mutation support. Distinguish unsupported protected operations from endpoints outside this guard family's advertised coverage. Do not disable `/models` or unrelated API families merely because a guard is configured. Realtime compatibility is decided for the selected operation, not because WebSockets might exist on a route.
 
-The boolean `LLMResponsePolicies.streaming_prompt_guard_enabled` must become a mode-bearing compiled plan before Buffered is wired into runtime. An `is_enabled()` test must not accidentally dispatch Buffered through the old SSE or WebSocket path.
+The response policy now carries a request-specific `StreamingResponseGuardPlan`, including the admitted absolute deadline for Buffered. This replaces the former streaming boolean. Buffered dispatch is distinct from the old SSE-window and WebSocket paths.
 
 ## Correctness invariants
 

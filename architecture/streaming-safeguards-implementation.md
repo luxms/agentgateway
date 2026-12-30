@@ -1,5 +1,7 @@
 # Streaming safeguards implementation plan
 
+Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
+
 > [!IMPORTANT]
 > This is staged work based on `main` at `bca645ec`. The [architecture](streaming-safeguards.md) defines the target contract; a stage is complete only when its acceptance evidence is recorded. Documentation, a draft PR or containment fixes alone do not certify safe incremental enforcement.
 
@@ -20,8 +22,8 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Chat isolation and bounded scheduling locally validated; execution/replay integration planned |
-| S3 | Explicit Buffered execution | Planned; enum value is not yet available |
+| S2 | Small protocol/channel/release helpers | Chat isolation, bounded scheduling and Buffered plan/replay implemented; incremental edit/commit mapping remains open |
+| S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
 | S4 | Proven incremental built-ins and masks | Planned; current Enabled is not certified |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
@@ -202,3 +204,32 @@ The architect and independent test engineer reviewed the production changes and 
 | Repository format and all-target Clippy checks | Both passed. |
 
 The same unavailable PostgreSQL/Keycloak dependencies and unreported GitHub CI caveats apply. No UI files changed. S2 remains open for a mode-aware execution plan, content/completion classification, replay field associations and mutation budgets. The next implementation step carries the existing mode through runtime before adding the concrete Buffered collector. Incremental edit/commit mapping remains a later S2/S4 requirement; Buffered field coalescing cannot satisfy it. No Buffered value, mutation engine or new protocol coverage is enabled by this increment.
+
+
+## S3 initial Chat Completions delivery
+
+Core/runtime/schema/tests: [`406e60eb`](https://github.com/luxms/agentgateway/commit/406e60eb). UI and browser regressions: [`9470d14b`](https://github.com/luxms/agentgateway/commit/9470d14b).
+
+The [Buffered operator guide](streaming-safeguards-buffered.md) defines the implemented capability cell and YAML/UI settings. `StreamingResponseGuardPlan` carries the admitted mode/deadline before provider dispatch; Realtime has an explicit admission check because it bypasses ordinary LLM request policies. Global/model mode merging is monotone, and shared fragments are checked intrinsically before effective-model validation.
+
+The collector borrows the managed translated body, reconstructs complete per-choice fields, and retains original events/field positions. Existing ordered guards perform inspection; a shared bounded regex path checks intermediate replacement growth before allocation. Successful replay coalesces changed complete fields once and preserves unchanged wire. Local parser/representation/resource failures terminate the operation, and deadline failures map to the existing 504/Timeout classification. Recognized duplicate content in token log probabilities and unsupported signatures/shapes are rejected.
+
+Independent review found and resolved the exact event-cap/terminal-marker boundary, logprob content copies, unsupported signature locations, request-only Realtime bypass, scheduler-dependent timeout classification, premature fragment validation, and duplicate JSON-key ambiguity in exact-wire replay. Existing usage accounting is preserved and may occur before the final verdict; retaining the body does not promise otherwise. The supported completed message/response-metadata context is supplied to guards and successful downstream processing; tool arguments remain excluded from this initial canonical model.
+
+This is still an initial S3 cell: remote guard services and additional client protocols are not advertised. Incremental edit/source mapping, stable candidate frontiers, token-restoration integration, structured tools and recognizer-accuracy work remain in their later stages. The current Enabled window implementation has no new privacy guarantee from Buffered's tests.
+
+
+### S3 local validation — 2026-12-31
+
+The final Rust regression run used pinned Rust 1.100.0:
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples
+```
+
+The 19 standard test harnesses reported **4,880 passed, 0 failed, 6 ignored**, including **2,969 gateway unit tests** and **458 gateway integration tests**. The new Buffered cells include **24 collector/regex cases**, **4 runtime ownership/deadline cases** and **9 actual HTTP cases**, plus policy ordering/admission/normalization regressions. The final run includes duplicate-key, scalar/numeric and nesting regressions; it supersedes earlier focused runs made before that review fix.
+
+With pinned Node 26.15.0 and pnpm 12.29.0, `pnpm lint` passed (including **53 UI unit tests**), `CI=1 pnpm test:e2e --workers=2` reported **94 passed**, and the production `pnpm build` succeeded. Rust formatting and Clippy with the repository lint flags passed; the final Clippy run reported no warnings. After its assertion-style cleanup, the four runtime ownership/deadline tests passed again. Schema generation also succeeded with pinned Rust 1.100.0, adding the explicit Buffered enum value without unrelated generated changes.
+
+> [!NOTE]
+> PostgreSQL and Keycloak dependencies were not enabled locally; some tests skip internally in addition to the six reported ignored cases. UI browser tests mock configuration APIs. The Rust test build initially ran without embedded UI assets; the UI production build was verified separately. These results do not certify production PostgreSQL, identity-service or deployment behavior. GitHub CI status is reported separately in the draft PR.
