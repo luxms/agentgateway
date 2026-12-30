@@ -272,6 +272,122 @@ async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: 
 }
 
 #[tokio::test]
+async fn llm_streaming_guard_release_is_independent_of_provider_body_grouping() {
+	use futures_util::StreamExt as _;
+
+	let event = |content: &str| {
+		bytes::Bytes::from(format!(
+			"data: {}\n\n",
+			json!({
+				"id": "chatcmpl-grouping", "object": "chat.completion.chunk",
+				"created": 123, "model": "replaceme",
+				"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]
+			})
+		))
+	};
+	let safe = event(&"x".repeat(1024));
+	let rest =
+		bytes::Bytes::from([event(" alice@example.com").as_ref(), b"data: [DONE]\n\n"].concat());
+	let mut results = Vec::new();
+	for separated in [false, true] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let (release, wait_for_client) = oneshot::channel();
+		let parts = Arc::new(StdMutex::new(Some((
+			if separated {
+				safe.clone()
+			} else {
+				bytes::Bytes::from([safe.clone(), rest.clone()].concat())
+			},
+			if separated {
+				rest.clone()
+			} else {
+				bytes::Bytes::new()
+			},
+			wait_for_client,
+		))));
+		let server = tokio::spawn(async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+				let (first, last, wait_for_client) = parts.lock().unwrap().take().unwrap();
+				async move {
+					request.into_body().collect().await.unwrap();
+					let frames =
+						futures_util::stream::once(async move { Ok::<_, Infallible>(Frame::data(first)) })
+							.chain(futures_util::stream::once(async move {
+								if separated {
+									wait_for_client.await.unwrap();
+								}
+								Ok::<_, Infallible>(Frame::data(last))
+							}));
+					Ok::<_, Infallible>(
+						::http::Response::builder()
+							.header(header::CONTENT_TYPE, "text/event-stream")
+							.body(StreamBody::new(frames))
+							.unwrap(),
+					)
+				}
+			});
+			let _ = hyper::server::conn::http1::Builder::new()
+				.serve_connection(TokioIo::new(stream), service)
+				.await;
+		});
+		let mut bind = setup_proxy_test("{}")
+			.unwrap()
+			.with_bind(simple_bind())
+			.with_raw_backend(custom_llm_backend(
+				"guard-grouping",
+				SimpleBackendReference::InlineBackend(Target::Address(addr)),
+				vec![custom::ProviderFormat::Completions],
+			))
+			.with_route(basic_named_route("/guard-grouping".into()));
+		bind
+			.attach_route_policy(json!({"ai": {
+				"routes": {"/v1/chat/completions": "completions"},
+				"promptGuard": {"streaming": "Enabled", "response": [
+					{"regex": {"action": "reject", "rules": [{"builtin": "email"}]}}
+				]}
+			}}))
+			.await;
+		let io = bind.serve_http(BIND_KEY);
+		let result = tokio::time::timeout(Duration::from_secs(10), async {
+			let response = send_request_body(
+				io,
+				Method::POST,
+				"http://lo/v1/chat/completions",
+				&completions_request_body(true),
+			)
+			.await;
+			assert_eq!(response.status(), StatusCode::OK);
+			let mut body = response.into_body();
+			let mut output = Vec::new();
+			// The gated provider cannot send its second event before the client has
+			// received the safe first event. This avoids timing-based chunk assumptions.
+			if separated {
+				while output.len() < safe.len() {
+					let frame = body.frame().await.unwrap().unwrap();
+					output.extend_from_slice(&frame.into_data().unwrap());
+				}
+				assert_eq!(output, safe);
+				release.send(()).unwrap();
+			}
+			output.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+			output
+		})
+		.await;
+		server.abort();
+		let _ = server.await;
+		let output = result.expect("stream must release the safe event and terminate after rejection");
+		assert!(output.starts_with(&safe));
+		let text = std::str::from_utf8(&output).unwrap();
+		assert!(text.contains("guardrail_blocked"));
+		assert!(!text.contains("alice@example.com"));
+		results.push(output);
+	}
+	assert_eq!(results[0], results[1]);
+}
+
+#[tokio::test]
 async fn llm_openai_tokenize() {
 	let mock = body_mock(llm_body!("response/completions/basic.json")).await;
 	let (_mock, _bind, io) = setup_llm_mock(

@@ -2,8 +2,9 @@
 //!
 //! `GuardedSseBody` implements **windowed guardrail evaluation**:
 //!
-//! 1. Incoming SSE byte frames are held (not forwarded) while text deltas are
-//!    accumulated into a pending batch.
+//! 1. Original SSE bytes are retained while text deltas accumulate into a pending
+//!    batch. Bounded feeds use the existing decoder; evaluation triggers follow
+//!    decoded events/control records rather than upstream frame grouping.
 //! 2. When the batch reaches `eval_threshold` bytes of text (or the stream ends),
 //!    all `StreamingEvaluator`s are run against a window consisting of an
 //!    *overlap tail* from previously evaluated text plus the pending batch. The
@@ -50,6 +51,41 @@ pub const DEFAULT_EVAL_THRESHOLD: usize = 1024;
 /// Tail bytes of previously evaluated text prepended to each new window so
 /// patterns spanning a batch boundary are still seen contiguously.
 pub const OVERLAP_BYTES: usize = 256;
+
+const FEED_QUANTUM: usize = 4096;
+const MAX_POLL_STEPS: usize = 32;
+const MAX_POLL_FEED_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+#[derive(Default)]
+struct RetentionStats {
+	fed_high_water: usize,
+	decoder_high_water: usize,
+	pending_high_water: usize,
+	input_high_water: usize,
+}
+
+#[derive(Default)]
+struct RetentionObserver {
+	#[cfg(test)]
+	stats: Option<Arc<std::sync::Mutex<RetentionStats>>>,
+}
+
+impl RetentionObserver {
+	#[inline]
+	fn observe(&self, fed: usize, decoder: usize, pending: usize, input: usize) {
+		#[cfg(test)]
+		if let Some(stats) = &self.stats {
+			let mut stats = stats.lock().unwrap();
+			stats.fed_high_water = stats.fed_high_water.max(fed);
+			stats.decoder_high_water = stats.decoder_high_water.max(decoder);
+			stats.pending_high_water = stats.pending_high_water.max(pending);
+			stats.input_high_water = stats.input_high_water.max(input);
+		}
+		#[cfg(not(test))]
+		let _ = (fed, decoder, pending, input);
+	}
+}
 
 /// Return the last `max_bytes` of `s`, respecting UTF-8 char boundaries.
 pub fn tail_chars(s: &str, max_bytes: usize) -> &str {
@@ -417,8 +453,12 @@ pin_project! {
 		evaluators: Vec<Box<dyn StreamingEvaluator>>,
 		eval_threshold: usize,
 		buffer_limit: usize,
-		held_frames: VecDeque<Bytes>,
-		held_bytes: usize,
+		held_wire: bytes::BytesMut,
+		consumed_bytes: usize,
+		retention_limit: usize,
+		input: Option<Bytes>,
+		upstream_eof: bool,
+		retention: RetentionObserver,
 		pending_text: PendingText,
 		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
@@ -435,7 +475,8 @@ impl GuardedSseBody {
 	///
 	/// * `inner` – the upstream SSE body.
 	/// * `evaluators` – one evaluator per configured response guard.
-	/// * `buffer_limit` – max bytes of held frames; reaching it forces an evaluation.
+	/// * `buffer_limit` – event line-byte limit and consumed-wire evaluation trigger;
+	///   the retained raw-wire budget is derived as `4 * buffer_limit + 8`.
 	/// * `logger` – rate-limit logger that must outlive the streaming response.
 	// We do actually return Self; just wrapped in an http_body::Body. The annotation silences a false positive from clippy about that.
 	#[allow(clippy::new_ret_no_self)]
@@ -497,20 +538,53 @@ impl GuardedSseBody {
 		eval_threshold: usize,
 		chat: bool,
 	) -> agent_http::RawBody {
-		agent_http::RawBody::new(Self {
+		agent_http::RawBody::new(Self::configured(
+			inner,
+			evaluators,
+			buffer_limit,
+			logger,
+			eval_threshold,
+			chat,
+		))
+	}
+
+	fn configured(
+		inner: agent_http::RawBody,
+		evaluators: Vec<Box<dyn StreamingEvaluator>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+		eval_threshold: usize,
+		chat: bool,
+	) -> Self {
+		// B counts event line bytes. CR/LF overhead, a BOM, one excess byte,
+		// and a prior consumed prefix below B fit within this derived wire bound.
+		let limit = buffer_limit
+			.checked_mul(4)
+			.and_then(|bytes| bytes.checked_add(8));
+		Self {
 			inner: Some(inner),
 			evaluators,
 			eval_threshold,
 			buffer_limit,
-			held_frames: VecDeque::new(),
-			held_bytes: 0,
+			held_wire: bytes::BytesMut::new(),
+			consumed_bytes: 0,
+			retention_limit: limit.unwrap_or(0),
+			input: None,
+			upstream_eof: false,
+			retention: RetentionObserver::default(),
 			pending_text: PendingText::new(chat, buffer_limit),
 			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
 			trailers: None,
-			state: GuardedBodyState::Buffering,
+			state: if limit.is_some() {
+				GuardedBodyState::Buffering
+			} else {
+				GuardedBodyState::Failed(inspection_error(
+					"streaming guardrail retention budget overflow",
+				))
+			},
 			logger,
-		})
+		}
 	}
 
 	/// Extract text and reasoning deltas from an SSE event's data if present.
@@ -589,7 +663,22 @@ impl http_body::Body for GuardedSseBody {
 	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let mut this = self.project();
 
-		'poll: loop {
+		let mut steps = 0;
+		let mut fed = 0;
+		loop {
+			this.retention.observe(
+				this.held_wire.len(),
+				this.decode_buffer.len(),
+				this.pending_text.len(),
+				this.input.as_ref().map_or(0, Bytes::len),
+			);
+			// Terminal states clean up immediately, even after exhausting the work budget.
+			if matches!(this.state, GuardedBodyState::Buffering)
+				&& (steps >= MAX_POLL_STEPS || fed >= MAX_POLL_FEED_BYTES)
+			{
+				cx.waker().wake_by_ref();
+				return Poll::Pending;
+			}
 			match this.state {
 				// -----------------------------------------------------------------
 				// Flushing: yield held frames one at a time.
@@ -619,8 +708,9 @@ impl http_body::Body for GuardedSseBody {
 						_ => unreachable!(),
 					};
 					this.inner.set(None);
-					this.held_frames.clear();
-					*this.held_bytes = 0;
+					this.held_wire.clear();
+					*this.consumed_bytes = 0;
+					this.input.take();
 					*this.pending_text = PendingText::new(false, *this.buffer_limit);
 					this.decode_buffer.clear();
 					*this.sse_decoder = SseDecoder::new(*this.buffer_limit);
@@ -639,12 +729,13 @@ impl http_body::Body for GuardedSseBody {
 						if let Some(body) = blocked_body {
 							*this.state = GuardedBodyState::Blocked(body);
 						} else {
-							let queue = if *eof {
-								*this.held_bytes = 0;
-								std::mem::take(this.held_frames)
+							let release = if *eof {
+								this.held_wire.len()
 							} else {
-								take_decoded(this.held_frames, this.held_bytes, this.decode_buffer.len())
+								*this.consumed_bytes
 							};
+							let queue = take_decoded(this.held_wire, release);
+							*this.consumed_bytes = 0;
 							*this.state = GuardedBodyState::Flushing { queue, eof: *eof };
 						}
 					},
@@ -653,75 +744,108 @@ impl http_body::Body for GuardedSseBody {
 				// Buffering: read from upstream, holding frames until threshold.
 				// -----------------------------------------------------------------
 				GuardedBodyState::Buffering => {
-					let upstream = match this.inner.as_mut().as_pin_mut() {
-						Some(inner) => inner.poll_frame(cx),
-						None => Poll::Ready(None),
-					};
-					match upstream {
-						Poll::Pending => return Poll::Pending,
-						Poll::Ready(Some(Err(error))) => {
+					steps += 1;
+					let eof = *this.upstream_eof && this.input.is_none();
+					let unit = match decode_one(this.sse_decoder, this.decode_buffer, this.pending_text, eof)
+					{
+						Ok(unit) => unit,
+						Err(error) => {
 							*this.state = GuardedBodyState::Failed(error);
+							continue;
 						},
-						Poll::Ready(Some(Ok(frame))) => {
-							let data = match frame.into_data() {
-								Ok(data) => data,
-								Err(frame) => {
-									*this.trailers = Some(frame.into_trailers().expect("non-data frame is trailers"));
-									this.inner.set(None);
-									continue;
-								},
+					};
+					this.retention.observe(
+						this.held_wire.len(),
+						this.decode_buffer.len(),
+						this.pending_text.len(),
+						this.input.as_ref().map_or(0, Bytes::len),
+					);
+					*this.consumed_bytes += unit.consumed_wire;
+					let reached_trigger = this.pending_text.len() >= *this.eval_threshold
+						|| *this.consumed_bytes >= *this.buffer_limit;
+					let final_unit = eof && !unit.event;
+					if final_unit
+						|| (reached_trigger && (unit.event || unit.consumed_wire > 0))
+						|| (this.pending_text.is_empty() && *this.consumed_bytes > 0)
+					{
+						if this.pending_text.is_empty() {
+							let release = if final_unit {
+								this.held_wire.len()
+							} else {
+								*this.consumed_bytes
 							};
-							*this.held_bytes += data.len();
-							this.decode_buffer.extend_from_slice(&data);
-							this.held_frames.push_back(data);
-							if let Err(error) = decode_text(
-								this.sse_decoder,
-								this.decode_buffer,
-								this.pending_text,
-								false,
-							) {
-								*this.state = GuardedBodyState::Failed(error);
-								continue 'poll;
-							}
-
-							let over_limit = *this.held_bytes >= *this.buffer_limit;
-							if this.pending_text.len() >= *this.eval_threshold || over_limit {
-								// An incomplete event can fill the buffer before we have any text to evaluate.
-								if this.pending_text.is_empty() {
-									let queue =
-										take_decoded(this.held_frames, this.held_bytes, this.decode_buffer.len());
-									*this.state = GuardedBodyState::Flushing { queue, eof: false };
-									continue;
-								}
-								let windows = this.pending_text.take_windows();
-								let evaluators = std::mem::take(this.evaluators);
-								let fut: EvalFuture = Box::pin(evaluate_windows(evaluators, windows));
-								*this.state = GuardedBodyState::Evaluating { fut, eof: false };
-							}
-						},
-						Poll::Ready(None) => {
-							if let Err(error) = decode_text(
-								this.sse_decoder,
-								this.decode_buffer,
-								this.pending_text,
-								true,
-							) {
-								*this.state = GuardedBodyState::Failed(error);
-								continue 'poll;
-							}
-
-							if this.pending_text.is_empty() {
-								let queue = std::mem::take(this.held_frames);
-								*this.held_bytes = 0;
-								*this.state = GuardedBodyState::Flushing { queue, eof: true };
-								continue;
-							}
-
+							let queue = take_decoded(this.held_wire, release);
+							*this.consumed_bytes = 0;
+							*this.state = GuardedBodyState::Flushing {
+								queue,
+								eof: final_unit,
+							};
+						} else {
 							let windows = this.pending_text.take_windows();
 							let evaluators = std::mem::take(this.evaluators);
-							let fut: EvalFuture = Box::pin(evaluate_windows(evaluators, windows));
-							*this.state = GuardedBodyState::Evaluating { fut, eof: true };
+							let fut = Box::pin(evaluate_windows(evaluators, windows));
+							*this.state = GuardedBodyState::Evaluating {
+								fut,
+								eof: final_unit,
+							};
+						}
+						continue;
+					}
+					if unit.event || unit.consumed_wire > 0 {
+						continue;
+					}
+
+					if let Some(input) = this.input.as_mut() {
+						let available = this.retention_limit.saturating_sub(this.held_wire.len());
+						let size = input
+							.len()
+							.min(FEED_QUANTUM)
+							.min(available)
+							.min(MAX_POLL_FEED_BYTES - fed);
+						if size == 0 {
+							*this.state = GuardedBodyState::Failed(inspection_error(
+								"streaming guardrail retained wire limit exceeded",
+							));
+							continue;
+						}
+						// End each feed at the first CR or LF. Only the existing decoder
+						// interprets lines; this keeps control-record scheduling independent
+						// of upstream frame boundaries, including split CRLF delimiters.
+						let size = input[..size]
+							.iter()
+							.position(|byte| matches!(byte, b'\r' | b'\n'))
+							.map_or(size, |at| at + 1);
+						let data = input.split_to(size);
+						fed += size;
+						this.decode_buffer.extend_from_slice(&data);
+						this.held_wire.extend_from_slice(&data);
+						if input.is_empty() {
+							this.input.take();
+						}
+						continue;
+					}
+
+					let upstream = this
+						.inner
+						.as_mut()
+						.as_pin_mut()
+						.expect("EOF handled before polling")
+						.poll_frame(cx);
+					match upstream {
+						Poll::Pending => return Poll::Pending,
+						Poll::Ready(Some(Err(error))) => *this.state = GuardedBodyState::Failed(error),
+						Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+							Ok(data) => {
+								if !data.is_empty() {
+									*this.input = Some(data);
+								}
+							},
+							Err(frame) => {
+								*this.trailers = Some(frame.into_trailers().expect("non-data frame is trailers"));
+								*this.upstream_eof = true;
+							},
 						},
+						Poll::Ready(None) => *this.upstream_eof = true,
 					}
 				},
 			}
@@ -729,55 +853,45 @@ impl http_body::Body for GuardedSseBody {
 	}
 }
 
-/// Takes the held frames up to the end of the last decoded event. The `undecoded` bytes at the end
-/// belong to an event not yet evaluated, so they stay held.
-fn take_decoded(
-	held_frames: &mut VecDeque<Bytes>,
-	held_bytes: &mut usize,
-	undecoded: usize,
-) -> VecDeque<Bytes> {
-	let mut release = *held_bytes - undecoded;
-	if release == 0 {
-		return VecDeque::new();
+/// Release only the original-wire prefix whose decoded events have passed inspection.
+fn take_decoded(wire: &mut bytes::BytesMut, consumed: usize) -> VecDeque<Bytes> {
+	if consumed == 0 {
+		VecDeque::new()
+	} else {
+		[wire.split_to(consumed).freeze()].into()
 	}
-
-	*held_bytes = undecoded;
-	if undecoded == 0 {
-		return std::mem::take(held_frames);
-	}
-
-	let mut queue = VecDeque::new();
-	while release > 0 {
-		let mut frame = held_frames
-			.pop_front()
-			.expect("held frames cover the decoded bytes");
-		if frame.len() > release {
-			queue.push_back(frame.split_to(release));
-			held_frames.push_front(frame);
-			break;
-		}
-		release -= frame.len();
-		queue.push_back(frame);
-	}
-	queue
 }
 
-fn decode_text(
+struct DecodedUnit {
+	consumed_wire: usize,
+	event: bool,
+}
+
+fn decode_one(
 	decoder: &mut SseDecoder,
 	buffer: &mut bytes::BytesMut,
 	pending_text: &mut PendingText,
 	eof: bool,
-) -> Result<(), crate::http::Error> {
-	loop {
-		let frame = if eof {
-			decoder.decode_eof(buffer)
-		} else {
-			decoder.decode(buffer)
-		}
-		.map_err(crate::http::Error::new)?;
-		let Some(frame) = frame else { return Ok(()) };
+) -> Result<DecodedUnit, crate::http::Error> {
+	let before = buffer.len();
+	let frame = if eof {
+		decoder.decode_eof(buffer)
+	} else {
+		decoder.decode(buffer)
+	}
+	.map_err(crate::http::Error::new)?;
+	let event = frame.is_some();
+	if let Some(frame) = frame {
 		take_text_delta(frame, pending_text)?;
 	}
+	Ok(DecodedUnit {
+		consumed_wire: before - buffer.len(),
+		event,
+	})
+}
+
+fn inspection_error(reason: &'static str) -> crate::http::Error {
+	crate::http::Error::new(std::io::Error::other(reason))
 }
 
 /// Parse protected events before their original wire bytes become eligible for release.
@@ -799,6 +913,9 @@ fn take_text_delta(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod retention_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1295,16 +1412,15 @@ mod tests {
 	}
 
 	#[test]
-	fn full_release_reuses_the_held_frame_storage() {
-		let mut frames: VecDeque<Bytes> =
-			[Bytes::from_static(b"abc"), Bytes::from_static(b"def")].into();
-		let mut held = 6;
-		let first = std::ptr::from_ref(&frames[0]);
-		let released = take_decoded(&mut frames, &mut held, 0);
-		assert_eq!(held, 0);
-		assert!(frames.is_empty());
-		assert_eq!(released.len(), 2);
-		assert_eq!(first, std::ptr::from_ref(&released[0]));
+	fn releasing_consumed_wire_preserves_the_undecoded_suffix() {
+		let mut wire = bytes::BytesMut::from(b"approvedpending".as_slice());
+		assert_eq!(
+			take_decoded(&mut wire, 8),
+			VecDeque::from([Bytes::from_static(b"approved")])
+		);
+		assert_eq!(wire.as_ref(), b"pending");
+		assert!(take_decoded(&mut wire, 0).is_empty());
+		assert_eq!(wire.as_ref(), b"pending");
 	}
 
 	#[tokio::test]
