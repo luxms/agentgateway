@@ -1,7 +1,7 @@
 # Buffered streaming response guards
 
 > [!IMPORTANT]
-> This describes the initial Chat Completions implementation on `feat/streaming-safeguards`. It does not certify the existing `Enabled` windowed mode or add protection to every LLM API. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
+> This describes the initial Chat Completions implementation on `feat/streaming-safeguards`. It does not certify every `Enabled` configuration or add protection to every LLM API. The separate [incremental guide](streaming-safeguards-incremental.md) describes the first SSN Reject capability. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
 
 ## Configuration
 

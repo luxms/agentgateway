@@ -3,13 +3,13 @@
 Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
 
 > [!IMPORTANT]
-> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds a limited [Buffered Chat Completions implementation](streaming-safeguards-buffered.md); the broader incremental guarantees below remain targets. Initial containment fixes do not make the existing window-based implementation safe at every boundary.
+> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds limited [Buffered Chat Completions](streaming-safeguards-buffered.md) and [incremental SSN Reject](streaming-safeguards-incremental.md) capabilities. The broader incremental guarantees below remain targets. Containment fixes and one verified cell do not make every Enabled configuration safe at every boundary.
 
 This design was prepared with substantial AI assistance and independent agent review. Implementation status and release gates belong in the [implementation plan](streaming-safeguards-implementation.md); acceptance criteria belong in the [test plan](streaming-safeguards-tests.md).
 
 ## Problem and scope
 
-Streaming guards currently operate on flat text windows. Transport boundaries can change evaluation, independent output channels can be combined, and an overlap of already released text cannot prevent disclosure of an unresolved sensitive prefix. A streaming mask can also be discarded, while oversized or uninspectable events can bypass evaluation. Correcting those faults requires explicit inspection and release decisions, not a larger buffer alone.
+At the planning base, streaming guards operated on flat text windows. Transport boundaries could change evaluation, independent output channels could be combined, and an overlap of already released text could not prevent disclosure of an unresolved sensitive prefix. A streaming mask could also be discarded, while oversized or uninspectable events could bypass evaluation. The [review map](streaming-safeguards-review-map.md) distinguishes delivered fixes from remaining work. Correcting these faults requires explicit inspection and release decisions, not a larger buffer alone.
 
 The goal is correct enforcement of configured rules over declared semantic fields. It is not exhaustive PII recognition across every API, opaque payload or real-world identifier format. Keep existing request guards, recognizers, protocol parsers and response models. Add the smallest local state and protocol adapters needed to inspect and mutate streams correctly.
 
@@ -36,6 +36,8 @@ Compile the effective plan after policy merge. Existing guard lists are additive
 Use one capability definition for configuration, runtime and UI: client protocol × mode × scope × guard/action × mutation support. Distinguish unsupported protected operations from endpoints outside this guard family's advertised coverage. Do not disable `/models` or unrelated API families merely because a guard is configured. Realtime compatibility is decided for the selected operation, not because WebSockets might exist on a route.
 
 The response policy now carries a request-specific `StreamingResponseGuardPlan`, including the admitted absolute deadline for Buffered. This replaces the former streaming boolean. Buffered dispatch is distinct from the old SSE-window and WebSocket paths.
+
+The first incremental plan selects exactly one SSN Reject response rule in the messages scope for streamed client Chat Completions. Other valid Enabled combinations retain the disclosed window implementation until their own capability and migration gates pass. `GuardedSseBody` has one transport scheduler with separate window and commitment engines; `ChatEventState` supplies shared structural validation to the incremental and Buffered consumers.
 
 ## Correctness invariants
 

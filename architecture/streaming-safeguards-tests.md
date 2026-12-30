@@ -218,3 +218,15 @@ The Buffered and existing Enabled inspectors share one private strict JSON parse
 - Existing Buffered duplicate-key, recursion and numeric-value tests remain unchanged and validate the extracted parser's other production caller.
 
 This is parser containment, not evidence that legacy overlap windows protect all sensitive prefixes or that Realtime now uses strict JSON parsing.
+
+## S4 first incremental SSN Reject gate
+
+The first capability uses the existing complete SSN recognizer and Buffered response guard as independent behavioral references. It does not duplicate the patterns in a test harness.
+
+- `streaming_ssn/tests.rs`: all five existing SSN forms, every legal delta cut, real Unicode left/right contexts, provisional endings, repeated compaction and more than 500 KiB of harmless input with bounded candidate state.
+- `chat_events/tests.rs`: shared classifier acceptance, signatures, null/empty fields, metadata, terminal semantics and retained metadata accounting. Buffered's existing collector/replay tests remain the compatibility oracle; its sole test edit changes a registry reference type without changing assertions.
+- `streaming_guardrails/committed_tests.rs`: actual body output compared with Buffered across all SSN delta cuts and HTTP byte cuts; separate choices/four fields, exact controls/line endings, long streams and idle-channel stalls, cancellation, errors, trailers and truthful single guard outcomes. Additional cases verify `[DONE]` remains held on later failures, a 400 KiB active event yields and resumes without partial release, exact metadata/choice/association limits, reuse of retired associations and recovery of an 80-event ready backlog with its terminal marker and trailers.
+- `tests/tests/llm_streaming_ssn.rs`: actual gateway/provider HTTP fixtures gate provider completion on receipt of committed harmless output. A split SSN stays withheld until its real right boundary; a word continuation changes the final decision. Configured CEL rejection bodies are preserved without promising a late HTTP status change.
+- The proxy plan test admits only the exact single-rule response capability, preserving Disabled/Buffered and other protocol/policy selection. Existing regex, windowed, Buffered and nonstreaming tests remain required.
+
+Use `cargo test --locked --profile ci -p agentgateway --lib --test integration ssn` for the first frontier/admission/HTTP slice; it does not select every wrapper/classifier test. The full Rust regression command above supplies the complete gate, with final counts and environment limitations recorded in the implementation evidence. UI tests check that the precise capability and legacy limitations are both visible; they do not prove server-side detection.

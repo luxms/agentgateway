@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Chat isolation, bounded scheduling and Buffered plan/replay implemented; incremental edit/commit mapping remains open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling and SSN channel commitments implemented; mutation source/edit mapping remains open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Planned; current Enabled is not certified |
+| S4 | Proven incremental built-ins and masks | First single-rule SSN Reject Chat capability implemented; masking, other detectors and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -253,3 +253,31 @@ Pinned Rust 1.100.0 validation on 2026-12-31:
 No UI or schema files changed, so their S3 validation was not repeated. The full Rust build again reported missing embedded UI assets; PostgreSQL/Keycloak dependencies remained disabled and internal skips remain possible. Local results do not imply GitHub CI passed. The [review map](streaming-safeguards-review-map.md) keeps SG-11 separate from the earlier Buffered-only SG-09 protection.
 
 The next behavioral increment is verified incremental SSN rejection, followed by masking, using one transport scheduler and the existing recognizer. Other detectors, ordered mutation pipelines and protocol expansion retain their separate completion gates; this containment fix does not close S4.
+
+## S4 first capability — Single SSN Reject on streamed Chat Completions
+
+The first incremental capability is delivered in [`424e7b73`](https://github.com/luxms/agentgateway/commit/424e7b73), with UI coverage text and browser assertions in [`db790061`](https://github.com/luxms/agentgateway/commit/db790061). The [incremental operator guide](streaming-safeguards-incremental.md) describes the exact effective-policy selection, YAML/UI settings, fields, timing, errors and resource budgets. This closes **SG-12 only for one SSN Reject/messages rule on client Chat Completions**; it does not complete S4.
+
+`VerifiedChatSsnReject` is selected before provider dispatch. The existing `GuardedSseBody` retains one decoder, feed loop, upstream owner and terminal state machine, with separate private inspection engines. The new engine preserves per-choice/per-field source offsets, true Unicode predecessor context, unresolved suffixes and ordered event waiters. It never evaluates a provisional suffix as a complete string or switches to legacy windows after admission. Safe events can reach a client before provider completion. A match rejects without releasing any of its held source bytes; `[DONE]` and trailers retain their validated terminal order.
+
+The fixed-width frontier uses the actual existing SSN patterns through offset-aware regex search; their complete-text `captures_iter` behavior and accuracy are unchanged. The shared `ChatEventState` extracts Buffered's existing shape/sequence checks for both production consumers, with a separate retained-metadata budget for long incremental streams. Invalid model/service-tier/role types fail earlier but the accepted input set remains unchanged. Shared errors use neutral Chat-stream wording; Buffered keeps its collector-specific diagnostics and final typed validation. The one Buffered test change only adjusts a typed SSN registry reference.
+
+Independent architect and test-engineer reviews examined Unicode/context boundaries, offsets, queue retirement, termination, budgets and ownership. Review corrected false parser-error Reject and never-inspected Allow reporting before publication. Existing rejection rendering is shared, including CEL bodies. Clippy identified unnecessary inline size in the inspection-engine enum; boxing the new engine avoids imposing that large state on legacy streams. Final source includes this cleanup and bounded multi-step queue retirement.
+
+### S4 local validation — 2026-12-31
+
+| Check | Result |
+| --- | --- |
+| Initial focused `cargo test --locked --profile ci -p agentgateway --lib --test integration ssn` | 8 unit and 3 real HTTP cases passed. This filter is intentionally narrower than the full gate. |
+| Final `cargo test --locked --profile ci --tests --benches --examples`, pinned Rust 1.100.0 | **4,914 passed, 0 failed, 6 ignored** across 19 standard harnesses; 2,996 gateway unit and 465 integration cases passed. Rerun after the final enum-layout and diagnostic cleanup. |
+| Final Rust formatting and repository Clippy checks | Passed; final Clippy run reported no warnings. |
+| `pnpm lint`, pinned Node 26.15.0 / pnpm 12.29.0 | Passed, including 53 UI unit tests. |
+| Relevant local browser tests, `CI=1 pnpm test:e2e --workers=2 --grep 'streaming guardrail\|Buffered\|buffered'` | 10 passed, including the new exact-capability and legacy-limitation assertions. |
+| `pnpm build` | Production UI build passed. |
+
+The 27 added Rust cases comprise four frontier/oracle tests, six classifier tests, thirteen actual body tests, one admission test and three HTTP cases. The body tests include every byte partition of every SSN delta cut, Unicode boundary negatives, all four text fields, long responses, exact budgets, an 80-event blocked-queue recovery, 400 KiB active-event fairness, cancellation, errors after DONE and trailers. HTTP fixtures prove progressive delivery by refusing provider completion until the client receives committed safe content. No paid model service is involved.
+
+> [!NOTE]
+> PostgreSQL and Keycloak test dependencies remained disabled, and internal test skips remain possible. The Rust build reported its cached missing-embedded-UI warning; the production UI build was separately verified. Browser APIs are mocked. No schema settings changed. Local evidence does not imply GitHub CI, production deployment or native non-Chat protocol coverage.
+
+The immediate next increment is SSN masking with cross-delta source edits, followed by the remaining detector proofs, ordered mutation composition and protocol/field expansion. Email-token restoration remains preserved on its separate feature branch and requires the planned independent integration work. No upstream publication, release-branch merge or deployment is part of this delivery.
