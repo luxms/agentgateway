@@ -19,7 +19,7 @@
 //! or rejection. Context-dependent matches, artificial window boundaries, and
 //! independent channels need the staged repair in architecture/streaming-safeguards.md.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ use pin_project_lite::pin_project;
 use tokio_util::codec::Decoder;
 use tracing::warn;
 
+use super::streaming_chat::{self, ChatTextField};
 use super::{FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome};
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -266,10 +267,6 @@ impl ResponseDelta {
 		self.text.len() + self.reasoning.len()
 	}
 
-	fn is_empty(&self) -> bool {
-		self.len() == 0
-	}
-
 	fn append(&mut self, delta: Self) {
 		self.text.push_str(&delta.text);
 		self.reasoning.push_str(&delta.reasoning);
@@ -292,6 +289,126 @@ impl ResponseDelta {
 	}
 }
 
+#[derive(Default)]
+struct ChannelText {
+	pending: String,
+	tail: String,
+}
+
+struct ChatPending {
+	channels: BTreeMap<(u64, ChatTextField), ChannelText>,
+	max_channels: usize,
+	pending_bytes: usize,
+}
+
+impl ChatPending {
+	fn append(&mut self, event: &serde_json::Value) -> Result<(), crate::http::Error> {
+		let Some(choices) = streaming_chat::choices(event) else {
+			return Ok(());
+		};
+		for choice in choices {
+			for (field, text) in choice.text_fields().chain(
+				choice
+					.reasoning_details()
+					.map(|text| (ChatTextField::LegacyReasoningDetails, text)),
+			) {
+				if text.is_empty() {
+					continue;
+				}
+				let index = choice.index().ok_or_else(|| {
+					crate::http::Error::new(std::io::Error::other(
+						"streaming Chat Completions text requires an unsigned choice index",
+					))
+				})?;
+				let key = (index, field);
+				if !self.channels.contains_key(&key) && self.channels.len() >= self.max_channels {
+					return Err(crate::http::Error::new(std::io::Error::other(
+						"streaming guardrail channel limit exceeded",
+					)));
+				}
+				self.pending_bytes = self.pending_bytes.checked_add(text.len()).ok_or_else(|| {
+					crate::http::Error::new(std::io::Error::other(
+						"streaming guardrail pending byte count overflow",
+					))
+				})?;
+				self.channels.entry(key).or_default().pending.push_str(text);
+			}
+		}
+		Ok(())
+	}
+}
+
+enum PendingText {
+	Legacy {
+		pending: ResponseDelta,
+		tail: ResponseDelta,
+	},
+	Chat(ChatPending),
+}
+
+impl PendingText {
+	fn new(chat: bool, buffer_limit: usize) -> Self {
+		if chat {
+			// Bound retained identities and overlap tails, not allocator RSS or raw wire bytes.
+			// Reserve 64 nominal metadata bytes alongside each OVERLAP_BYTES tail.
+			Self::Chat(ChatPending {
+				channels: BTreeMap::new(),
+				pending_bytes: 0,
+				max_channels: (buffer_limit / (OVERLAP_BYTES + 64)).max(1),
+			})
+		} else {
+			Self::Legacy {
+				pending: ResponseDelta::default(),
+				tail: ResponseDelta::default(),
+			}
+		}
+	}
+
+	fn len(&self) -> usize {
+		match self {
+			Self::Legacy { pending, .. } => pending.len(),
+			Self::Chat(state) => state.pending_bytes,
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
+	fn append(&mut self, event: &serde_json::Value) -> Result<(), crate::http::Error> {
+		match self {
+			Self::Legacy { pending, .. } => {
+				if let Some(delta) = GuardedSseBody::extract_text_delta(event) {
+					pending.append(delta);
+				}
+				Ok(())
+			},
+			Self::Chat(state) => state.append(event),
+		}
+	}
+
+	fn take_windows(&mut self) -> Vec<String> {
+		match self {
+			Self::Legacy { pending, tail } => pending.take_windows(tail),
+			Self::Chat(state) => {
+				state.pending_bytes = 0;
+				state
+					.channels
+					.values_mut()
+					.filter_map(|text| {
+						if text.pending.is_empty() {
+							return None;
+						}
+						let window = format!("{}{}", text.tail, std::mem::take(&mut text.pending));
+						text.tail = tail_chars(&window, OVERLAP_BYTES).to_owned();
+						Some(window)
+					})
+					.collect()
+			},
+		}
+	}
+}
+
 pin_project! {
 	// An `http_body::Body` wrapper that implements windowed guardrail evaluation.
 	pub struct GuardedSseBody {
@@ -302,8 +419,7 @@ pin_project! {
 		buffer_limit: usize,
 		held_frames: VecDeque<Bytes>,
 		held_bytes: usize,
-		pending_text: ResponseDelta,
-		overlap_tail: ResponseDelta,
+		pending_text: PendingText,
 		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
 		trailers: Option<HeaderMap>,
@@ -346,6 +462,41 @@ impl GuardedSseBody {
 		logger: Option<crate::llm::AmendOnDrop>,
 		eval_threshold: usize,
 	) -> agent_http::RawBody {
+		Self::with_options(
+			inner,
+			evaluators,
+			buffer_limit,
+			logger,
+			eval_threshold,
+			false,
+		)
+	}
+
+	/// Keep Chat Completions choices and inspected field kinds in separate windows.
+	pub fn chat_completions(
+		inner: agent_http::RawBody,
+		evaluators: Vec<Box<dyn StreamingEvaluator>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		Self::with_options(
+			inner,
+			evaluators,
+			buffer_limit,
+			logger,
+			DEFAULT_EVAL_THRESHOLD,
+			true,
+		)
+	}
+
+	fn with_options(
+		inner: agent_http::RawBody,
+		evaluators: Vec<Box<dyn StreamingEvaluator>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+		eval_threshold: usize,
+		chat: bool,
+	) -> agent_http::RawBody {
 		agent_http::RawBody::new(Self {
 			inner: Some(inner),
 			evaluators,
@@ -353,8 +504,7 @@ impl GuardedSseBody {
 			buffer_limit,
 			held_frames: VecDeque::new(),
 			held_bytes: 0,
-			pending_text: ResponseDelta::default(),
-			overlap_tail: ResponseDelta::default(),
+			pending_text: PendingText::new(chat, buffer_limit),
 			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
 			trailers: None,
@@ -380,23 +530,18 @@ impl GuardedSseBody {
 			_ => {},
 		}
 		// OpenAI completions.
-		if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
-			for delta in choices.iter().filter_map(|c| c.get("delta")) {
-				out.text.extend(str_at(delta, "content"));
-				out.reasoning.extend(str_at(delta, "reasoning"));
-				out.reasoning.extend(str_at(delta, "reasoning_content"));
-				for detail in delta
-					.get("reasoning_details")
-					.and_then(|d| d.as_array())
-					.into_iter()
-					.flatten()
-				{
-					let field = match detail.get("type").and_then(|t| t.as_str()) {
-						Some("reasoning.text") => "text",
-						Some("reasoning.summary") => "summary",
-						_ => continue,
-					};
-					out.reasoning.extend(str_at(detail, field));
+		if let Some(choices) = streaming_chat::choices(v) {
+			for choice in choices {
+				for (field, text) in choice.text_fields() {
+					match field {
+						ChatTextField::Content => out.text.push_str(text),
+						ChatTextField::Reasoning
+						| ChatTextField::ReasoningContent
+						| ChatTextField::LegacyReasoningDetails => out.reasoning.push_str(text),
+					}
+				}
+				for text in choice.reasoning_details() {
+					out.reasoning.push_str(text);
 				}
 			}
 			return Some(out);
@@ -476,8 +621,7 @@ impl http_body::Body for GuardedSseBody {
 					this.inner.set(None);
 					this.held_frames.clear();
 					*this.held_bytes = 0;
-					*this.pending_text = ResponseDelta::default();
-					*this.overlap_tail = ResponseDelta::default();
+					*this.pending_text = PendingText::new(false, *this.buffer_limit);
 					this.decode_buffer.clear();
 					*this.sse_decoder = SseDecoder::new(*this.buffer_limit);
 					this.evaluators.clear();
@@ -549,7 +693,7 @@ impl http_body::Body for GuardedSseBody {
 									*this.state = GuardedBodyState::Flushing { queue, eof: false };
 									continue;
 								}
-								let windows = this.pending_text.take_windows(this.overlap_tail);
+								let windows = this.pending_text.take_windows();
 								let evaluators = std::mem::take(this.evaluators);
 								let fut: EvalFuture = Box::pin(evaluate_windows(evaluators, windows));
 								*this.state = GuardedBodyState::Evaluating { fut, eof: false };
@@ -573,7 +717,7 @@ impl http_body::Body for GuardedSseBody {
 								continue;
 							}
 
-							let windows = this.pending_text.take_windows(this.overlap_tail);
+							let windows = this.pending_text.take_windows();
 							let evaluators = std::mem::take(this.evaluators);
 							let fut: EvalFuture = Box::pin(evaluate_windows(evaluators, windows));
 							*this.state = GuardedBodyState::Evaluating { fut, eof: true };
@@ -621,7 +765,7 @@ fn take_decoded(
 fn decode_text(
 	decoder: &mut SseDecoder,
 	buffer: &mut bytes::BytesMut,
-	pending_text: &mut ResponseDelta,
+	pending_text: &mut PendingText,
 	eof: bool,
 ) -> Result<(), crate::http::Error> {
 	loop {
@@ -639,15 +783,13 @@ fn decode_text(
 /// Parse protected events before their original wire bytes become eligible for release.
 fn take_text_delta(
 	frame: SseFrame,
-	pending_text: &mut ResponseDelta,
+	pending_text: &mut PendingText,
 ) -> Result<(), crate::http::Error> {
 	match frame {
 		SseFrame::Event(data) if data.as_ref() == b"[DONE]" => {},
 		SseFrame::Event(data) => {
 			let value = serde_json::from_slice(&data).map_err(crate::http::Error::new)?;
-			if let Some(delta) = GuardedSseBody::extract_text_delta(&value) {
-				pending_text.append(delta);
-			}
+			pending_text.append(&value)?;
 		},
 		SseFrame::TooLarge => {
 			return Err(crate::http::Error::new(std::io::Error::other(
@@ -963,6 +1105,23 @@ mod tests {
 			Some(vec!["skip".to_string(), "de".to_string()])
 		);
 		assert_eq!(text_delta(serde_json::json!({ "usageMetadata": {} })), None);
+	}
+
+	#[test]
+	fn chat_field_view_preserves_legacy_reasoning_details_order() {
+		assert_eq!(
+			text_delta(serde_json::json!({"choices": [
+				{"index": 9, "delta": {"content": "a", "reasoning": "b", "reasoning_content": "c", "reasoning_details": [
+					{"type": "reasoning.text", "text": "d"}, {"type": "reasoning.summary", "summary": "e"},
+					{"type": "reasoning.encrypted", "data": "excluded"}
+				], "refusal": "excluded", "tool_calls": [{"function": {"arguments": "excluded"}}]}},
+				{"index": 1, "delta": {"content": "f", "reasoning": "g", "reasoning_content": "h", "reasoning_details": [
+					{"type": "reasoning.text", "text": "i"}
+				]}},
+				{"delta": {"content": "j", "reasoning": null}}, {"delta": null}
+			]})),
+			Some(vec!["bcdeghi".into(), "afj".into()])
+		);
 	}
 
 	#[tokio::test]
@@ -1699,6 +1858,249 @@ mod tests {
 			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
 			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
 		}
+	}
+
+	fn email_evaluator(client: &PolicyClient) -> Box<dyn StreamingEvaluator> {
+		use crate::llm::policy::{
+			Action, Builtin, RegexRule, RegexRules, ResponseGuardKind, default_response_scope,
+		};
+		make_evaluator(
+			&ResponseGuard {
+				rejection: Default::default(),
+				scope: default_response_scope(),
+				kind: ResponseGuardKind::Regex(RegexRules {
+					action: Action::Reject,
+					rules: vec![RegexRule::Builtin {
+						builtin: Builtin::Email,
+					}]
+					.into(),
+				}),
+			},
+			client.clone(),
+			HeaderMap::new(),
+			None,
+			None,
+			GuardrailLog::default(),
+		)
+	}
+
+	#[tokio::test]
+	async fn chat_email_detection_is_independent_of_other_choices_and_fields() {
+		use serde_json::json;
+
+		let client = crate::test_helpers::policy_client();
+		for reverse in [false, true] {
+			for (first, second, blocked) in [
+				(
+					json!({"index": 0, "delta": {"reasoning": "alice@"}}),
+					json!({"index": 0, "delta": {"reasoning": "example.com"}}),
+					true,
+				),
+				(
+					json!({"index": 0, "delta": {"reasoning_content": "alice@"}}),
+					json!({"index": 0, "delta": {"reasoning_content": "example.com"}}),
+					true,
+				),
+				(
+					json!({"index": 0, "delta": {"reasoning_details": [{"type": "reasoning.text", "text": "alice@"}]}}),
+					json!({"index": 0, "delta": {"reasoning_details": [{"type": "reasoning.text", "text": "example.com"}]}}),
+					true,
+				),
+				(
+					json!({"index": 0, "delta": {"reasoning_details": [{"type": "reasoning.text", "text": "alice@"}]}}),
+					json!({"index": 1, "delta": {"reasoning_details": [{"type": "reasoning.text", "text": "example.com"}]}}),
+					false,
+				),
+				(
+					json!({"index": 0, "delta": {"content": "alice@"}}),
+					json!({"index": 0, "delta": {"content": "example.com"}}),
+					true,
+				),
+				(
+					json!({"index": 0, "delta": {"content": "alice@"}}),
+					json!({"index": 1, "delta": {"content": "example.com"}}),
+					false,
+				),
+				(
+					json!({"index": 0, "delta": {"content": "alice@"}}),
+					json!({"index": 0, "delta": {"reasoning": "example.com"}}),
+					false,
+				),
+				(
+					json!({"index": 0, "delta": {"reasoning": "alice@"}}),
+					json!({"index": 0, "delta": {"reasoning_content": "example.com"}}),
+					false,
+				),
+				(
+					json!({"index": 0, "delta": {"reasoning": "alice@"}}),
+					json!({"index": 0, "delta": {"reasoning_details": [{"type": "reasoning.text", "text": "example.com"}]}}),
+					false,
+				),
+			] {
+				let first_choices = vec![first, json!({"index": 2, "delta": {"content": "other"}})];
+				let mut second_choices = vec![second, json!({"index": 2, "delta": {"content": " text"}})];
+				if reverse {
+					second_choices.reverse();
+				}
+				let events = vec![
+					sse_bytes(&json!({"choices": first_choices}).to_string()),
+					sse_bytes(&json!({"choices": second_choices}).to_string()),
+					sse_bytes("[DONE]"),
+				];
+				let wire = Bytes::from(events.concat());
+				let mut partitions = all_partitions(&wire);
+				partitions.push(events);
+				for chunks in partitions {
+					let guarded = GuardedSseBody::chat_completions(
+						make_body(chunks),
+						vec![email_evaluator(&client)],
+						1024 * 1024,
+						None,
+					);
+					let output = guarded.collect().await.unwrap().to_bytes();
+					if blocked {
+						assert!(contains(&output, b"error"));
+						assert!(!contains(&output, b"alice@"));
+						assert!(!contains(&output, b"example.com"));
+					} else {
+						assert_eq!(output, wire);
+					}
+				}
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn chat_requires_explicit_indices_only_for_nonempty_inspected_text() {
+		use serde_json::json;
+		for index in [
+			None,
+			Some(json!(null)),
+			Some(json!(-1)),
+			Some(json!("0")),
+			Some(json!(0.5)),
+		] {
+			for delta in [
+				json!({"content": "private"}),
+				json!({"reasoning": "private"}),
+				json!({"reasoning_details": [{"type": "reasoning.summary", "summary": "private"}]}),
+			] {
+				let mut choice = json!({"delta": delta});
+				if let Some(index) = &index {
+					choice["index"] = index.clone();
+				}
+				let wire = sse_bytes(&json!({"choices": [choice]}).to_string());
+				let mut guarded = GuardedSseBody::chat_completions(
+					make_body(vec![wire]),
+					vec![Box::new(PassEvaluator)],
+					1024,
+					None,
+				);
+				assert!(guarded.frame().await.unwrap().is_err());
+				assert!(guarded.frame().await.is_none());
+			}
+		}
+		let wire = sse_bytes(&json!({"choices": [{"delta": {"role": "assistant", "content": "", "reasoning": null}}, {"finish_reason": "stop"}], "usage": {}}).to_string());
+		let guarded = GuardedSseBody::chat_completions(
+			make_body(vec![wire.clone()]),
+			vec![Box::new(BlockEvaluator)],
+			1024,
+			None,
+		);
+		assert_eq!(guarded.collect().await.unwrap().to_bytes(), wire);
+	}
+
+	#[tokio::test]
+	async fn chat_channel_limit_counts_retained_identities_across_windows() {
+		use serde_json::json;
+		let event = |index, field: &str| {
+			sse_bytes(&json!({"choices": [{"index": index, "delta": {(field): "safe"}}]}).to_string())
+		};
+		for same_choice in [false, true] {
+			let first = event(0, "content");
+			let second = event(
+				if same_choice { 0 } else { 1 },
+				if same_choice { "reasoning" } else { "content" },
+			);
+			let third = event(
+				if same_choice { 0 } else { 2 },
+				if same_choice {
+					"reasoning_content"
+				} else {
+					"content"
+				},
+			);
+			let (body, polls, dropped) = observed_body(vec![
+				Ok(Frame::data(first.clone())),
+				Ok(Frame::data(second.clone())),
+				Ok(Frame::data(third)),
+				Ok(Frame::data(sse_bytes("[DONE]"))),
+			]);
+			let mut guarded = GuardedSseBody::with_options(
+				body,
+				vec![Box::new(PassEvaluator)],
+				2 * (OVERLAP_BYTES + 64),
+				None,
+				1,
+				true,
+			);
+			assert_eq!(
+				guarded.frame().await.unwrap().unwrap().into_data().unwrap(),
+				first
+			);
+			assert_eq!(
+				guarded.frame().await.unwrap().unwrap().into_data().unwrap(),
+				second
+			);
+			assert!(guarded.frame().await.unwrap().is_err());
+			assert!(guarded.frame().await.is_none());
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 3);
+			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+		}
+	}
+
+	#[tokio::test]
+	async fn chat_windows_share_evaluators_without_mixing_channel_text() {
+		struct RecordingEvaluator(Arc<std::sync::Mutex<Vec<String>>>);
+		impl StreamingEvaluator for RecordingEvaluator {
+			fn evaluate<'a>(
+				&'a mut self,
+				window: &'a str,
+			) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+				Box::pin(async move {
+					self.0.lock().unwrap().push(window.to_owned());
+					Ok(None)
+				})
+			}
+		}
+		let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let chunk = |suffix: &str| {
+			sse_bytes(
+				&serde_json::json!({"choices": [
+					{"index": 3, "delta": {"content": format!("c{suffix}"), "reasoning": format!("r{suffix}")}},
+					{"index": 1, "delta": {"content": format!("o{suffix}")}}
+				]})
+				.to_string(),
+			)
+		};
+		let first = chunk("1");
+		let second = chunk("2");
+		let guarded = GuardedSseBody::with_options(
+			make_body(vec![first.clone(), second.clone()]),
+			vec![Box::new(RecordingEvaluator(seen.clone()))],
+			4096,
+			None,
+			1,
+			true,
+		);
+		assert_eq!(
+			guarded.collect().await.unwrap().to_bytes(),
+			[first, second].concat()
+		);
+		assert_eq!(
+			*seen.lock().unwrap(),
+			["o1", "c1", "r1", "o1o2", "c1c2", "r1r2"]
+		);
 	}
 
 	#[test]

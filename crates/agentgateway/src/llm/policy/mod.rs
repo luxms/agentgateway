@@ -88,6 +88,7 @@ mod bedrock_guardrails;
 mod google_model_armor;
 mod moderation;
 mod pii;
+mod streaming_chat;
 pub mod streaming_guardrails;
 #[cfg(test)]
 #[path = "tests.rs"]

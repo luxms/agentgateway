@@ -134,6 +134,143 @@ async fn llm_streaming_response_transformation_sees_llm_context() {
 	assert!(text.contains("data: "), "expected SSE body, got: {text}");
 }
 
+#[rstest::rstest]
+#[case::interleaved_choice_rejects("Enabled", true, true)]
+#[case::different_choices_do_not_match("Enabled", false, false)]
+#[case::disabled_preserves_original("Disabled", true, false)]
+#[tokio::test]
+async fn llm_streaming_guard_preserves_choice_identity(
+	#[case] mode: &str,
+	#[case] same_choice: bool,
+	#[case] blocked: bool,
+) {
+	let fragments = if same_choice {
+		vec![(0, "alice@"), (1, " harmless "), (0, "example.com")]
+	} else {
+		vec![(0, "alice@"), (1, "example.com")]
+	};
+	let mut wire = String::new();
+	for (index, content) in fragments {
+		let event = json!({
+			"id": "chatcmpl-guard-choice", "object": "chat.completion.chunk",
+			"created": 123, "model": "replaceme",
+			"choices": [{"index": index, "delta": {"content": content}, "finish_reason": null}]
+		});
+		wire.push_str(&format!("data: {event}\n\n"));
+	}
+	let finish = json!({
+		"id": "chatcmpl-guard-choice", "object": "chat.completion.chunk",
+		"created": 123, "model": "replaceme",
+		"choices": [
+			{"index": 0, "delta": {}, "finish_reason": "stop"},
+			{"index": 1, "delta": {}, "finish_reason": "stop"}
+		]
+	});
+	wire.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
+	let mock = wiremock::MockServer::start().await;
+	wiremock::Mock::given(wiremock::matchers::path_regex("/.*"))
+		.respond_with(
+			wiremock::ResponseTemplate::new(200).set_body_raw(wire.clone(), "text/event-stream"),
+		)
+		.expect(1)
+		.mount(&mock)
+		.await;
+	let (_mock, mut bind, io) = setup_llm_mock(
+		mock,
+		AIProvider::OpenAI(openai::Provider {
+			model_override: None,
+			moderation: None,
+		}),
+		false,
+		"{}",
+	);
+	bind
+		.attach_route_policy(json!({
+			"ai": {"promptGuard": {
+				"streaming": mode,
+				"response": [{"regex": {"action": "reject", "rules": [{"builtin": "email"}]}}]
+			}}
+		}))
+		.await;
+	let response = send_request_body(
+		io,
+		Method::POST,
+		"http://lo/v1/chat/completions",
+		&completions_request_body(true),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let actual = read_body_raw(response.into_body()).await;
+	if blocked {
+		let actual = String::from_utf8(actual.to_vec()).unwrap();
+		assert!(actual.contains("guardrail_blocked"), "{actual}");
+		assert!(!actual.contains("alice@"), "{actual}");
+		assert!(!actual.contains("example.com"), "{actual}");
+	} else {
+		assert_eq!(actual.as_ref(), wire.as_bytes());
+	}
+}
+
+#[rstest::rstest]
+#[case::safe_native_response(false)]
+#[case::email_native_response(true)]
+#[tokio::test]
+async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: bool) {
+	let wire = std::str::from_utf8(llm_body!("response/responses/stream.json")).unwrap();
+	let wire = if blocked {
+		wire.replace("Hello", "alice@example.com")
+	} else {
+		wire.to_owned()
+	};
+	let mock = wiremock::MockServer::start().await;
+	wiremock::Mock::given(wiremock::matchers::path_regex("/.*"))
+		.respond_with(
+			wiremock::ResponseTemplate::new(200).set_body_raw(wire.clone(), "text/event-stream"),
+		)
+		.expect(1)
+		.mount(&mock)
+		.await;
+	let (_mock, mut bind, io) = setup_llm_mock(
+		mock,
+		AIProvider::OpenAI(openai::Provider {
+			model_override: None,
+			moderation: None,
+		}),
+		false,
+		"{}",
+	);
+	bind
+		.attach_route_policy(json!({
+			"ai": {
+				"routes": {"/v1/responses": "responses"},
+				"promptGuard": {
+					"streaming": "Enabled",
+					"response": [{"regex": {"action": "reject", "rules": [{"builtin": "email"}]}}]
+				}
+			}
+		}))
+		.await;
+	let mut request: Value =
+		serde_json::from_slice(llm_body!("requests/responses/basic.json")).unwrap();
+	request["stream"] = json!(true);
+	let response = send_request_body(
+		io,
+		Method::POST,
+		"http://lo/v1/responses",
+		&serde_json::to_vec(&request).unwrap(),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let actual = read_body_raw(response.into_body()).await;
+	if blocked {
+		let actual = String::from_utf8(actual.to_vec()).unwrap();
+		assert!(actual.contains("guardrail_blocked"), "{actual}");
+		assert!(!actual.contains("alice@example.com"), "{actual}");
+	} else {
+		assert_eq!(actual.as_ref(), wire.as_bytes());
+	}
+}
+
 #[tokio::test]
 async fn llm_openai_tokenize() {
 	let mock = body_mock(llm_body!("response/completions/basic.json")).await;

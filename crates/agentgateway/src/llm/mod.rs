@@ -3657,7 +3657,15 @@ impl AIProvider {
 			translated
 		} else {
 			// `logger` is owned by the translated body; pass None to avoid double-logging.
-			translated.map(|b| b.transform_stream(|b| GuardedSseBody::new(b, evaluators, buffer, None)))
+			translated.map(|b| {
+				b.transform_stream(|b| {
+					if input_format == InputFormat::Completions {
+						GuardedSseBody::chat_completions(b, evaluators, buffer, None)
+					} else {
+						GuardedSseBody::new(b, evaluators, buffer, None)
+					}
+				})
+			})
 		};
 		if gemini_json_stream {
 			resp.headers_mut().insert(
