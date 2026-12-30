@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN commitments and single-rule source edits implemented; composed mutation maps remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN Reject and content/refusal Mask Chat capabilities implemented; other detectors, reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN Reject and content/refusal Mask Chat capabilities implemented; other detectors, reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -308,3 +308,30 @@ The 23 added Rust cases comprise four Mask frontier tests, fourteen body tests, 
 PostgreSQL/Keycloak dependencies remained disabled and internal skips are possible beyond the reported ignored cases. Browser configuration APIs are mocked. The preliminary Rust app build reported a cached missing-embedded-UI warning; the final pinned rebuild did not report it. Production UI output was also built separately. These local results are not a claim of remote GitHub CI success.
 
 This completes one incremental mutation cell, not S2/S4 as a whole. Other built-ins, ordered transformed-stage composition, reasoning mutation, native protocol/tool/snapshot coverage, Realtime repairs and separate email-token integration remain open. Buffered remains the explicit option for complete-response rules; no upstream publication, release merge or deployment is authorized by this increment.
+
+## S4 follow-up — Canadian SIN and a shared finite detector engine
+
+This increment admits one Canadian SIN rule using Reject or Mask in the existing Chat capability, tracked as **SG-14**. The current `caSin` patterns are bounded ASCII bodies of 9 or 11 bytes with Unicode word boundaries. They have no checksum validator; complete recognition is unchanged. The shared frontier now requires an explicit closed `StreamingBuiltin::Ssn | CaSin` selection, with no default detector or arbitrary-regex constructor.
+
+A single opaque `VerifiedBuiltinGuard` carries the selected detector/action from the effective policy into `StreamingResponseGuardPlan::VerifiedChatBuiltin`. Runtime checks it against the same guard selector before constructing the body. One body constructor replaces the separate SSN wrappers; source edits and serialization use the selected marker (`<SSN>` or `<CA_SIN>`). The scheduler, ordered event release, limits, metrics and field contracts remain shared. Reject inspects four simple message text fields; Mask supports content/refusal and rejects nonempty reasoning.
+
+Only reviewed single-rule cells select this engine. Mixed Mask rules/guards remain invalid under Enabled; explicit Buffered promotion still works. Other valid Reject/Audit policies retain the documented legacy windows. Unsupported protected streaming client APIs still fail Mask preflight; ordinary nonstreaming behavior and unrelated endpoints are preserved.
+
+Independent architect and test-engineer reviews found no source blocker. They checked fixed-width boundary reasoning, exact detector/marker selection, lack of a default inference, original-match overlap selection, opaque plan visibility and unchanged SIN accuracy semantics. The tests use current recognizers and Buffered as separate references, not copied pattern sets. The actual SIN overlap fixtures preserve non-overlapping regex iterator behavior through compaction.
+
+Source/tests commit: `b6b9b7d7`; UI/tests commit: `2978991c`.
+
+Final local validation explicitly selected Rust 1.100.0 compiler and Clippy in PATH, with Node 26.15.0 and pnpm 12.29.0 for UI checks:
+
+| Gate | Result |
+| --- | --- |
+| Full Rust tests/benches/examples | **4,955 passed, 0 failed, 6 ignored**, across 19 standard harnesses; 3,033 gateway unit and 469 integration tests. |
+| Repository Rust formatting | Passed. |
+| Repository all-target Clippy | Passed with no lint warnings. |
+| UI lint and unit tests | Passed, including **53 unit tests**. |
+| Relevant streaming/Buffered browser tests, two workers with `CI=1` | **16 passed**. |
+| Production UI build | Passed. |
+
+The 18 added Rust tests comprise five SIN frontier/oracle cases, eight body cases, three configuration/merge/preflight cases and two real HTTP cases. They exercise every tested delta and HTTP byte split, Unicode boundaries, actual overlapping raw matches, selected-detector isolation, repeated compaction, exact budgets and progressive output before provider completion. Existing SSN and Buffered regressions also passed. PostgreSQL/Keycloak dependencies were not enabled and internal skips remain possible; browser configuration APIs are mocked. These local checks do not establish remote GitHub CI success.
+
+This adds a genuine second consumer of the finite engine; it does not enable cards, email, phone, composed pipelines or other protocols. The next detector requires a separate proof for raw card matches and checksum filtering; it must not inherit SIN's fixed-width shortcut merely by adding an enum variant.

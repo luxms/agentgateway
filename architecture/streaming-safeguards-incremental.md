@@ -1,11 +1,11 @@
 # Incremental built-in response inspection
 
 > [!IMPORTANT]
-> The implemented incremental capabilities on `feat/streaming-safeguards` are **one built-in SSN Reject or Mask rule on streamed Chat Completions**. Reject covers message text fields; Mask initially covers content and refusal only. Other valid Enabled Reject/Audit combinations still use the legacy window implementation; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
+> The implemented incremental capabilities on `feat/streaming-safeguards` are **one built-in SSN or Canadian SIN rule using Reject or Mask on streamed Chat Completions**. Reject covers message text fields; Mask initially covers content and refusal only. Other valid Enabled Reject/Audit combinations still use the legacy window implementation; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
 
 ## Configuration and selection
 
-Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with exactly one effective response guard containing exactly one `builtin: ssn` rule and YAML setting `action: reject` or `action: mask`:
+Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with exactly one effective response guard containing exactly one YAML `builtin: ssn` or `builtin: caSin` rule and YAML setting `action: reject` or `action: mask`:
 
 ```yaml
 llm:
@@ -27,30 +27,40 @@ Configure provider credentials and a model for your installation. The same exist
 
 The client must request streamed Chat Completions. A provider translated into that client format is eligible; this is not certification of native Responses, Anthropic, Gemini or Realtime output. Ordinary non-streaming guards retain their complete-response behavior. No new timeout or public mode is required for this incremental capability. Existing request/body/idle timeout settings still apply.
 
-Global and model guard lists are additive; mode precedence remains `Buffered > Enabled > Disabled`. Adding another response guard or rule leaves these capabilities. A Mask policy must remain exactly one SSN/messages rule after inheritance; unsupported Mask combinations are rejected rather than sent through legacy windows. Other valid Enabled Reject/Audit combinations still use the documented legacy windows during the staged migration. Non-message response scopes remain unsupported. The implementation never switches a selected incremental operation back to windows after a parsing, shape or budget failure.
+Global and model guard lists are additive; mode precedence remains `Buffered > Enabled > Disabled`. Adding another response guard or rule leaves these capabilities. A Mask policy must remain exactly one SSN/messages or Canadian SIN/messages rule after inheritance; unsupported Mask combinations are rejected rather than sent through legacy windows. Other valid Enabled Reject/Audit combinations still use the documented legacy windows during the staged migration. Non-message response scopes remain unsupported. The implementation never switches a selected incremental operation back to windows after a parsing, shape or budget failure.
 
 > [!NOTE]
 > [Buffered](streaming-safeguards-buffered.md) remains an explicit option for complete-response inspection, including arbitrary local regexes and masking. It is never selected automatically because incremental inspection fails. Other built-in detectors and composed rule pipelines retain separate implementation and proof gates. Even with incremental regex matching, a rule that depends on the end of the response may withhold all content; arbitrary regexes are not automatically eligible for progressive release.
 
 ## What is inspected and released
 
-Choice indices are explicit. Each choice's `content`, `refusal`, `reasoning` and `reasoning_content` is a separate text channel. Text from independent choices or fields cannot form a synthetic SSN. Reject may inspect signed reasoning because it does not rewrite it. Mask protects only `content` and `refusal`; any nonempty `reasoning` or `reasoning_content` terminates that operation before its event is released. A signature may arrive later, so the engine cannot safely decide that earlier reasoning is unsigned. Empty/null reasoning remains unchanged. Streaming client APIs other than Chat Completions, including Realtime, are rejected before provider dispatch when the Enabled Mask policy applies. Tool payloads and vendor metadata are outside the messages scope and remain uninspected.
+Choice indices are explicit. Each choice's `content`, `refusal`, `reasoning` and `reasoning_content` is a separate text channel. Text from independent choices or fields cannot form a synthetic identifier. Reject may inspect signed reasoning because it does not rewrite it. Mask protects only `content` and `refusal`; any nonempty `reasoning` or `reasoning_content` terminates that operation before its event is released. A signature may arrive later, so the engine cannot safely decide that earlier reasoning is unsigned. Empty/null reasoning remains unchanged. Streaming client APIs other than Chat Completions, including Realtime, are rejected before provider dispatch when the Enabled Mask policy applies. Tool payloads and vendor metadata are outside the messages scope and remain uninspected.
 
-The engine uses the existing SSN recognizer and its five patterns, rather than a copied regex set. Those patterns recognize ASCII digit sequences of 9, 10 or 11 bytes with Unicode-aware word boundaries. This implementation preserves their current accuracy, including their false positives; it does not validate real-world SSN issuance or number structure.
+The engine selects the existing recognizer explicitly; it does not copy regex sets or infer a detector from the text.
+
+| YAML `builtin` setting | UI detector | Existing patterns | Mask marker |
+| --- | --- | --- | --- |
+| `ssn` | SSN | Five ASCII patterns, 9–11 bytes, with Unicode word boundaries. | `<SSN>` |
+| `caSin` | CA SIN | Nine ASCII digits, or three groups separated by single hyphens/spaces (including mixed separators), with Unicode word boundaries. | `<CA_SIN>` |
+
+> [!IMPORTANT]
+> Current Canadian SIN recognition has **no checksum validation**. This increment preserves that behavior, including matches such as `123456789` and `000-000-000`. Streaming correctness does not establish real-world identifier validity or improve detector accuracy. SSN issuance/number validation is also unchanged.
+
+To select SIN in the example above, set the sole rule to YAML `builtin: caSin`; choose YAML `action: mask` to replace matches with `<CA_SIN>`. Adding SSN and SIN together is not a verified incremental policy. Mixed Mask policies require an explicit supported Buffered configuration; mixed Enabled Reject/Audit policies retain legacy window limitations.
 
 For each channel the engine retains unresolved text and its actual preceding Unicode scalar. A match at the temporary end of an available delta remains provisional. A following letter, digit, underscore, combining mark or joiner can change the boundary decision. A genuine choice finish or `[DONE]` supplies a real end of text; transport EOF without semantic completion does not.
 
-Before semantic completion, a conservative commitment frontier stays at a UTF-8 boundary at or before `observed_end - 11`. Every possible SSN starting before that frontier already has its complete body and real right context. The same regex engine sees the true left context through an offset-aware search. Reject candidate state retains at most 18 bytes including UTF-8 alignment and the preceding scalar. Mask additionally retreats the cut if a finalized match would cross it, and publishes only whole edits before the cut. Overlapping matches are coalesced, so the recognizer’s duplicate SSN patterns produce one replacement. Mask unresolved text and edit state have explicit working budgets rather than relying on the Reject tail bound.
+Before semantic completion, a conservative commitment frontier stays at a UTF-8 boundary at or before `observed_end - 11`. Every possible match for these two detectors starting before that frontier already has its complete body and real right context. The same regex engine sees the true left context through an offset-aware search. Reject candidate state retains at most 18 bytes including UTF-8 alignment and the preceding scalar. Mask additionally retreats the cut if a finalized match would cross it, and publishes only whole edits before the cut. Overlapping matches are coalesced, so the recognizer’s duplicate SSN patterns produce one replacement. Mask unresolved text and edit state have explicit working budgets rather than relying on the Reject tail bound.
 
 Original SSE events remain ordered. An event can be released only when all its protected text ranges are committed. The engine releases the consecutive ready prefix; another choice, usage record or SSE control cannot overtake a blocked event. Harmless text can reach the client before provider completion. One idle channel may hold later events, and exhausting the pending-state budget fails the stream rather than releasing unresolved text.
 
-For Mask, edits use original-source byte offsets. A match split across deltas becomes one `<SSN>` marker in the field containing its first byte; later covered fragments are removed. Surrounding text is preserved, and neither empty deltas nor post-replacement lengths can shift the edit. Changed JSON is serialized through the same bounded writer and SSE data-line rewriter as Buffered. Original wire offsets remain independent of the replacement length.
+For Mask, edits use original-source byte offsets. A match split across deltas becomes one detector-specific marker (`<SSN>` or `<CA_SIN>`) in the field containing its first byte; later covered fragments are removed. Surrounding text is preserved, and neither empty deltas nor post-replacement lengths can shift the edit. Changed JSON is serialized through the same bounded writer and SSE data-line rewriter as Buffered. Original wire offsets remain independent of the replacement length.
 
 No unchanged event is reserialized: unchanged JSON, comments, SSE controls, multiline data, BOM and line endings retain their bytes. `[DONE]` stays held until framing and EOF validation succeed. Trailers follow the final released data.
 
 ## Failures and lifecycle
 
-With Reject, a finalized SSN match discards held originals and emits the existing guardrail error event. The configured rejection body, including `rejection.bodyExpression`, remains supported. Once HTTP headers have been returned, the gateway cannot change them to the configured rejection status; this is a stream error rather than an atomic complete-response rejection. Harmless text already released remains visible.
+With Reject, a finalized match discards held originals and emits the existing guardrail error event. The configured rejection body, including `rejection.bodyExpression`, remains supported. Once HTTP headers have been returned, the gateway cannot change them to the configured rejection status; this is a stream error rather than an atomic complete-response rejection. Harmless text already released remains visible.
 
 Malformed/truncated SSE, duplicate decoded JSON keys, invalid choice identity, conflicting stable metadata, content after completion and unsupported protected representations terminate inspection. Unsupported representations include content arrays, audio, reasoning-detail items, message snapshots and token log-probability copies. The shared Chat classifier has the same accepted input set as Buffered; invalid model/service-tier/role types are rejected earlier, before incremental release.
 
@@ -68,4 +78,4 @@ Mask additionally bounds retained decoded JSON source charges to `4 * B + 8`, re
 
 ## Review and tests
 
-The release gate compares incremental results with the unchanged complete SSN recognizer and the Buffered path. It includes every SSN delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Passing these gates for single-rule SSN Reject/Mask does not complete email/phone/card/SIN proofs, ordered rule composition, reasoning masking or additional native protocols.
+The release gate compares incremental results with the unchanged complete selected recognizer and the Buffered path. It includes every supported identifier delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Passing these gates for single-rule SSN/SIN Reject/Mask does not complete email/phone/card proofs, ordered rule composition, reasoning masking or additional native protocols.
