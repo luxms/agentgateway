@@ -1,6 +1,9 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
-//! `GuardedSseBody` implements **windowed guardrail evaluation**:
+//! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
+//! and the explicitly selected single SSN Reject Chat capability.
+//!
+//! Legacy **windowed guardrail evaluation**:
 //!
 //! 1. Original SSE bytes are retained while text deltas accumulate into a pending
 //!    batch. Bounded feeds use the existing decoder; evaluation triggers follow
@@ -16,9 +19,13 @@
 //!    SSE error event is emitted. Content flushed by earlier passing windows
 //!    cannot be retracted. This is a known limitation pending per-channel safe release.
 //!
-//! This remains windowed inspection, not a guarantee of safe incremental masking
+//! The legacy path remains windowed inspection, not a guarantee of safe incremental masking
 //! or rejection. Context-dependent matches, artificial window boundaries, and
 //! independent channels need the staged repair in architecture/streaming-safeguards.md.
+//!
+//! The verified SSN engine instead advances real per-channel commitment frontiers,
+//! withholding every original event that intersects unresolved text. It never falls
+//! back to windows and does not certify other Enabled rule combinations or masking.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -36,6 +43,7 @@ use tokio_util::codec::Decoder;
 use tracing::warn;
 
 use super::streaming_chat::{self, ChatTextField};
+use super::streaming_committed_chat::CommittedChatInspection;
 use super::{FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome};
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -158,27 +166,33 @@ pub fn make_evaluator(
 ) -> Box<dyn StreamingEvaluator> {
 	Box::new(ResponseGuardEvaluator {
 		guard: guard.clone(),
-		client,
+		metric: StreamGuardMetric {
+			client,
+			worst_action: None,
+		},
 		http_headers,
 		original,
 		llm,
 		guardrail_log,
-		worst_action: None,
 	})
 }
 
 struct ResponseGuardEvaluator {
 	guard: ResponseGuard,
-	client: PolicyClient,
+	metric: StreamGuardMetric,
 	http_headers: HeaderMap,
 	original: Option<Arc<RequestSnapshot>>,
 	llm: Option<Arc<LLMContext>>,
 	guardrail_log: GuardrailLog,
-	// Fold window results into one metric for the stream.
+}
+
+struct StreamGuardMetric {
+	client: PolicyClient,
+	// Fold actual inspection results into one metric for the stream.
 	worst_action: Option<GuardrailAction>,
 }
 
-impl ResponseGuardEvaluator {
+impl StreamGuardMetric {
 	fn observe_action(&mut self, action: GuardrailAction) {
 		self.worst_action = Some(
 			self
@@ -188,7 +202,7 @@ impl ResponseGuardEvaluator {
 	}
 }
 
-impl Drop for ResponseGuardEvaluator {
+impl Drop for StreamGuardMetric {
 	fn drop(&mut self) {
 		if let Some(action) = self.worst_action {
 			Policy::record_guardrail_trip(&self.client, GuardrailPhase::Response, action);
@@ -212,7 +226,7 @@ impl StreamingEvaluator for ResponseGuardEvaluator {
 			let result = match PromptGuard::evaluate_streaming_response_window(
 				&self.guard,
 				window,
-				&self.client,
+				&self.metric.client,
 				&self.http_headers,
 				self.original.as_deref(),
 				self.llm.as_deref(),
@@ -221,7 +235,7 @@ impl StreamingEvaluator for ResponseGuardEvaluator {
 			.await
 			{
 				Ok((outcome, action)) => {
-					self.observe_action(action);
+					self.metric.observe_action(action);
 					Ok(outcome)
 				},
 				Err(e) => {
@@ -236,7 +250,7 @@ impl StreamingEvaluator for ResponseGuardEvaluator {
 						action,
 						None,
 					);
-					self.observe_action(action);
+					self.metric.observe_action(action);
 					Err(e)
 				},
 			};
@@ -445,21 +459,87 @@ impl PendingText {
 	}
 }
 
+struct WindowInspection {
+	pending: PendingText,
+	evaluators: Vec<Box<dyn StreamingEvaluator>>,
+	threshold: usize,
+}
+
+struct VerifiedChat {
+	inspection: CommittedChatInspection,
+	guard: ResponseGuard,
+	metric: StreamGuardMetric,
+	guardrail_log: GuardrailLog,
+	original: Option<Arc<RequestSnapshot>>,
+	llm: Option<Arc<LLMContext>>,
+}
+
+impl VerifiedChat {
+	fn record(&mut self, action: GuardrailAction) {
+		if self.metric.worst_action.is_none() {
+			super::record_guardrail(
+				Some(&self.guardrail_log),
+				GuardrailPhase::Response,
+				self.guard.kind.name(),
+				action,
+				None,
+			);
+			self.metric.observe_action(action);
+		}
+	}
+
+	fn blocked(&mut self) -> StreamingGuardrailOutcome {
+		self.record(GuardrailAction::Reject);
+		let body = self
+			.guard
+			.rejection
+			.render_body(
+				GuardrailPhase::Response,
+				self.guard.kind.name(),
+				None,
+				super::webhook::EvaluationContext::response(self.original.as_deref(), self.llm.as_deref()),
+			)
+			.unwrap_or_else(|| self.guard.rejection.body.clone());
+		StreamingGuardrailOutcome::Blocked(body)
+	}
+}
+
+enum InspectionEngine {
+	Windows(WindowInspection),
+	Chat(Box<VerifiedChat>),
+}
+
+impl InspectionEngine {
+	fn pending_bytes(&self) -> usize {
+		match self {
+			Self::Windows(window) => window.pending.len(),
+			Self::Chat(chat) => chat.inspection.pending_bytes(),
+		}
+	}
+
+	fn clear(&mut self) {
+		*self = Self::Windows(WindowInspection {
+			pending: PendingText::new(false, 0),
+			evaluators: Vec::new(),
+			threshold: 0,
+		});
+	}
+}
+
 pin_project! {
-	// An `http_body::Body` wrapper that implements windowed guardrail evaluation.
+	// One transport scheduler for windowed and verified per-channel inspection.
 	pub struct GuardedSseBody {
 		#[pin]
 		inner: Option<agent_http::RawBody>,
-		evaluators: Vec<Box<dyn StreamingEvaluator>>,
-		eval_threshold: usize,
+		engine: InspectionEngine,
 		buffer_limit: usize,
 		held_wire: bytes::BytesMut,
 		consumed_bytes: usize,
+		wire_base: u64,
 		retention_limit: usize,
 		input: Option<Bytes>,
 		upstream_eof: bool,
 		retention: RetentionObserver,
-		pending_text: PendingText,
 		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
 		trailers: Option<HeaderMap>,
@@ -530,6 +610,56 @@ impl GuardedSseBody {
 		)
 	}
 
+	/// Verified single built-in SSN Reject/messages plan, selected before provider dispatch.
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_ssn(
+		inner: agent_http::RawBody,
+		guard: ResponseGuard,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		agent_http::RawBody::new(Self::configured_verified_ssn(
+			inner,
+			guard,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+		))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn configured_verified_ssn(
+		inner: agent_http::RawBody,
+		guard: ResponseGuard,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
+		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
+			inspection: CommittedChatInspection::new(buffer_limit),
+			guard,
+			metric: StreamGuardMetric {
+				client,
+				worst_action: None,
+			},
+			guardrail_log,
+			original,
+			llm,
+		}));
+		body
+	}
+
 	fn with_options(
 		inner: agent_http::RawBody,
 		evaluators: Vec<Box<dyn StreamingEvaluator>>,
@@ -563,16 +693,19 @@ impl GuardedSseBody {
 			.and_then(|bytes| bytes.checked_add(8));
 		Self {
 			inner: Some(inner),
-			evaluators,
-			eval_threshold,
+			engine: InspectionEngine::Windows(WindowInspection {
+				pending: PendingText::new(chat, buffer_limit),
+				evaluators,
+				threshold: eval_threshold,
+			}),
 			buffer_limit,
 			held_wire: bytes::BytesMut::new(),
 			consumed_bytes: 0,
+			wire_base: 0,
 			retention_limit: limit.unwrap_or(0),
 			input: None,
 			upstream_eof: false,
 			retention: RetentionObserver::default(),
-			pending_text: PendingText::new(chat, buffer_limit),
 			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
 			trailers: None,
@@ -669,7 +802,7 @@ impl http_body::Body for GuardedSseBody {
 			this.retention.observe(
 				this.held_wire.len(),
 				this.decode_buffer.len(),
-				this.pending_text.len(),
+				this.engine.pending_bytes(),
 				this.input.as_ref().map_or(0, Bytes::len),
 			);
 			// Terminal states clean up immediately, even after exhausting the work budget.
@@ -711,10 +844,9 @@ impl http_body::Body for GuardedSseBody {
 					this.held_wire.clear();
 					*this.consumed_bytes = 0;
 					this.input.take();
-					*this.pending_text = PendingText::new(false, *this.buffer_limit);
+					this.engine.clear();
 					this.decode_buffer.clear();
 					*this.sse_decoder = SseDecoder::new(*this.buffer_limit);
-					this.evaluators.clear();
 					this.trailers.take();
 					this.logger.take();
 					return Poll::Ready(result);
@@ -725,7 +857,10 @@ impl http_body::Body for GuardedSseBody {
 				GuardedBodyState::Evaluating { fut, eof } => match fut.as_mut().poll(cx) {
 					Poll::Pending => return Poll::Pending,
 					Poll::Ready((evaluators, blocked_body)) => {
-						*this.evaluators = evaluators;
+						let InspectionEngine::Windows(window) = this.engine else {
+							unreachable!()
+						};
+						window.evaluators = evaluators;
 						if let Some(body) = blocked_body {
 							*this.state = GuardedBodyState::Blocked(body);
 						} else {
@@ -734,8 +869,8 @@ impl http_body::Body for GuardedSseBody {
 							} else {
 								*this.consumed_bytes
 							};
-							let queue = take_decoded(this.held_wire, release);
-							*this.consumed_bytes = 0;
+							let queue =
+								release_decoded(this.held_wire, this.consumed_bytes, this.wire_base, release);
 							*this.state = GuardedBodyState::Flushing { queue, eof: *eof };
 						}
 					},
@@ -745,53 +880,108 @@ impl http_body::Body for GuardedSseBody {
 				// -----------------------------------------------------------------
 				GuardedBodyState::Buffering => {
 					steps += 1;
+					if let InspectionEngine::Chat(chat) = this.engine {
+						let ready = chat.inspection.take_ready();
+						let complete = chat.inspection.is_complete();
+						if ready.is_some() || complete {
+							if complete && chat.inspection.inspected_text() {
+								chat.record(GuardrailAction::Allow);
+							}
+							let release = ready.map_or(0, |end| (end - *this.wire_base) as usize);
+							let queue =
+								release_decoded(this.held_wire, this.consumed_bytes, this.wire_base, release);
+							*this.state = GuardedBodyState::Flushing {
+								queue,
+								eof: complete,
+							};
+							continue;
+						}
+						if chat.inspection.has_active() {
+							match chat.inspection.advance() {
+								Err(error) => *this.state = GuardedBodyState::Failed(error),
+								Ok(true) => *this.state = GuardedBodyState::Blocked(chat.blocked()),
+								Ok(false) => {},
+							}
+							continue;
+						}
+					}
+
 					let eof = *this.upstream_eof && this.input.is_none();
-					let unit = match decode_one(this.sse_decoder, this.decode_buffer, this.pending_text, eof)
-					{
+					let unit = match decode_one(this.sse_decoder, this.decode_buffer, eof) {
 						Ok(unit) => unit,
 						Err(error) => {
 							*this.state = GuardedBodyState::Failed(error);
 							continue;
 						},
 					};
-					this.retention.observe(
-						this.held_wire.len(),
-						this.decode_buffer.len(),
-						this.pending_text.len(),
-						this.input.as_ref().map_or(0, Bytes::len),
-					);
+					let has_event = unit.frame.is_some();
+					let final_unit = eof && !has_event;
 					*this.consumed_bytes += unit.consumed_wire;
-					let reached_trigger = this.pending_text.len() >= *this.eval_threshold
-						|| *this.consumed_bytes >= *this.buffer_limit;
-					let final_unit = eof && !unit.event;
-					if final_unit
-						|| (reached_trigger && (unit.event || unit.consumed_wire > 0))
-						|| (this.pending_text.is_empty() && *this.consumed_bytes > 0)
-					{
-						if this.pending_text.is_empty() {
-							let release = if final_unit {
-								this.held_wire.len()
-							} else {
-								*this.consumed_bytes
-							};
-							let queue = take_decoded(this.held_wire, release);
-							*this.consumed_bytes = 0;
-							*this.state = GuardedBodyState::Flushing {
-								queue,
-								eof: final_unit,
-							};
-						} else {
-							let windows = this.pending_text.take_windows();
-							let evaluators = std::mem::take(this.evaluators);
-							let fut = Box::pin(evaluate_windows(evaluators, windows));
-							*this.state = GuardedBodyState::Evaluating {
-								fut,
-								eof: final_unit,
-							};
-						}
-						continue;
+					match this.engine {
+						InspectionEngine::Windows(window) => {
+							if let Some(frame) = unit.frame
+								&& let Err(error) = take_text_delta(frame, &mut window.pending)
+							{
+								*this.state = GuardedBodyState::Failed(error);
+								continue;
+							}
+							this.retention.observe(
+								this.held_wire.len(),
+								this.decode_buffer.len(),
+								window.pending.len(),
+								this.input.as_ref().map_or(0, Bytes::len),
+							);
+							let reached_trigger = window.pending.len() >= window.threshold
+								|| *this.consumed_bytes >= *this.buffer_limit;
+							if final_unit
+								|| (reached_trigger && (has_event || unit.consumed_wire > 0))
+								|| (window.pending.is_empty() && *this.consumed_bytes > 0)
+							{
+								if window.pending.is_empty() {
+									let release = if final_unit {
+										this.held_wire.len()
+									} else {
+										*this.consumed_bytes
+									};
+									let queue =
+										release_decoded(this.held_wire, this.consumed_bytes, this.wire_base, release);
+									*this.state = GuardedBodyState::Flushing {
+										queue,
+										eof: final_unit,
+									};
+								} else {
+									let windows = window.pending.take_windows();
+									let evaluators = std::mem::take(&mut window.evaluators);
+									*this.state = GuardedBodyState::Evaluating {
+										fut: Box::pin(evaluate_windows(evaluators, windows)),
+										eof: final_unit,
+									};
+								}
+								continue;
+							}
+						},
+						InspectionEngine::Chat(chat) => {
+							// A successful EOF can leave a final LF/comment residue in the decoder.
+							let previous_end = *this.consumed_bytes - unit.consumed_wire;
+							if final_unit {
+								*this.consumed_bytes = this.held_wire.len();
+							}
+							let end = *this.wire_base + *this.consumed_bytes as u64;
+							if let Err(error) = chat.inspection.on_unit(
+								unit.frame,
+								end,
+								*this.consumed_bytes > previous_end,
+								final_unit,
+							) {
+								*this.state = GuardedBodyState::Failed(error);
+								continue;
+							}
+							if final_unit || chat.inspection.has_active() {
+								continue;
+							}
+						},
 					}
-					if unit.event || unit.consumed_wire > 0 {
+					if has_event || unit.consumed_wire > 0 {
 						continue;
 					}
 
@@ -815,6 +1005,16 @@ impl http_body::Body for GuardedSseBody {
 							.iter()
 							.position(|byte| matches!(byte, b'\r' | b'\n'))
 							.map_or(size, |at| at + 1);
+						if this
+							.wire_base
+							.checked_add(this.held_wire.len() as u64)
+							.and_then(|end| end.checked_add(size as u64))
+							.is_none()
+						{
+							*this.state =
+								GuardedBodyState::Failed(inspection_error("streaming wire offset overflow"));
+							continue;
+						}
 						let data = input.split_to(size);
 						fed += size;
 						this.decode_buffer.extend_from_slice(&data);
@@ -854,6 +1054,18 @@ impl http_body::Body for GuardedSseBody {
 }
 
 /// Release only the original-wire prefix whose decoded events have passed inspection.
+fn release_decoded(
+	wire: &mut bytes::BytesMut,
+	consumed_bytes: &mut usize,
+	wire_base: &mut u64,
+	consumed: usize,
+) -> VecDeque<Bytes> {
+	// EOF may include decoder-validated trailing controls not counted by decode().
+	*consumed_bytes = consumed_bytes.saturating_sub(consumed);
+	*wire_base += consumed as u64;
+	take_decoded(wire, consumed)
+}
+
 fn take_decoded(wire: &mut bytes::BytesMut, consumed: usize) -> VecDeque<Bytes> {
 	if consumed == 0 {
 		VecDeque::new()
@@ -864,13 +1076,12 @@ fn take_decoded(wire: &mut bytes::BytesMut, consumed: usize) -> VecDeque<Bytes> 
 
 struct DecodedUnit {
 	consumed_wire: usize,
-	event: bool,
+	frame: Option<SseFrame>,
 }
 
 fn decode_one(
 	decoder: &mut SseDecoder,
 	buffer: &mut bytes::BytesMut,
-	pending_text: &mut PendingText,
 	eof: bool,
 ) -> Result<DecodedUnit, crate::http::Error> {
 	let before = buffer.len();
@@ -880,13 +1091,9 @@ fn decode_one(
 		decoder.decode(buffer)
 	}
 	.map_err(crate::http::Error::new)?;
-	let event = frame.is_some();
-	if let Some(frame) = frame {
-		take_text_delta(frame, pending_text)?;
-	}
 	Ok(DecodedUnit {
 		consumed_wire: before - buffer.len(),
-		event,
+		frame,
 	})
 }
 
@@ -913,6 +1120,9 @@ fn take_text_delta(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod committed_tests;
 
 #[cfg(test)]
 mod duplicate_tests;

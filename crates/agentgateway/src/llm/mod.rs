@@ -3606,8 +3606,32 @@ impl AIProvider {
 		// wire format differs from SSE. Detect paths are raw pass-throughs; skip them.
 		let inspect_windows = match response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Disabled
-			| policy::StreamingResponseGuardPlan::Buffered { .. } => false,
+			| policy::StreamingResponseGuardPlan::Buffered { .. }
+			| policy::StreamingResponseGuardPlan::VerifiedChatSsnReject => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
+		};
+		let verified_ssn = if response_policies.streaming_prompt_guard
+			== policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
+		{
+			let [guard] = response_policies.prompt_guard.as_slice() else {
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"invalid admitted incremental SSN guard policy"
+				)));
+			};
+			if input_format != InputFormat::Completions || !streaming || !guard.is_streaming_ssn_reject()
+			{
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"invalid admitted incremental SSN guard policy"
+				)));
+			}
+			Some((
+				guard.clone(),
+				guardrail_log.clone(),
+				req_snapshot.clone(),
+				resp.extensions().get::<LLMContext>().cloned().map(Arc::new),
+			))
+		} else {
+			None
 		};
 		let evaluators = if inspect_windows
 			&& !response_policies.prompt_guard.is_empty()
@@ -3676,7 +3700,22 @@ impl AIProvider {
 			}
 		};
 
-		let mut resp = if evaluators.is_empty() {
+		let mut resp = if let Some((guard, guard_log, original, context)) = verified_ssn {
+			translated.map(|body| {
+				body.transform_stream(|body| {
+					GuardedSseBody::verified_ssn(
+						body,
+						guard,
+						client.clone(),
+						guard_log,
+						original,
+						context,
+						buffer,
+						None,
+					)
+				})
+			})
+		} else if evaluators.is_empty() {
 			translated
 		} else {
 			// `logger` is owned by the translated body; pass None to avoid double-logging.

@@ -4,7 +4,7 @@ use once_cell::sync::Lazy;
 
 use crate::llm::policy::pii::email_recognizer::EmailRecognizer;
 use crate::llm::policy::pii::phone_recognizer::PhoneRecognizer;
-use crate::llm::policy::pii::recognizer::Recognizer;
+pub(super) use crate::llm::policy::pii::recognizer::Recognizer;
 
 mod ca_sin_recognizer;
 mod credit_card_recognizer;
@@ -25,17 +25,17 @@ pub static PHONE: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 pub static CC: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 	Lazy::new(|| Box::new(credit_card_recognizer::CreditCardRecognizer::new()));
 
-pub static SSN: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
-	Lazy::new(|| Box::new(us_ssn_recognizer::UsSsnRecognizer::new()));
+pub static SSN: Lazy<us_ssn_recognizer::UsSsnRecognizer> =
+	Lazy::new(us_ssn_recognizer::UsSsnRecognizer::new);
+
+pub(super) fn ssn_has_final_match(text: &str, start: usize, terminal: bool) -> bool {
+	SSN.has_final_match_from(text, start, terminal)
+}
 
 pub static CA_SIN: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 	Lazy::new(|| Box::new(ca_sin_recognizer::CaSinRecognizer::new()));
 
-#[allow(clippy::borrowed_box)]
-pub fn recognizer(
-	r: &Box<dyn Recognizer + Sync + Send + 'static>,
-	text: &str,
-) -> Vec<recognizer_result::RecognizerResult> {
+pub fn recognizer(r: &dyn Recognizer, text: &str) -> Vec<recognizer_result::RecognizerResult> {
 	r.recognize(text)
 }
 

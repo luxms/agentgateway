@@ -15,6 +15,7 @@ mod llm;
 mod llm_buffered;
 mod llm_providers;
 mod llm_streaming_json;
+mod llm_streaming_ssn;
 mod policy;
 mod smoke;
 mod substrate;

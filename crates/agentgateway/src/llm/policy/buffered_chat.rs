@@ -13,14 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio_util::codec::Decoder;
 
-const FIELDS: [&str; 4] = ["content", "refusal", "reasoning", "reasoning_content"];
-const SIGNATURES: [&str; 5] = [
-	"signature",
-	"thoughtSignature",
-	"thought_signature",
-	"reasoning_signature",
-	"fingerprint",
-];
+use super::chat_events::{ChatEventState, FIELDS, SIGNATURES};
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -36,12 +29,6 @@ struct FieldPosition {
 	choice: usize,
 	field: &'static str,
 	index: u64,
-}
-
-#[derive(Default)]
-struct Choice {
-	message: Map<String, Value>,
-	finish_reason: Option<Value>,
 }
 
 pub(crate) struct BufferedChat {
@@ -102,9 +89,8 @@ async fn assemble(
 	let mut input = BytesMut::from(wire.as_ref());
 	let mut events = Vec::new();
 	let mut positions = Vec::new();
-	let mut choices = BTreeMap::<u64, Choice>::new();
-	let mut metadata = Map::new();
-	let mut done = false;
+	let mut protocol = ChatEventState::new(None);
+	let mut messages = BTreeMap::<u64, Map<String, Value>>::new();
 	let mut semantic_bytes = 0usize;
 	let max_entries = (limit / 64).max(1);
 	let max_fields = (limit / 16).max(1);
@@ -120,168 +106,41 @@ async fn assemble(
 			SseFrame::TooLarge => return Err(error("buffered Chat SSE event exceeds its budget")),
 		};
 		if data.as_ref() == b"[DONE]" {
-			if done {
-				return Err(error("repeated buffered Chat terminal marker"));
-			}
-			done = true;
+			protocol.observe_done()?;
 			// Keep its range out of mutable events; unchanged wire is replayed between records.
 			continue;
-		}
-		if done {
-			return Err(error("buffered Chat data follows its terminal marker"));
 		}
 		if events.len() >= max_entries {
 			return Err(error("buffered Chat event count limit exceeded"));
 		}
 		let value = super::streaming_json::from_slice(&data)
 			.map_err(|_| error("invalid buffered Chat event JSON"))?;
-		let object = value
-			.as_object()
-			.ok_or_else(|| error("buffered Chat events must be JSON objects"))?;
-		if SIGNATURES
-			.iter()
-			.any(|key| object.get(*key).is_some_and(nonempty_signature))
-		{
-			return Err(error("unsupported buffered Chat event signature placement"));
-		}
-		for key in [
-			"error",
-			"logprobs",
-			"message",
-			"response",
-			"output",
-			"content",
-			"text",
-			"delta",
-			"audio",
-			"reasoning_details",
-			"type",
-		] {
-			if object.get(key).is_some_and(|value| !value.is_null()) {
-				return Err(error("unsupported buffered Chat event content or error"));
+		protocol.observe_json(&value, max_entries, |field| {
+			semantic_bytes = semantic_bytes
+				.checked_add(field.text.len())
+				.filter(|bytes| *bytes <= limit)
+				.ok_or_else(|| error("buffered Chat semantic text budget exceeded"))?;
+			if positions.len() >= max_fields {
+				return Err(error("buffered Chat field count limit exceeded"));
 			}
-		}
-		for key in [
-			"id",
-			"model",
-			"service_tier",
-			"created",
-			"system_fingerprint",
-		] {
-			if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
-				consistent(&mut metadata, key, value)?;
+			let target = messages
+				.entry(field.choice_index)
+				.or_default()
+				.entry(field.field)
+				.or_insert_with(|| Value::String(String::new()));
+			if let Value::String(target) = target {
+				target.push_str(field.text);
+			} else {
+				return Err(error("inconsistent buffered Chat message field"));
 			}
-		}
-		if let Some(usage) = object.get("usage").filter(|value| !value.is_null()) {
-			serde_json::from_value::<completions::Usage>(usage.clone())
-				.map_err(|_| error("invalid buffered Chat usage metadata"))?;
-			// Providers can report cumulative usage before the final snapshot.
-			metadata.insert("usage".into(), usage.clone());
-		}
-		if let Some(stream_choices) = object.get("choices") {
-			let stream_choices = stream_choices
-				.as_array()
-				.ok_or_else(|| error("buffered Chat choices must be an array"))?;
-			let mut seen = BTreeSet::new();
-			for (position, choice) in stream_choices.iter().enumerate() {
-				let index = choice
-					.get("index")
-					.and_then(Value::as_u64)
-					.ok_or_else(|| error("buffered Chat choice requires an unsigned index"))?;
-				if !seen.insert(index) {
-					return Err(error("duplicate buffered Chat choice index in one event"));
-				}
-				if !choices.contains_key(&index) && choices.len() >= max_entries {
-					return Err(error("buffered Chat choice count limit exceeded"));
-				}
-				if SIGNATURES
-					.iter()
-					.any(|key| choice.get(*key).is_some_and(nonempty_signature))
-				{
-					return Err(error(
-						"unsupported buffered Chat choice signature placement",
-					));
-				}
-				if choice.get("logprobs").is_some_and(|value| !value.is_null()) {
-					return Err(error(
-						"buffered Chat token log probabilities are not supported",
-					));
-				}
-				let state = choices.entry(index).or_default();
-				for key in ["message", "text", "content", "audio", "reasoning_details"] {
-					if choice.get(key).is_some_and(|value| !value.is_null()) {
-						return Err(error("unsupported buffered Chat choice snapshot"));
-					}
-				}
-				if let Some(delta) = choice.get("delta").filter(|value| !value.is_null()) {
-					let delta = delta
-						.as_object()
-						.ok_or_else(|| error("buffered Chat delta must be an object"))?;
-					if state.finish_reason.is_some() && !delta.is_empty() {
-						return Err(error("buffered Chat content follows choice completion"));
-					}
-					for key in [
-						"reasoning_details",
-						"audio",
-						"message",
-						"output",
-						"text",
-						"content_blocks",
-					] {
-						if delta.get(key).is_some_and(|value| !value.is_null()) {
-							return Err(error("unsupported buffered Chat message content"));
-						}
-					}
-					for key in std::iter::once("role").chain(SIGNATURES) {
-						if let Some(value) = delta.get(key).filter(|value| !value.is_null()) {
-							consistent(&mut state.message, key, value)?;
-						}
-					}
-					for field in FIELDS {
-						let Some(value) = delta.get(field).filter(|value| !value.is_null()) else {
-							continue;
-						};
-						let text = value
-							.as_str()
-							.ok_or_else(|| error("buffered Chat message fields must be strings"))?;
-						semantic_bytes = semantic_bytes
-							.checked_add(text.len())
-							.filter(|bytes| *bytes <= limit)
-							.ok_or_else(|| error("buffered Chat semantic text budget exceeded"))?;
-						if positions.len() >= max_fields {
-							return Err(error("buffered Chat field count limit exceeded"));
-						}
-						let target = state
-							.message
-							.entry(field)
-							.or_insert_with(|| Value::String(String::new()));
-						target
-							.as_str()
-							.ok_or_else(|| error("inconsistent buffered Chat message field"))?;
-						if let Value::String(target) = target {
-							target.push_str(text);
-						}
-						positions.push(FieldPosition {
-							event: events.len(),
-							choice: position,
-							field,
-							index,
-						});
-					}
-				}
-				if let Some(finish) = choice.get("finish_reason").filter(|value| !value.is_null()) {
-					if !finish.is_string()
-						|| state
-							.finish_reason
-							.as_ref()
-							.is_some_and(|previous| previous != finish)
-					{
-						return Err(error("inconsistent buffered Chat finish reason"));
-					}
-					state.finish_reason = Some(finish.clone());
-				}
-			}
-		}
+			positions.push(FieldPosition {
+				event: events.len(),
+				choice: field.choice_position,
+				field: field.field,
+				index: field.choice_index,
+			});
+			Ok(())
+		})?;
 		events.push(Event {
 			wire: start..end,
 			value,
@@ -290,22 +149,15 @@ async fn assemble(
 			tokio::task::yield_now().await;
 		}
 	}
-	if !done
-		&& (choices.is_empty()
-			|| choices
-				.values()
-				.any(|choice| choice.finish_reason.is_none()))
-	{
-		return Err(error("buffered Chat response has no complete termination"));
-	}
+	protocol.validate_eof()?;
+	let (mut metadata, choices) = protocol.into_parts();
 	let canonical_choices: Vec<_> = choices
 		.into_iter()
 		.map(|(index, mut choice)| {
-			choice
-				.message
-				.entry("role")
-				.or_insert_with(|| json!("assistant"));
-			json!({"index": index, "message": choice.message, "finish_reason": choice.finish_reason})
+			let mut message = messages.remove(&index).unwrap_or_default();
+			message.append(&mut choice.message_metadata);
+			message.entry("role").or_insert_with(|| json!("assistant"));
+			json!({"index": index, "message": message, "finish_reason": choice.finish_reason})
 		})
 		.collect();
 	metadata.entry("model").or_insert_with(|| json!(""));
@@ -325,24 +177,6 @@ async fn assemble(
 		limit,
 		trailers,
 	})
-}
-
-fn nonempty_signature(value: &Value) -> bool {
-	!value.is_null() && value.as_str() != Some("")
-}
-
-fn consistent(
-	target: &mut Map<String, Value>,
-	key: &str,
-	value: &Value,
-) -> Result<(), crate::http::Error> {
-	if target.get(key).is_some_and(|previous| previous != value) {
-		return Err(error("inconsistent repeated buffered Chat metadata"));
-	}
-	target
-		.entry(key.to_owned())
-		.or_insert_with(|| value.clone());
-	Ok(())
 }
 
 impl BufferedChat {

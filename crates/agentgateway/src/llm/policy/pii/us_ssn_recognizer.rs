@@ -6,6 +6,10 @@ pub struct UsSsnRecognizer {
 }
 
 impl UsSsnRecognizer {
+	pub(super) fn has_final_match_from(&self, text: &str, start: usize, terminal: bool) -> bool {
+		self.recognizer.has_final_match_from(text, start, terminal)
+	}
+
 	pub fn new() -> Self {
 		let mut recognizer = PatternRecognizer::new(
 			"SSN",

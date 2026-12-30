@@ -86,12 +86,15 @@ pub mod webhook;
 mod azure_content_safety;
 mod bedrock_guardrails;
 pub(crate) mod buffered_chat;
+mod chat_events;
 mod google_model_armor;
 mod moderation;
 mod pii;
 mod streaming_chat;
+mod streaming_committed_chat;
 pub mod streaming_guardrails;
 mod streaming_json;
+mod streaming_ssn;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -414,6 +417,8 @@ pub enum StreamingResponseGuardPlan {
 	#[default]
 	Disabled,
 	Windowed,
+	/// One local SSN reject rule over Chat message fields, using committed text frontiers.
+	VerifiedChatSsnReject,
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
@@ -2064,12 +2069,12 @@ impl Policy {
 		for r in rgx.rules.iter() {
 			match r {
 				RegexRule::Builtin { builtin } => {
-					let rec = match builtin {
+					let rec: &dyn pii::Recognizer = match builtin {
 						Builtin::Ssn => &*pii::SSN,
-						Builtin::CreditCard => &*pii::CC,
-						Builtin::PhoneNumber => &*pii::PHONE,
-						Builtin::Email => &*pii::EMAIL,
-						Builtin::CaSin => &*pii::CA_SIN,
+						Builtin::CreditCard => &**pii::CC,
+						Builtin::PhoneNumber => &**pii::PHONE,
+						Builtin::Email => &**pii::EMAIL,
+						Builtin::CaSin => &**pii::CA_SIN,
 					};
 					let results = pii::recognizer(rec, working.as_deref().unwrap_or(original_content));
 					if results.is_empty() {
@@ -2500,9 +2505,24 @@ impl RequestRejection {
 		detail: Option<&GuardDetail>,
 		context: webhook::EvaluationContext<'_>,
 	) -> Response {
-		let Some(expr) = &self.body_expression else {
+		let Some(body) = self.render_body(phase, guard, detail, context) else {
 			return rejected;
 		};
+		let mut response = self.as_response();
+		*response.status_mut() = rejected.status();
+		*response.body_mut() = http::Body::from(body);
+		response
+	}
+
+	/// Share rejection rendering with synchronous incremental guards after a final finding.
+	fn render_body(
+		&self,
+		phase: GuardrailPhase,
+		guard: &'static str,
+		detail: Option<&GuardDetail>,
+		context: webhook::EvaluationContext<'_>,
+	) -> Option<Bytes> {
+		let expr = self.body_expression.as_ref()?;
 		let guardrails = vec![cel::GuardrailInfo {
 			phase: guardrail_phase(phase),
 			guard: strng::new(guard),
@@ -2516,15 +2536,10 @@ impl RequestRejection {
 			.map_err(anyhow::Error::from)
 			.and_then(cel::value_as_byte_or_json);
 		match body {
-			Ok(body) => {
-				let mut response = self.as_response();
-				*response.status_mut() = rejected.status();
-				*response.body_mut() = http::Body::from(body);
-				response
-			},
+			Ok(body) => Some(body),
 			Err(e) => {
 				warn!("guardrail rejection bodyExpression failed, using the original rejection: {e}");
-				rejected
+				None
 			},
 		}
 	}
@@ -2943,6 +2958,20 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
+	/// The first incremental cell has one rule and no ordered mutations to compose.
+	pub(crate) fn is_streaming_ssn_reject(&self) -> bool {
+		!self.scope.is_empty()
+			&& self
+				.scope
+				.iter()
+				.all(|scope| *scope == ContentScope::Messages)
+			&& matches!(
+				&self.kind,
+				ResponseGuardKind::Regex(RegexRules { action: Action::Reject, rules })
+					if matches!(rules.as_slice(), [RegexRule::Builtin { builtin: Builtin::Ssn }])
+			)
+	}
+
 	/// Webhooks always inspect messages; other guards walk scoped response text.
 	pub(crate) fn validate_scope(&self) -> Result<(), String> {
 		if !matches!(self.kind, ResponseGuardKind::Webhook(_)) || self.scope == default_response_scope()

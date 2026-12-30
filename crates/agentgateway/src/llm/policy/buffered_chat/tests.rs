@@ -474,7 +474,7 @@ fn bounded_builtin_mask_coalesces_overlaps_with_correct_unicode_offsets() {
 	use crate::telemetry::metrics::GuardrailPhase;
 	// SSN3 and SSN5 both match this exact synthetic span. The output needs one marker.
 	let original = "前 123-45-6789 後";
-	let matches = pii::recognizer(&pii::SSN, original);
+	let matches = pii::recognizer(&*pii::SSN, original);
 	assert!(matches.len() >= 2);
 	assert_eq!(
 		(matches[0].start, matches[0].end),

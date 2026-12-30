@@ -41,6 +41,17 @@ impl PatternRecognizer {
 		};
 		self.patterns.push(pattern);
 	}
+
+	/// SSN's fixed-width, nonempty patterns can be searched after a retained context scalar.
+	/// Unlike slicing `text`, find_at preserves the real Unicode word-boundary context.
+	pub(super) fn has_final_match_from(&self, text: &str, start: usize, terminal: bool) -> bool {
+		self.patterns.iter().any(|pattern| {
+			pattern
+				.regex
+				.find_at(text, start)
+				.is_some_and(|found| terminal || found.end() < text.len())
+		})
+	}
 }
 
 impl Recognizer for PatternRecognizer {

@@ -641,6 +641,13 @@ fn streaming_response_guard_plan(
 	};
 	match guard.streaming {
 		Mode::Disabled => Ok(Plan::Disabled),
+		Mode::Enabled
+			if streaming
+				&& input_format == InputFormat::Completions
+				&& matches!(guard.response.as_slice(), [guard] if guard.is_streaming_ssn_reject()) =>
+		{
+			Ok(Plan::VerifiedChatSsnReject)
+		},
 		Mode::Enabled => Ok(Plan::Windowed),
 		Mode::Buffered if !streaming && input_format != InputFormat::Realtime => Ok(Plan::Disabled),
 		Mode::Buffered => {
@@ -4438,6 +4445,62 @@ mod tests {
 			policies.streaming_prompt_guard,
 			llm::policy::StreamingResponseGuardPlan::Windowed
 		);
+	}
+
+	#[test]
+	fn incremental_ssn_plan_selects_only_the_proven_response_cell() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let single = serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}});
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[single.clone()]
+		}))
+		.unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None).unwrap()
+		};
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true),
+			Plan::VerifiedChatSsnReject
+		);
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, false),
+			Plan::Windowed
+		);
+		for format in [
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Realtime,
+			llm::InputFormat::Detect(None),
+		] {
+			assert_eq!(select(&guard, format, true), Plan::Windowed);
+		}
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true),
+			Plan::Disabled
+		);
+		guard.streaming = PromptGuardStreamingMode::Buffered;
+		assert!(
+			super::streaming_response_guard_plan(Some(&guard), llm::InputFormat::Completions, true, None)
+				.is_err()
+		);
+		for response in [
+			serde_json::json!([single.clone(), single]),
+			serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
+			serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
+			serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
+			serde_json::json!([{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
+			serde_json::json!([{"scope":["messages","toolInput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
+		] {
+			let guard =
+				serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+					.unwrap();
+			assert_eq!(
+				select(&guard, llm::InputFormat::Completions, true),
+				Plan::Windowed
+			);
+		}
 	}
 
 	#[test]
