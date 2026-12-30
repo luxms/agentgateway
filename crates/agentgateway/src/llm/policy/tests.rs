@@ -105,6 +105,7 @@ async fn audit_mode_records_allow_when_nothing_matches() {
 		webhook::EvaluationContext::response(None, None),
 		None,
 		true,
+		None,
 	)
 	.await
 	.unwrap();
@@ -150,6 +151,7 @@ async fn audit_mode_records_audit_and_passes_through_on_match() {
 		webhook::EvaluationContext::response(None, None),
 		None,
 		true,
+		None,
 	)
 	.await
 	.unwrap();
@@ -4301,6 +4303,7 @@ async fn test_translated_tool_calls_logged_after_response_guard(
 			None,
 		),
 		None,
+		None,
 	)
 	.await
 	.unwrap();
@@ -5431,4 +5434,38 @@ async fn streaming_webhook_mask_does_not_fail_open() {
 		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Allow),
 		0
 	);
+}
+
+#[tokio::test]
+async fn buffered_ordered_guards_inspect_preceding_mask_output() {
+	for (second_pattern, rejected) in [("<masked>", true), ("secret", false)] {
+		let guards: Vec<ResponseGuard> = serde_json::from_value(serde_json::json!([
+			{"regex":{"action":"mask","rules":[{"pattern":"secret"}]}},
+			{"regex":{"action":"reject","rules":[{"pattern":second_pattern}]}}
+		]))
+		.unwrap();
+		let mut response = TextResponse {
+			content: "secret".into(),
+		};
+		let context = crate::cel::LLMContext::from_llm_info(
+			agent_llm::LLMInfo::new(Default::default(), Default::default()),
+			None,
+		);
+		let log = GuardrailLog::default();
+		let result = Policy::apply_response_prompt_guard(
+			&crate::test_helpers::policy_client(),
+			&mut response,
+			&HeaderMap::new(),
+			&guards,
+			None,
+			&context,
+			Some(&log),
+			Some(8),
+		)
+		.await
+		.unwrap();
+		assert_eq!(result.is_some(), rejected);
+		assert_eq!(response.content, "<masked>");
+		assert_eq!(log.take().unwrap().len(), 2);
+	}
 }

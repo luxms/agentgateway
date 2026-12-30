@@ -20,7 +20,7 @@ use crate::http::ext_proc::InferenceRouting;
 use crate::http::{
 	ext_authz, ext_proc, filters, health, oidc, remoteratelimit, retry, substrate, timeout,
 };
-use crate::llm::policy::ResponseGuard;
+use crate::llm::policy::{ResponseGuard, StreamingResponseGuardPlan};
 use crate::mcp::McpAuthorizationSet;
 use crate::proxy::dtrace;
 use crate::proxy::httpproxy::PolicyClient;
@@ -606,7 +606,7 @@ pub struct LLMResponsePolicies {
 	pub remote_rate_limit: Option<http::remoteratelimit::LLMResponseAmend>,
 	pub request_traceparent: Option<HeaderValue>,
 	pub prompt_guard: Vec<ResponseGuard>,
-	pub streaming_prompt_guard_enabled: bool,
+	pub streaming_prompt_guard: StreamingResponseGuardPlan,
 }
 
 impl Default for Store {

@@ -2951,7 +2951,7 @@ impl AIProvider {
 		// Only enter the streaming path for successful responses; errors
 		// fall through to the buffered path where process_error translates them.
 		if req.streaming && resp.status().is_success() {
-			return self.process_streaming(
+			return Box::pin(self.process_streaming(
 				client,
 				req,
 				rate_limit,
@@ -2959,7 +2959,8 @@ impl AIProvider {
 				logging,
 				model_catalog.cloned(),
 				resp,
-			);
+			))
+			.await;
 		}
 		let model_catalog = model_catalog.map(Arc::as_ref);
 
@@ -3087,6 +3088,7 @@ impl AIProvider {
 					req_snapshot.as_deref(),
 					&llm,
 					Some(&guardrail_log),
+					None,
 				)
 				.await
 				.map_err(|e| {
@@ -3496,7 +3498,7 @@ impl AIProvider {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	pub fn process_streaming(
+	pub async fn process_streaming(
 		&self,
 		client: PolicyClient,
 		req: LLMRequest,
@@ -3511,6 +3513,21 @@ impl AIProvider {
 			guardrails: guardrail_log,
 			content: log_content,
 		} = logging;
+		let buffered = match response_policies.streaming_prompt_guard {
+			policy::StreamingResponseGuardPlan::Buffered { deadline } => Some((
+				resp
+					.body()
+					.deadline()
+					.map_or(deadline, |body_deadline| deadline.min(body_deadline)),
+				response_policies.prompt_guard.clone(),
+				req.clone(),
+				req_snapshot.clone(),
+				model_catalog.clone(),
+				guardrail_log.clone(),
+			)),
+			_ => None,
+		};
+
 		let model = req.request_model.clone();
 		let input_format = req.input_format;
 		let gemini_json_stream = req.gemini_json_stream;
@@ -3556,6 +3573,7 @@ impl AIProvider {
 		parts
 			.extensions
 			.insert(crate::cel::LLMContext::from_llm_info(llmresp.clone(), None));
+		let buffered_provider_response = buffered.as_ref().map(|_| llmresp.response.clone());
 		log.store(Some(llmresp));
 		let body = dtrace::TracingBody::maybe_wrap("llm raw response", body, buffer);
 		let ce = parts.headers.typed_get::<ContentEncoding>();
@@ -3586,7 +3604,12 @@ impl AIProvider {
 		// SSE output, not raw upstream bytes. Applying them before translation silently
 		// breaks Bedrock (AWS Event Stream is binary, not SSE) and any provider whose
 		// wire format differs from SSE. Detect paths are raw pass-throughs; skip them.
-		let evaluators = if response_policies.streaming_prompt_guard_enabled
+		let inspect_windows = match response_policies.streaming_prompt_guard {
+			policy::StreamingResponseGuardPlan::Disabled
+			| policy::StreamingResponseGuardPlan::Buffered { .. } => false,
+			policy::StreamingResponseGuardPlan::Windowed => true,
+		};
+		let evaluators = if inspect_windows
 			&& !response_policies.prompt_guard.is_empty()
 			&& !matches!(input_format, InputFormat::Detect(_))
 		{
@@ -3667,6 +3690,87 @@ impl AIProvider {
 				})
 			})
 		};
+		if let Some((deadline, guards, request, snapshot, catalog, guard_log)) = buffered {
+			let deadline = resp
+				.body()
+				.deadline()
+				.map_or(deadline, |body_deadline| deadline.min(body_deadline));
+			let check_deadline = || {
+				if tokio::time::Instant::now() >= deadline {
+					Err(AIError::ResponseDecoding(http::Error::new(
+						policy::BufferedGuardDeadlineExceeded,
+					)))
+				} else {
+					Ok(())
+				}
+			};
+			check_deadline()?;
+			let verdict = tokio::time::timeout_at(deadline, async {
+				let mut collected = policy::buffered_chat::collect(resp.body_mut(), buffer)
+					.await
+					.map_err(AIError::ResponseDecoding)?;
+				check_deadline()?;
+				let mut completed = collected
+					.response
+					.to_llm_response(LogContentFields::default());
+				if let Some(provider_response) = buffered_provider_response {
+					completed.service_tier = completed.service_tier.or(provider_response.service_tier);
+					completed.served_model = completed.served_model.or(provider_response.served_model);
+				}
+				let context =
+					LLMContext::from_llm_info(LLMInfo::new(request, completed), catalog.as_deref());
+
+				let rejection = Policy::apply_response_prompt_guard(
+					&client,
+					&mut collected.response,
+					&prompt_guard_headers,
+					&guards,
+					snapshot.as_deref(),
+					&context,
+					Some(&guard_log),
+					Some(buffer),
+				)
+				.await
+				.map_err(|error| {
+					warn!(reason = %error, "buffered response guard inspection failed");
+					AIError::InvalidResponse(strng::literal!("buffered response guard inspection failed"))
+				})?;
+				check_deadline()?;
+				if let Some(rejection) = rejection {
+					return Ok::<_, AIError>(Err(rejection));
+				}
+				let replay = collected.replay().map_err(AIError::ResponseDecoding)?;
+				// Synchronous parsing, matching, and serialization cannot be preempted by
+				// timeout_at. Refuse to release their result if they exhausted the deadline.
+				check_deadline()?;
+				Ok(Ok((replay, context)))
+			})
+			.await
+			.map_err(|_| {
+				AIError::ResponseDecoding(http::Error::new(policy::BufferedGuardDeadlineExceeded))
+			})??;
+			match verdict {
+				Err(rejection) => {
+					let (parts, body) = rejection.into_parts();
+					resp.body_mut().replace_content(body.into_boxed().into());
+					return Ok(Response::from_parts(parts, resp.into_body()));
+				},
+				Ok((replay, context)) => {
+					resp.extensions_mut().insert(context);
+					let frames = std::iter::once(Ok::<_, http::Error>(http_body::Frame::data(replay.bytes)))
+						.chain(
+							replay
+								.trailers
+								.map(|trailers| Ok(http_body::Frame::trailers(trailers))),
+						);
+					let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+					resp
+						.body_mut()
+						.replace_content(agent_http::RawBody::new(body).into());
+				},
+			}
+		}
+
 		if gemini_json_stream {
 			resp.headers_mut().insert(
 				header::CONTENT_TYPE,

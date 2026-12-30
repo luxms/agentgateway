@@ -12,6 +12,7 @@ mod drain;
 mod hbone;
 mod identity_chaining;
 mod llm;
+mod llm_buffered;
 mod llm_providers;
 mod policy;
 mod smoke;

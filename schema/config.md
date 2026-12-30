@@ -8316,7 +8316,7 @@ These types are used by many fields. Fields of these types link here instead of 
 
 |Field|Type|Description|
 |-|-|-|
-|`<Guardrails>.streaming`|enum|Apply prompt guards to streaming responses and realtime websocket messages.<br>Possible values: `Disabled`, `Enabled`.|
+|`<Guardrails>.streaming`|enum|Apply prompt guards to streaming responses and realtime websocket messages.<br>Possible values: `Disabled`, `Enabled`, `Buffered`.|
 |`<Guardrails>.request`|[]object|Guards applied to client requests before they reach the LLM.|
 |`<Guardrails>.request[].regex`|object|Apply regex-based masking or rejection rules.|
 |`<Guardrails>.request[].regex.action`|enum|Action to take when a regex rule matches.<br>Possible values: `mask`, `reject`, `audit`.|

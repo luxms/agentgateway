@@ -492,6 +492,7 @@ async fn upstream_failure_still_sends_the_last_output_over_http1(
 			None,
 			resp,
 		)
+		.await
 		.expect("the reply streams");
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -617,6 +618,7 @@ async fn streamed_responses_inbound_to_anthropic_restores_namespaced_calls() {
 			None,
 			resp,
 		)
+		.await
 		.expect("Messages to Responses streams");
 	let sent = translated.into_body().collect().await.unwrap().to_bytes();
 	let events: Vec<Value> = std::str::from_utf8(&sent)
@@ -3425,6 +3427,7 @@ async fn process_streaming_bedrock_completions_normalizes_sse_headers_and_done()
 			None,
 			resp,
 		)
+		.await
 		.expect("Bedrock streaming translation should succeed");
 
 	crate::http::tests_common::assert_header(
@@ -3474,7 +3477,7 @@ mod messages_to_completions_stream {
 			"response/anthropic/stream_thinking_parallel_tools.json",
 		))
 		.unwrap();
-		let (resp, log) = start(Body::from(input));
+		let (resp, log) = start(Body::from(input)).await;
 		let body = resp.into_body().collect().await.unwrap().to_bytes();
 		let text = String::from_utf8(body.to_vec()).unwrap();
 		let mut events: Vec<&str> = text
@@ -3509,7 +3512,8 @@ mod messages_to_completions_stream {
 		];
 		let (resp, log) = start(Body::from_stream(futures_util::stream::iter(
 			input.map(|event| Ok::<_, Infallible>(sse(event))),
-		)));
+		)))
+		.await;
 		let mut body = resp.into_body();
 		body.frame().await.unwrap().unwrap();
 		drop(body);
@@ -3552,7 +3556,7 @@ mod messages_to_completions_stream {
 				counter.fetch_add(1, Ordering::SeqCst);
 			}),
 		);
-		let (resp, _) = start(upstream);
+		let (resp, _) = start(upstream).await;
 		let mut body = resp.into_body();
 		let mut frames = 0;
 		while let Some(frame) = body.frame().await {
@@ -3579,7 +3583,7 @@ mod messages_to_completions_stream {
 		})
 	}
 
-	fn start(upstream: Body) -> (Response, AsyncLog<LLMInfo>) {
+	async fn start(upstream: Body) -> (Response, AsyncLog<LLMInfo>) {
 		let log = AsyncLog::default();
 		let mut resp = Response::new(upstream);
 		resp.headers_mut().insert(
@@ -3609,6 +3613,7 @@ mod messages_to_completions_stream {
 				None,
 				resp,
 			)
+			.await
 			.expect("Messages to Completions streams");
 		(translated, log)
 	}
@@ -3655,6 +3660,7 @@ async fn process_streaming_exposes_request_llm_context_to_response_cel() {
 			None,
 			resp,
 		)
+		.await
 		.expect("streaming translation should succeed");
 
 	let ctx = translated
@@ -5880,3 +5886,5 @@ async fn provider_health_tracks_epp_failure_and_fail_open() {
 		}
 	}
 }
+
+mod buffered_tests;

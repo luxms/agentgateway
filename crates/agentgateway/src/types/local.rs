@@ -4535,9 +4535,7 @@ fn merge_prompt_guards(
 		(None, None) => None,
 		(Some(guardrails), None) | (None, Some(guardrails)) => Some(guardrails),
 		(Some(mut shared), Some(model)) => {
-			if model.streaming.is_enabled() {
-				shared.streaming = model.streaming;
-			}
+			shared.streaming = shared.streaming.merge(model.streaming);
 			shared.request.extend(model.request);
 			shared.response.extend(model.response);
 			Some(shared)
@@ -5252,7 +5250,7 @@ async fn convert_llm_config(
 		} = pol;
 		// Guardrail is per-model config, but we let users configure it top level. Pull it out here.
 		if let Some(guard) = &guardrails {
-			guard.validate().map_err(anyhow::Error::msg)?;
+			guard.validate_fragment().map_err(anyhow::Error::msg)?;
 		}
 		shared_prompt_guard = guardrails;
 		let feature_route_policies = split_policies(

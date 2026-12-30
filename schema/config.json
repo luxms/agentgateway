@@ -6194,6 +6194,11 @@
           "description": "Apply prompt guards to streaming responses and realtime websocket messages.",
           "type": "string",
           "const": "Enabled"
+        },
+        {
+          "description": "Inspect complete Chat Completions message fields before sending any response bytes.\nRequires an explicit request timeout and supports local regex and built-in guards.",
+          "type": "string",
+          "const": "Buffered"
         }
       ]
     },

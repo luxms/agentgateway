@@ -626,6 +626,50 @@ async fn apply_gateway_policies(
 }
 
 #[allow(clippy::result_large_err)]
+fn streaming_response_guard_plan(
+	guard: Option<&llm::policy::PromptGuard>,
+	input_format: InputFormat,
+	streaming: bool,
+	deadline: Option<&http::filters::RequestDeadline>,
+) -> Result<llm::policy::StreamingResponseGuardPlan, ProxyError> {
+	use llm::policy::{PromptGuardStreamingMode as Mode, StreamingResponseGuardPlan as Plan};
+	let Some(guard) = guard.filter(|guard| {
+		!guard.response.is_empty()
+			|| (input_format == InputFormat::Realtime && !guard.request.is_empty())
+	}) else {
+		return Ok(Plan::Disabled);
+	};
+	match guard.streaming {
+		Mode::Disabled => Ok(Plan::Disabled),
+		Mode::Enabled => Ok(Plan::Windowed),
+		Mode::Buffered if !streaming && input_format != InputFormat::Realtime => Ok(Plan::Disabled),
+		Mode::Buffered => {
+			if input_format != InputFormat::Completions {
+				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+					strng::literal!(
+						"Buffered response guards currently support streaming Chat Completions messages only"
+					),
+				)));
+			}
+			guard.validate().map_err(|reason| {
+				ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::new(reason)))
+			})?;
+			let deadline = deadline
+				.ok_or_else(|| {
+					ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::literal!(
+						"Buffered response guards require an explicit request timeout"
+					)))
+				})?
+				.0
+				.into();
+			if tokio::time::Instant::now() >= deadline {
+				return Err(ProxyError::RequestTimeout);
+			}
+			Ok(Plan::Buffered { deadline })
+		},
+	}
+}
+
 async fn apply_llm_request_policies(
 	policies: &store::LLMRequestPolicies,
 	client: PolicyClient,
@@ -633,6 +677,17 @@ async fn apply_llm_request_policies(
 	llm_req: &LLMRequest,
 	response_headers: &mut HeaderMap,
 ) -> Result<store::LLMResponsePolicies, ProxyError> {
+	let prompt_guard = policies
+		.llm
+		.as_deref()
+		.and_then(|llm| llm.prompt_guard.as_ref());
+	let streaming_prompt_guard = streaming_response_guard_plan(
+		prompt_guard,
+		llm_req.input_format,
+		llm_req.streaming,
+		req.extensions().get::<http::filters::RequestDeadline>(),
+	)?;
+
 	// Token limits are settled here, where the parsed request gives the token count.
 	let mut local_rate_limit = Vec::new();
 	let mut local_status: Option<http::localratelimit::RateLimitStatus> = None;
@@ -678,16 +733,12 @@ async fn apply_llm_request_policies(
 		(http::PolicyResponse::default(), None)
 	};
 	rl_resp.apply(response_headers);
-	let prompt_guard = policies
-		.llm
-		.as_deref()
-		.and_then(|llm| llm.prompt_guard.as_ref());
 	Ok(store::LLMResponsePolicies {
 		local_rate_limit,
 		remote_rate_limit: response,
 		request_traceparent: req.headers().get(TRACEPARENT).cloned(),
 		prompt_guard: prompt_guard.map(|g| g.response.clone()).unwrap_or_default(),
-		streaming_prompt_guard_enabled: prompt_guard.is_some_and(|g| g.streaming.is_enabled()),
+		streaming_prompt_guard,
 	})
 }
 
@@ -3285,6 +3336,18 @@ async fn send_backend_call(
 					);
 				},
 				RouteType::Passthrough | RouteType::Realtime => {
+					if route_type == RouteType::Realtime {
+						streaming_response_guard_plan(
+							llm_request_policies
+								.llm
+								.as_deref()
+								.and_then(|policy| policy.prompt_guard.as_ref()),
+							InputFormat::Realtime,
+							true,
+							req.extensions().get::<http::filters::RequestDeadline>(),
+						)?;
+					}
+
 					// For passthrough, we only need to setup the response so we get default TLS, hostname, etc set.
 					// We do not need LLM policies nor token-based rate limits, etc.
 					// For realtime we do the same and handle everything in the Websocket handler
@@ -3559,7 +3622,16 @@ async fn send_backend_call(
 				.assert_size::<{ LLM_PROCESS_RESPONSE_FUTURE_SIZE }>(),
 		)
 		.await
-		.map_err(ProxyError::AIResponse)?
+		.map_err(|error| {
+			if let llm::AIError::ResponseDecoding(source) = &error
+				&& std::error::Error::source(source)
+					.is_some_and(|source| source.is::<llm::policy::BufferedGuardDeadlineExceeded>())
+			{
+				ProxyError::RequestTimeout
+			} else {
+				ProxyError::AIResponse(error)
+			}
+		})?
 	} else {
 		resp
 	};
@@ -4350,7 +4422,10 @@ mod tests {
 			response_prompt_guards_for_streaming_mode(PromptGuardStreamingMode::Disabled).await;
 
 		assert_eq!(policies.prompt_guard.len(), 1);
-		assert!(!policies.streaming_prompt_guard_enabled);
+		assert_eq!(
+			policies.streaming_prompt_guard,
+			llm::policy::StreamingResponseGuardPlan::Disabled
+		);
 	}
 
 	#[tokio::test]
@@ -4359,7 +4434,97 @@ mod tests {
 			response_prompt_guards_for_streaming_mode(PromptGuardStreamingMode::Enabled).await;
 
 		assert_eq!(policies.prompt_guard.len(), 1);
-		assert!(policies.streaming_prompt_guard_enabled);
+		assert_eq!(
+			policies.streaming_prompt_guard,
+			llm::policy::StreamingResponseGuardPlan::Windowed
+		);
+	}
+
+	#[test]
+	fn buffered_guard_plan_requires_a_future_absolute_deadline() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let guard = PromptGuard {
+			streaming: PromptGuardStreamingMode::Buffered,
+			request: vec![],
+			response: vec![response_regex_guard()],
+		};
+		let plan = |deadline| {
+			super::streaming_response_guard_plan(
+				Some(&guard),
+				llm::InputFormat::Completions,
+				true,
+				deadline,
+			)
+		};
+		assert!(plan(None).is_err());
+		let deadline = http::filters::RequestDeadline(
+			std::time::Instant::now() + std::time::Duration::from_secs(30),
+		);
+		assert_eq!(
+			plan(Some(&deadline)).unwrap(),
+			Plan::Buffered {
+				deadline: deadline.0.into()
+			}
+		);
+		let expired =
+			http::filters::RequestDeadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+		assert!(matches!(
+			plan(Some(&expired)),
+			Err(super::ProxyError::RequestTimeout)
+		));
+	}
+
+	#[test]
+	fn buffered_guard_plan_preserves_nonstreaming_and_rejects_unsupported_streams() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let guard = PromptGuard {
+			streaming: PromptGuardStreamingMode::Buffered,
+			request: vec![],
+			response: vec![response_regex_guard()],
+		};
+		for input in [
+			llm::InputFormat::Completions,
+			llm::InputFormat::Messages,
+			llm::InputFormat::Responses,
+		] {
+			assert_eq!(
+				super::streaming_response_guard_plan(Some(&guard), input, false, None).unwrap(),
+				Plan::Disabled
+			);
+		}
+		for input in [
+			llm::InputFormat::Messages,
+			llm::InputFormat::Responses,
+			llm::InputFormat::Realtime,
+		] {
+			assert!(super::streaming_response_guard_plan(Some(&guard), input, true, None).is_err());
+		}
+		let empty = PromptGuard {
+			response: vec![],
+			..guard
+		};
+		assert_eq!(
+			super::streaming_response_guard_plan(Some(&empty), llm::InputFormat::Completions, true, None)
+				.unwrap(),
+			Plan::Disabled
+		);
+	}
+
+	#[test]
+	fn buffered_realtime_request_guards_cannot_be_silently_skipped() {
+		let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Buffered", "request":[{"regex":{"rules":[{"builtin":"email"}],"action":"reject"}}]
+		}))
+		.unwrap();
+		assert!(
+			super::streaming_response_guard_plan(Some(&guard), llm::InputFormat::Realtime, true, None)
+				.is_err()
+		);
+		assert_eq!(
+			super::streaming_response_guard_plan(Some(&guard), llm::InputFormat::Completions, true, None)
+				.unwrap(),
+			llm::policy::StreamingResponseGuardPlan::Disabled
+		);
 	}
 
 	#[test]

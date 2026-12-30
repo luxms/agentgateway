@@ -85,6 +85,7 @@ pub mod webhook;
 
 mod azure_content_safety;
 mod bedrock_guardrails;
+pub(crate) mod buffered_chat;
 mod google_model_armor;
 mod moderation;
 mod pii;
@@ -327,17 +328,24 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
-	pub(crate) fn validate(&self) -> Result<(), String> {
+	pub(crate) fn validate_fragment(&self) -> Result<(), String> {
 		for guard in &self.request {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
 			guard.rejection.validate()?;
 		}
-		for (index, guard) in self.response.iter().enumerate() {
+		for guard in &self.response {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
 			guard.rejection.validate()?;
-			if self.streaming.is_enabled()
+		}
+		Ok(())
+	}
+
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		self.validate_fragment()?;
+		for (index, guard) in self.response.iter().enumerate() {
+			if !self.streaming.is_disabled()
 				&& guard
 					.scope
 					.iter()
@@ -350,6 +358,13 @@ impl PromptGuard {
 			{
 				return Err(format!(
 					"response[{index}].regex.action: streaming response guards do not support masking; use reject or audit; setting streaming to Disabled turns off streamed-response inspection"
+				));
+			}
+			if self.streaming == PromptGuardStreamingMode::Buffered
+				&& !matches!(&guard.kind, ResponseGuardKind::Regex(_))
+			{
+				return Err(format!(
+					"response[{index}]: Buffered streaming currently supports only local regex and built-in guards"
 				));
 			}
 		}
@@ -367,6 +382,10 @@ pub enum PromptGuardStreamingMode {
 	/// Apply prompt guards to streaming responses and realtime websocket messages.
 	#[serde(rename = "Enabled")]
 	Enabled,
+	/// Inspect complete Chat Completions message fields before sending any response bytes.
+	/// Requires an explicit request timeout and supports local regex and built-in guards.
+	#[serde(rename = "Buffered")]
+	Buffered,
 }
 
 impl PromptGuardStreamingMode {
@@ -377,7 +396,31 @@ impl PromptGuardStreamingMode {
 	pub(crate) fn is_enabled(&self) -> bool {
 		*self == Self::Enabled
 	}
+
+	/// Guard lists are additive, so a narrower policy must not weaken the execution mode.
+	pub(crate) fn merge(self, other: Self) -> Self {
+		match (self, other) {
+			(Self::Buffered, _) | (_, Self::Buffered) => Self::Buffered,
+			(Self::Enabled, _) | (_, Self::Enabled) => Self::Enabled,
+			_ => Self::Disabled,
+		}
+	}
 }
+
+/// A request-specific plan, admitted before the provider is called.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StreamingResponseGuardPlan {
+	#[default]
+	Disabled,
+	Windowed,
+	Buffered {
+		deadline: tokio::time::Instant,
+	},
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("buffered response guard deadline exceeded")]
+pub(crate) struct BufferedGuardDeadlineExceeded;
 
 enum GuardrailOutcome<Mask> {
 	None,
@@ -758,6 +801,7 @@ impl PromptGuard {
 			webhook::EvaluationContext::response(original, llm),
 			guardrail_log,
 			true,
+			None,
 		)
 		.await?;
 		let streaming = match rejection {
@@ -777,7 +821,7 @@ impl Policy {
 		self
 			.prompt_guard
 			.as_ref()
-			.map(|g| g.streaming.is_enabled() && g.has_response_guards())
+			.map(|g| !g.streaming.is_disabled() && g.has_response_guards())
 			.unwrap_or(false)
 	}
 }
@@ -1644,7 +1688,7 @@ impl Policy {
 		rej: &RequestRejection,
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<GuardrailAction> {
-		let outcome = Self::evaluate_regex_response(resp, rgx, rej, guard_scope);
+		let outcome = Self::evaluate_regex_response(resp, rgx, rej, guard_scope, None)?;
 		let (action, _) = Self::apply_response_guard_outcome(outcome, rej, resp)?;
 		Ok(action)
 	}
@@ -1654,12 +1698,25 @@ impl Policy {
 		rgx: &RegexRules,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
-	) -> GuardrailOutcome<ResponseGuardMutation> {
+		text_limit: Option<usize>,
+	) -> anyhow::Result<GuardrailOutcome<ResponseGuardMutation>> {
+		let mut total = Some(0usize);
+		if let Some(limit) = text_limit {
+			resp.visit_text_mut(&mut |_, text| {
+				total = total.and_then(|size| size.checked_add(text.len()));
+			});
+			anyhow::ensure!(
+				total.is_some_and(|size| size <= limit),
+				"buffered guard text limit exceeded"
+			);
+		}
+		let mut total = total.unwrap_or_default();
+		let mut error = None;
 		let mut replacements = Vec::new();
 		let mut rejected = false;
 		let mut audited = false;
 		resp.visit_text_mut(&mut |content, text| {
-			if rejected || audited {
+			if rejected || audited || error.is_some() {
 				return;
 			}
 			// out-of-scope texts still occupy a slot so the mask replay stays aligned
@@ -1667,29 +1724,44 @@ impl Policy {
 				replacements.push(None);
 				return;
 			}
-			match Self::apply_prompt_guard_regex(text, rgx, GuardrailPhase::Response) {
-				Some(RegexResult::Audit) => {
+			let allowance = text_limit.map(|limit| limit - total + text.len());
+			match Self::apply_prompt_guard_regex_with_limit(
+				text,
+				rgx,
+				GuardrailPhase::Response,
+				allowance,
+			) {
+				Ok(Some(RegexResult::Audit)) => {
 					audited = true;
 				},
-				Some(RegexResult::Reject) => {
+				Ok(Some(RegexResult::Reject)) => {
 					rejected = true;
 				},
-				Some(RegexResult::Mask(masked)) => {
+				Ok(Some(RegexResult::Mask(masked))) => {
+					if text_limit.is_some() {
+						total = total - text.len() + masked.len();
+					}
 					replacements.push(Some(masked));
 				},
-				None => replacements.push(None),
+				Ok(None) => replacements.push(None),
+				Err(e) => error = Some(e),
 			}
 		});
+		if let Some(error) = error {
+			return Err(error);
+		}
 		if audited {
-			return GuardrailOutcome::Audit;
+			return Ok(GuardrailOutcome::Audit);
 		}
 		if rejected {
-			return GuardrailOutcome::Rejected(rejection.as_response());
+			return Ok(GuardrailOutcome::Rejected(rejection.as_response()));
 		}
 		if replacements.iter().all(Option::is_none) {
-			GuardrailOutcome::None
+			Ok(GuardrailOutcome::None)
 		} else {
-			GuardrailOutcome::Masked(ResponseGuardMutation::Texts(TextReplacements(replacements)))
+			Ok(GuardrailOutcome::Masked(ResponseGuardMutation::Texts(
+				TextReplacements(replacements),
+			)))
 		}
 	}
 
@@ -1966,6 +2038,22 @@ impl Policy {
 		rgx: &RegexRules,
 		phase: GuardrailPhase,
 	) -> Option<RegexResult> {
+		Self::apply_prompt_guard_regex_with_limit(original_content, rgx, phase, None)
+			.expect("regex masking without a size limit cannot exceed that limit")
+	}
+
+	fn apply_prompt_guard_regex_with_limit(
+		original_content: &str,
+		rgx: &RegexRules,
+		phase: GuardrailPhase,
+		limit: Option<usize>,
+	) -> anyhow::Result<Option<RegexResult>> {
+		if let Some(limit) = limit {
+			anyhow::ensure!(
+				original_content.len() <= limit,
+				"buffered guard text limit exceeded"
+			);
+		}
 		let mut working: Option<String> = None;
 		let direction = match phase {
 			GuardrailPhase::Request => "request",
@@ -1993,25 +2081,29 @@ impl Policy {
 						"prompt guard pattern matched"
 					);
 					match &rgx.action {
-						Action::Audit => return Some(RegexResult::Audit),
-						Action::Reject => return Some(RegexResult::Reject),
+						Action::Audit => return Ok(Some(RegexResult::Audit)),
+						Action::Reject => return Ok(Some(RegexResult::Reject)),
 						Action::Mask => {
 							let replacement = format!("<{}>", results[0].entity_type);
-							let buf = working.get_or_insert_with(|| original_content.to_string());
-							// Replace in reverse order to avoid index shifting, coalescing overlaps
-							for range in results
+							// Coalesce overlaps before accounting for replacement growth.
+							let ranges = results
 								.into_iter()
 								.map(|r| r.start..r.end)
-								.sorted_unstable_by(|a, b| b.start.cmp(&a.start).then_with(|| a.end.cmp(&b.end)))
+								.sorted_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)))
 								.coalesce(|a, b| {
-									if b.end > a.start {
-										Ok(b.start..std::cmp::max(a.end, b.end))
+									if b.start < a.end {
+										Ok(a.start..std::cmp::max(a.end, b.end))
 									} else {
 										Err((a, b))
 									}
-								}) {
-								buf.replace_range(range, &replacement);
-							}
+								})
+								.collect::<Vec<_>>();
+							working = Some(Self::replace_regex_ranges(
+								working.as_deref().unwrap_or(original_content),
+								&ranges,
+								&replacement,
+								limit,
+							)?);
 						},
 					}
 				},
@@ -2025,11 +2117,11 @@ impl Policy {
 								direction,
 								"prompt guard pattern matched"
 							);
-							return Some(if matches!(rgx.action, Action::Audit) {
+							return Ok(Some(if matches!(rgx.action, Action::Audit) {
 								RegexResult::Audit
 							} else {
 								RegexResult::Reject
-							});
+							}));
 						}
 						continue;
 					}
@@ -2048,17 +2140,46 @@ impl Policy {
 						direction,
 						"prompt guard pattern matched"
 					);
-					let buf = working.get_or_insert_with(|| original_content.to_string());
-					// Reverse order to avoid index shifting
-					for range in ranges.into_iter().rev() {
-						buf.replace_range(range, "<masked>");
-					}
+					working = Some(Self::replace_regex_ranges(
+						content, &ranges, "<masked>", limit,
+					)?);
 				},
 			}
 		}
-		working.map(RegexResult::Mask)
+		Ok(working.map(RegexResult::Mask))
 	}
 
+	/// Ranges are sorted and disjoint. Account for the complete result before
+	/// allocating it; reverse in-place replacement can temporarily exceed that size.
+	fn replace_regex_ranges(
+		content: &str,
+		ranges: &[std::ops::Range<usize>],
+		replacement: &str,
+		limit: Option<usize>,
+	) -> anyhow::Result<String> {
+		let size = ranges
+			.iter()
+			.try_fold(content.len(), |size, range| {
+				size
+					.checked_sub(range.len())
+					.and_then(|size| size.checked_add(replacement.len()))
+			})
+			.ok_or_else(|| anyhow::anyhow!("buffered guard text size overflow"))?;
+		if let Some(limit) = limit {
+			anyhow::ensure!(size <= limit, "buffered guard text limit exceeded");
+		}
+		let mut result = String::with_capacity(size);
+		let mut end = 0;
+		for range in ranges {
+			result.push_str(&content[end..range.start]);
+			result.push_str(replacement);
+			end = range.end;
+		}
+		result.push_str(&content[end..]);
+		Ok(result)
+	}
+
+	#[allow(clippy::too_many_arguments)]
 	pub async fn apply_response_prompt_guard(
 		client: &PolicyClient,
 		resp: &mut dyn ResponseType,
@@ -2067,6 +2188,7 @@ impl Policy {
 		original: Option<&cel::RequestSnapshot>,
 		llm: &cel::LLMContext,
 		guardrail_log: Option<&GuardrailLog>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<Option<Response>> {
 		let context = webhook::EvaluationContext::response(original, Some(llm));
 		// Provider arguments can include values this guard masks or calls the client never sees.
@@ -2085,6 +2207,7 @@ impl Policy {
 				context,
 				guardrail_log,
 				false,
+				text_limit,
 			)
 			.await?;
 			Self::record_guardrail_trip(client, GuardrailPhase::Response, action);
@@ -2104,6 +2227,7 @@ impl Policy {
 		context: webhook::EvaluationContext<'_>,
 		guardrail_log: Option<&GuardrailLog>,
 		streaming: bool,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
 		let (outcome, mut detail) = match Self::evaluate_single_response_guard(
 			guard,
@@ -2111,10 +2235,13 @@ impl Policy {
 			http_headers,
 			client,
 			context,
+			text_limit,
 		)
 		.await
 		{
-			Err(e) if !streaming && guard.failure_mode() == FailureMode::FailOpen => {
+			Err(e)
+				if !streaming && text_limit.is_none() && guard.failure_mode() == FailureMode::FailOpen =>
+			{
 				tracing::warn!("response guard error, failing open: {e}");
 				(GuardrailOutcome::FailOpen, None)
 			},
@@ -2164,10 +2291,11 @@ impl Policy {
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		context: webhook::EvaluationContext<'_>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		match &guard.kind {
 			ResponseGuardKind::Regex(rg) => Ok((
-				Self::evaluate_regex_response(resp, rg, &guard.rejection, &guard.scope),
+				Self::evaluate_regex_response(resp, rg, &guard.rejection, &guard.scope, text_limit)?,
 				None,
 			)),
 			ResponseGuardKind::Webhook(wh) => {

@@ -14,6 +14,109 @@ use crate::types::agent::{
 use crate::types::local::NormalizedLocalConfig;
 use crate::*;
 
+#[tokio::test]
+async fn buffered_model_promotion_validates_all_effective_attachments() {
+	let mut config = serde_json::json!({"llm": {
+		"policies":{"guardrails":{"streaming":"Enabled","response":[{
+			"regex":{"action":"mask","rules":[{"builtin":"email"}]}
+		}]}},
+		"models":[{"name":"protected","provider":"openAI","guardrails":{"streaming":"Buffered"}}]
+	}});
+	let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+	let guard = normalized
+		.backends
+		.iter()
+		.flat_map(|backend| &backend.inline_policies)
+		.find_map(|policy| match policy {
+			BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+			_ => None,
+		})
+		.unwrap();
+	assert_eq!(
+		guard.streaming,
+		llm::policy::PromptGuardStreamingMode::Buffered
+	);
+	assert_eq!(
+		serde_json::to_value(guard).unwrap()["response"][0]["regex"]["action"],
+		"mask"
+	);
+	config["llm"]["models"]
+		.as_array_mut()
+		.unwrap()
+		.push(serde_json::json!({"name":"unpromoted","provider":"openAI"}));
+	let error = normalize_test_config(&config.to_string())
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains("response[0].regex.action"),
+		"{error}"
+	);
+	config["llm"]["models"].as_array_mut().unwrap().pop();
+	config["llm"]["policies"]["guardrails"]["response"][0]["scope"] = serde_json::json!([]);
+	assert!(
+		normalize_test_config(&config.to_string()).await.is_err(),
+		"intrinsic scope errors still fail even with a Buffered model"
+	);
+}
+
+#[test]
+fn buffered_prompt_guard_merge_preserves_strongest_mode_and_guard_order() {
+	use llm::policy::{PromptGuard, PromptGuardStreamingMode as Mode};
+	for shared_mode in [Mode::Disabled, Mode::Enabled, Mode::Buffered] {
+		for model_mode in [Mode::Disabled, Mode::Enabled, Mode::Buffered] {
+			let shared: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": shared_mode, "response":[{"regex":{"action":"reject","rules":[{"pattern":"first"}]}}]
+			})).unwrap();
+			let model: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": model_mode, "response":[{"regex":{"action":"audit","rules":[{"pattern":"second"}]}}]
+			})).unwrap();
+			let result = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			let expected = if [shared_mode, model_mode].contains(&Mode::Buffered) {
+				Mode::Buffered
+			} else if [shared_mode, model_mode].contains(&Mode::Enabled) {
+				Mode::Enabled
+			} else {
+				Mode::Disabled
+			};
+			assert_eq!(result.streaming, expected);
+			let value = serde_json::to_value(result).unwrap();
+			assert_eq!(
+				value["response"][0]["regex"]["rules"][0]["pattern"],
+				"first"
+			);
+			assert_eq!(
+				value["response"][1]["regex"]["rules"][0]["pattern"],
+				"second"
+			);
+		}
+	}
+}
+
+#[test]
+fn buffered_prompt_guards_validate_combined_capabilities() {
+	let buffered: llm::policy::PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Buffered"})).unwrap();
+	let mask: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"response":[{"regex":{"action":"mask","rules":[{"builtin":"email"}]}}]
+	}))
+	.unwrap();
+	for (shared, model) in [(buffered.clone(), mask.clone()), (mask, buffered.clone())] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_ok());
+	}
+	let unsupported: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"response":[{"scope":["toolInput"],"regex":{"action":"reject","rules":[]}}]
+	}))
+	.unwrap();
+	for (shared, model) in [
+		(buffered.clone(), unsupported.clone()),
+		(unsupported, buffered),
+	] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+	}
+}
+
 #[test]
 fn merged_prompt_guards_validate_streaming_scopes() {
 	let streaming: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
