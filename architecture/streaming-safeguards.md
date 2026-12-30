@@ -86,7 +86,7 @@ Realtime has its own response-ID lifecycle. A block remains in force through tex
 
 ## Tokenization integration boundary
 
-The base revision for this work has no email-tokenization implementation. This branch does not import or rewrite that feature as an incidental dependency. Its source and successful marker-boundary behavior remain preserved on their owning feature branch. Resolve helper adoption in a separate integration checkout and keep tokenization-specific changes on that owning branch; do not import the whole feature into this main-targeted change.
+The base revision for this work has no email-tokenization implementation. This branch does not import or rewrite that feature as an incidental dependency. Its source and successful marker-boundary behavior remain preserved on their owning feature branch. Resolve helper adoption in a separate integration checkout and branch; do not import the whole feature into this main-targeted change or update a branch backing an existing upstream PR as a side effect.
 
 During helper integration, retain the feature's established relative ordering:
 

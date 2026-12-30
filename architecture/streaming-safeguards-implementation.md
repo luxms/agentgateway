@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > This is staged work based on `main` at `bca645ec`. The [architecture](streaming-safeguards.md) defines the target contract; a stage is complete only when its acceptance evidence is recorded. Documentation, a draft PR or containment fixes alone do not certify safe incremental enforcement.
 
-Tracking: [Luxms issue #4](https://github.com/luxms/agentgateway/issues/4).
+Tracking: [Luxms issue #4](https://github.com/luxms/agentgateway/issues/4) and [draft PR #5](https://github.com/luxms/agentgateway/pull/5), targeting fork `main`.
 
 Prepared with substantial AI assistance. The [test plan](streaming-safeguards-tests.md) is the acceptance specification. Keep this plan's completion statements synchronized with actual implementation and test results.
 
@@ -11,15 +11,15 @@ Prepared with substantial AI assistance. The [test plan](streaming-safeguards-te
 
 The earlier review examined another revision containing email tokenization. The current `main` base does not contain that feature. Reproduce findings against this base before changing code; earlier copied-source probes are supporting evidence, not current end-to-end verification.
 
-Do not import tokenization, branding, packaging or deployment changes into this branch. Preserve the tokenization implementation on its owning branch. Verify shared-helper adoption in a separate integration checkout and publish any tokenization-specific adjustments separately on that branch, rather than importing the feature here. Small shared transport, identity and protocol helpers may eventually serve both consumers, but exact-marker restoration and detector candidate recognition remain separate engines. No compatibility layer for a never-merged tokenization configuration is required here; existing upstream streaming and guard configuration does require an explicit migration contract.
+Do not import tokenization, branding, packaging or deployment changes into this branch. Preserve the tokenization implementation on its owning branch. Verify shared-helper adoption in a separate integration checkout and branch, rather than importing the feature here. Do not push these adjustments to a branch backing an existing upstream PR: that would publish upstream as a side effect, outside this task. Small shared transport, identity and protocol helpers may eventually serve both consumers, but exact-marker restoration and detector candidate recognition remain separate engines. No compatibility layer for a never-merged tokenization configuration is required here; existing upstream streaming and guard configuration does require an explicit migration contract.
 
 Changes are developed and reviewed on a scoped `feat/` branch and published to the Luxms fork first. A draft PR targeting fork `main` is a review vehicle, not authorization to diverge the mirror or deploy. Integration into the release branch and upstream publication remain separately tracked. Keep feature branches until merged into both release and upstream branches.
 
 ## Stage status
 
-| Stage | Scope | Initial status |
+| Stage | Scope | Current status |
 | --- | --- | --- |
-| S1 | Containment and truthful diagnostics | In progress; implementation and independent review started, runtime validation pending |
+| S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
 | S2 | Small protocol/channel/release helpers | Planned |
 | S3 | Explicit Buffered execution | Planned; enum value is not yet available |
 | S4 | Proven incremental built-ins and masks | Planned; current Enabled is not certified |
@@ -85,7 +85,7 @@ Implement stages in small independently reviewable commits. A stage may be split
 1. Add Responses, Anthropic/Vertex and Gemini adapters for conversion paths actually supported. Cover final snapshots, refusal/reasoning and signed-content restrictions.
 2. Add bounded complete tool JSON channels, semantic string visiting and valid reserialization. Numeric/key coverage and type-changing mutations require explicit support, not raw string replacement.
 3. Repair Realtime response-ID lifetime and terminal copies; apply request mutations to the actual outgoing frame. Provide operation-level capability checks and explicit cancellation behavior.
-4. Resolve shared-helper dependencies with the tokenization branch in a separate integration checkout. Publish any needed helper-adoption adjustments separately on its owning branch while preserving its marker engine, current privacy ordering and supported channel coverage; rerun its own split and restoration tests. This main-targeted PR must not import the whole feature.
+4. Resolve shared-helper dependencies with the tokenization branch in a separate integration checkout. Keep any helper-adoption adjustments on that separate integration branch, preserving its marker engine, current privacy ordering and supported channel coverage without updating an existing upstream PR; rerun its own split and restoration tests. This main-targeted PR must not import the whole feature.
 
 **Completion per adapter:** protocol-native fixtures and end-to-end local HTTP/WebSocket clients verify all advertised fields, aggregate copies, usage/finish metadata, errors and cancellation. Signed/encrypted or unrepresentable mutations remain explicit unsupported cells. No blanket blocking of unrelated API routes.
 
@@ -107,3 +107,42 @@ Before marking any stage complete:
 * Record what was committed/tested separately from what was merged, released or deployed. No automatic production changes are part of this plan.
 
 The implementation can stop after an individually useful containment commit, but the tracked feature goal remains open until the declared target capability matrix has passed its gates. Shared code is justified by identical responsibilities and regression coverage, not by removing two superficially similar buffering loops.
+
+## Implementation evidence — 30 December 2026
+
+S1 containment is published on `feat/streaming-safeguards` in separate signed-off commits:
+
+| Commit | Delivered change |
+| --- | --- |
+| [`2933dd68`](https://github.com/luxms/agentgateway/commit/2933dd68) | Terminal handling for malformed JSON, oversized/truncated SSE and upstream failures; data-before-trailers ordering; no Allow metric for never-evaluated guards. |
+| [`c88d3174`](https://github.com/luxms/agentgateway/commit/c88d3174) | Known streaming regex masks fail configuration validation; dynamically returned masks reject with `streaming_mask_unsupported`, including a remote guard configured FailOpen. Effective merged policies are tested in both directions. |
+| [`9fbb49aa`](https://github.com/luxms/agentgateway/commit/9fbb49aa) | Existing global Enabled/Disabled control, limitations and mask validation in the UI; resource preservation, file ownership and stale-write regressions. The shared flag's limited Realtime effect is explicitly described. |
+| [`2c4c4da6`](https://github.com/luxms/agentgateway/commit/2c4c4da6) | Test-only boundary, Pending/resumption and mixed-FailOpen follow-up; final review gaps closed without production changes. |
+
+The retained architect and new independent test engineer reviewed the Rust changes. The test engineer also reviewed the separate UI implementation. Review findings led to clearer mask diagnostics, no false Allow for never-evaluated guards, and unsaved-change/stale-write checks.
+
+### Local validation
+
+Environment: macOS, Rust 1.100.0, Node 26.15.0, pnpm 12.29.0. Package installations used the frozen lockfile. These results validate the combined S1 changes; they do not establish later-stage capabilities.
+
+| Command / check | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples` | Passed. Standard test harnesses reported 4,810 passed and 6 ignored; the command also completed benchmark smoke targets. Includes 2,914 gateway unit tests and 443 gateway integration tests. |
+| `cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true` | Passed. |
+| `cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields` | Passed. Uses the repository lint flags with the same CI build profile. |
+| `pnpm lint` in `ui/` | Passed: type checks, Biome and 53 UI unit tests. |
+| `pnpm test:e2e --workers=2` in `ui/`, local `CI=1` | Passed: 88 browser tests, including five new streaming-settings cases. |
+| Documentation links and `git diff --check` | Passed. |
+
+> [!NOTE]
+> PostgreSQL and Keycloak test dependencies were not enabled locally. The six harness-ignored tests are not an inventory of all dependency-dependent checks: some tests return early when their environment is unavailable. Browser configuration tests mock the API and do not prove PostgreSQL transaction atomicity. GitHub had no reported checks for this draft at the last verification; local `CI=1` does not mean GitHub CI ran.
+
+### Remaining work
+
+The final test-only follow-up covers deterministic upstream/evaluator Pending and resumption, explicit FailOpen combined with a separate strict rejecting guard in either order, wrapper-level exact limits with BOM/comments/ignored fields/multiline data, and safe content before oversized input plus an unfinished oversized line. The limit matrix includes every two-way transport split and bytewise delivery. All these tests passed against the production wrapper; they do not change the production fixes.
+
+A guard that evaluated a clean window before a later parser failure can still retain an Allow observation for that evaluated window: current guard metrics summarize evaluations, not whole-stream inspection success. Full inspection-error observability remains separate work. Unknown valid JSON field classification, per-channel strict retention, and protocol expansion belong to the later stages, not new S1 claims.
+
+S2–S6 remain unimplemented. The old threshold/overlap release can still disclose candidate prefixes, invent lexical boundaries and combine independent channels. Tool JSON, terminal copies and Realtime need their planned changes. `Buffered` is not an accepted configuration value yet. Email-token restoration has not been imported, rewritten or deployed by these commits.
+
+No merge into `main` or `dranik`, upstream publication, release or production configuration change has occurred. The goal stays active and subsequent increments will update the same issue and draft PR.
