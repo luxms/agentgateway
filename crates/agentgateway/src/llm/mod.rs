@@ -3607,43 +3607,37 @@ impl AIProvider {
 		let inspect_windows = match response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Disabled
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
-			| policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
-			| policy::StreamingResponseGuardPlan::VerifiedChatSsnMask => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
-		let verified_ssn = if matches!(
-			response_policies.streaming_prompt_guard,
-			policy::StreamingResponseGuardPlan::VerifiedChatSsnReject
-				| policy::StreamingResponseGuardPlan::VerifiedChatSsnMask
-		) {
-			let mask = response_policies.streaming_prompt_guard
-				== policy::StreamingResponseGuardPlan::VerifiedChatSsnMask;
-			let [guard] = response_policies.prompt_guard.as_slice() else {
-				return Err(AIError::UnsupportedConversion(strng::literal!(
-					"invalid admitted incremental SSN guard policy"
-				)));
+		let verified_builtin =
+			if let policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) =
+				response_policies.streaming_prompt_guard
+			{
+				let [guard] = response_policies.prompt_guard.as_slice() else {
+					return Err(AIError::UnsupportedConversion(strng::literal!(
+						"invalid admitted incremental built-in guard policy"
+					)));
+				};
+				if input_format != InputFormat::Completions
+					|| !streaming
+					|| guard.verified_builtin() != Some(capability)
+				{
+					return Err(AIError::UnsupportedConversion(strng::literal!(
+						"invalid admitted incremental built-in guard policy"
+					)));
+				}
+				Some((
+					capability,
+					guard.clone(),
+					guardrail_log.clone(),
+					req_snapshot.clone(),
+					resp.extensions().get::<LLMContext>().cloned().map(Arc::new),
+				))
+			} else {
+				None
 			};
-			if input_format != InputFormat::Completions
-				|| !streaming
-				|| !(if mask {
-					guard.is_streaming_ssn_mask()
-				} else {
-					guard.is_streaming_ssn_reject()
-				}) {
-				return Err(AIError::UnsupportedConversion(strng::literal!(
-					"invalid admitted incremental SSN guard policy"
-				)));
-			}
-			Some((
-				mask,
-				guard.clone(),
-				guardrail_log.clone(),
-				req_snapshot.clone(),
-				resp.extensions().get::<LLMContext>().cloned().map(Arc::new),
-			))
-		} else {
-			None
-		};
+
 		let evaluators = if inspect_windows
 			&& !response_policies.prompt_guard.is_empty()
 			&& !matches!(input_format, InputFormat::Detect(_))
@@ -3711,17 +3705,14 @@ impl AIProvider {
 			}
 		};
 
-		let mut resp = if let Some((mask, guard, guard_log, original, context)) = verified_ssn {
+		let mut resp = if let Some((capability, guard, guard_log, original, context)) = verified_builtin
+		{
 			translated.map(|body| {
 				body.transform_stream(|body| {
-					let constructor = if mask {
-						GuardedSseBody::verified_ssn_mask
-					} else {
-						GuardedSseBody::verified_ssn
-					};
-					constructor(
+					GuardedSseBody::verified_builtin(
 						body,
 						guard,
+						capability,
 						client.clone(),
 						guard_log,
 						original,

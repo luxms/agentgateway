@@ -1,4 +1,4 @@
-//! Ordered original-wire commitments for the single built-in SSN Reject/Mask capabilities.
+//! Ordered original-wire commitments for the single built-in SSN/SIN Reject/Mask capabilities.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -10,13 +10,13 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
+use super::streaming_finite::{FiniteCommitState, SEMANTIC_QUANTUM, StreamingBuiltin};
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
-use super::streaming_ssn::{SEMANTIC_QUANTUM, SsnCommitState};
 
 type Key = (u64, &'static str);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum VerifiedAction {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifiedAction {
 	Reject,
 	Mask,
 }
@@ -31,13 +31,24 @@ fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
 }
 
-#[derive(Default)]
 struct Channel {
-	text: SsnCommitState,
+	text: FiniteCommitState,
 	waiters: VecDeque<(u64, u64)>, // original field end, retained event id
 	finished: bool,
 	edits: VecDeque<Range<u64>>,
 	released: u64,
+}
+
+impl Channel {
+	fn new(detector: StreamingBuiltin) -> Self {
+		Self {
+			text: FiniteCommitState::new(detector),
+			waiters: VecDeque::new(),
+			finished: false,
+			edits: VecDeque::new(),
+			released: 0,
+		}
+	}
 }
 
 struct EventField {
@@ -78,6 +89,7 @@ struct ActiveEvent {
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
+	detector: StreamingBuiltin,
 	limit: usize,
 	wire_limit: usize,
 	last_wire_end: u64,
@@ -99,10 +111,11 @@ pub(super) struct CommittedChatInspection {
 }
 
 impl CommittedChatInspection {
-	pub(super) fn new(limit: usize, action: VerifiedAction) -> Self {
+	pub(super) fn new(limit: usize, detector: StreamingBuiltin, action: VerifiedAction) -> Self {
 		Self {
 			protocol: ChatEventState::new(Some(limit)),
 			action,
+			detector,
 			limit,
 			wire_limit: limit
 				.checked_mul(4)
@@ -202,7 +215,7 @@ impl CommittedChatInspection {
 						}
 						if self.action == VerifiedAction::Mask && !matches!(text.field, "content" | "refusal") {
 							return Err(error(
-								"incremental SSN masking does not support nonempty reasoning fields; use content and refusal",
+								"incremental finite builtin masking does not support nonempty reasoning fields; use content and refusal",
 							));
 						}
 						let key = (text.choice_index, text.field);
@@ -212,7 +225,7 @@ impl CommittedChatInspection {
 						if self.associations >= self.max_fields {
 							return Err(error("verified Chat field association limit exceeded"));
 						}
-						let channel = self.channels.entry(key).or_default();
+						let channel = self.channels.entry(key).or_insert_with(|| Channel::new(self.detector));
 						let end = channel
 							.text
 							.observed()
@@ -292,7 +305,7 @@ impl CommittedChatInspection {
 				size -= 1;
 			}
 			if size == 0 {
-				return Err(error("SSN candidate text budget exceeded"));
+				return Err(error("finite builtin candidate text budget exceeded"));
 			}
 			let channel = self
 				.channels
@@ -432,6 +445,7 @@ impl CommittedChatInspection {
 						&field.source,
 						&self.channels[&field.key].edits,
 						edit_positions.entry(field.key).or_default(),
+						self.detector.marker(),
 						self.limit.saturating_sub(projected_bytes),
 					)? {
 						projected_bytes += projected.len();
@@ -516,6 +530,7 @@ fn project_field(
 	source: &Range<u64>,
 	edits: &VecDeque<Range<u64>>,
 	edit_position: &mut usize,
+	marker: &'static str,
 	limit: usize,
 ) -> Result<Option<String>, crate::http::Error> {
 	let mut output = String::new();
@@ -545,7 +560,7 @@ fn project_field(
 			push(&mut output, part)?;
 		}
 		if source.start <= edit.start {
-			push(&mut output, "<SSN>")?;
+			push(&mut output, marker)?;
 		}
 		cursor = edit.end.min(source.end);
 		if edit.end <= source.end {

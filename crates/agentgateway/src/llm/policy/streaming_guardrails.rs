@@ -1,7 +1,7 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
 //! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
-//! and the explicitly selected single SSN Reject/Mask Chat capabilities.
+//! and the explicitly selected single SSN/SIN Reject/Mask Chat capabilities.
 //!
 //! Legacy **windowed guardrail evaluation**:
 //!
@@ -23,7 +23,7 @@
 //! or rejection. Context-dependent matches, artificial window boundaries, and
 //! independent channels need the staged repair in architecture/streaming-safeguards.md.
 //!
-//! The verified SSN engine instead advances real per-channel commitment frontiers,
+//! The verified finite built-in engine instead advances real per-channel commitment frontiers,
 //! withholding every original event that intersects unresolved text. It never falls
 //! back to windows. Mask additionally projects committed source edits, initially only
 //! for content/refusal; other Enabled combinations remain outside these guarantees.
@@ -44,8 +44,10 @@ use tokio_util::codec::Decoder;
 use tracing::warn;
 
 use super::streaming_chat::{self, ChatTextField};
-use super::streaming_committed_chat::{CommittedChatInspection, PreparedRelease, VerifiedAction};
-use super::{FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome};
+use super::streaming_committed_chat::{CommittedChatInspection, PreparedRelease};
+use super::{
+	FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinGuard,
+};
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
 use crate::proxy::httpproxy::PolicyClient;
@@ -611,11 +613,12 @@ impl GuardedSseBody {
 		)
 	}
 
-	/// Verified single built-in SSN Reject/messages plan, selected before provider dispatch.
+	/// Verified single finite built-in plan, selected before provider dispatch.
 	#[allow(clippy::too_many_arguments)]
-	pub fn verified_ssn(
+	pub fn verified_builtin(
 		inner: agent_http::RawBody,
 		guard: ResponseGuard,
+		capability: VerifiedBuiltinGuard,
 		client: PolicyClient,
 		guardrail_log: GuardrailLog,
 		original: Option<Arc<RequestSnapshot>>,
@@ -623,9 +626,10 @@ impl GuardedSseBody {
 		buffer_limit: usize,
 		logger: Option<crate::llm::AmendOnDrop>,
 	) -> agent_http::RawBody {
-		agent_http::RawBody::new(Self::configured_verified_ssn(
+		agent_http::RawBody::new(Self::configured_verified_builtin(
 			inner,
 			guard,
+			capability,
 			client,
 			guardrail_log,
 			original,
@@ -636,44 +640,24 @@ impl GuardedSseBody {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	fn configured_verified_ssn(
+	fn configured_verified_builtin(
 		inner: agent_http::RawBody,
 		guard: ResponseGuard,
+		capability: VerifiedBuiltinGuard,
 		client: PolicyClient,
 		guardrail_log: GuardrailLog,
 		original: Option<Arc<RequestSnapshot>>,
 		llm: Option<Arc<LLMContext>>,
 		buffer_limit: usize,
 		logger: Option<crate::llm::AmendOnDrop>,
-	) -> Self {
-		Self::configured_ssn(
-			inner,
-			guard,
-			client,
-			guardrail_log,
-			original,
-			llm,
-			buffer_limit,
-			logger,
-			VerifiedAction::Reject,
-		)
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn configured_ssn(
-		inner: agent_http::RawBody,
-		guard: ResponseGuard,
-		client: PolicyClient,
-		guardrail_log: GuardrailLog,
-		original: Option<Arc<RequestSnapshot>>,
-		llm: Option<Arc<LLMContext>>,
-		buffer_limit: usize,
-		logger: Option<crate::llm::AmendOnDrop>,
-		action: VerifiedAction,
 	) -> Self {
 		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
 		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
-			inspection: CommittedChatInspection::new(buffer_limit, action),
+			inspection: CommittedChatInspection::new(
+				buffer_limit,
+				capability.detector,
+				capability.action,
+			),
 			guard,
 			metric: StreamGuardMetric {
 				client,
@@ -684,54 +668,6 @@ impl GuardedSseBody {
 			llm,
 		}));
 		body
-	}
-
-	/// Verified single SSN Mask/messages plan. Only content/refusal may contain text.
-	#[allow(clippy::too_many_arguments)]
-	pub fn verified_ssn_mask(
-		inner: agent_http::RawBody,
-		guard: ResponseGuard,
-		client: PolicyClient,
-		guardrail_log: GuardrailLog,
-		original: Option<Arc<RequestSnapshot>>,
-		llm: Option<Arc<LLMContext>>,
-		buffer_limit: usize,
-		logger: Option<crate::llm::AmendOnDrop>,
-	) -> agent_http::RawBody {
-		agent_http::RawBody::new(Self::configured_verified_ssn_mask(
-			inner,
-			guard,
-			client,
-			guardrail_log,
-			original,
-			llm,
-			buffer_limit,
-			logger,
-		))
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn configured_verified_ssn_mask(
-		inner: agent_http::RawBody,
-		guard: ResponseGuard,
-		client: PolicyClient,
-		guardrail_log: GuardrailLog,
-		original: Option<Arc<RequestSnapshot>>,
-		llm: Option<Arc<LLMContext>>,
-		buffer_limit: usize,
-		logger: Option<crate::llm::AmendOnDrop>,
-	) -> Self {
-		Self::configured_ssn(
-			inner,
-			guard,
-			client,
-			guardrail_log,
-			original,
-			llm,
-			buffer_limit,
-			logger,
-			VerifiedAction::Mask,
-		)
 	}
 
 	fn with_options(
@@ -1257,6 +1193,9 @@ fn take_text_delta(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod sin_tests;
 
 #[cfg(test)]
 mod mask_tests;

@@ -641,28 +641,37 @@ fn streaming_response_guard_plan(
 	};
 	match guard.streaming {
 		Mode::Disabled => Ok(Plan::Disabled),
-		Mode::Enabled
+		Mode::Enabled => {
+			let masks = guard.response.iter().any(|guard| {
+				matches!(
+					&guard.kind,
+					llm::policy::ResponseGuardKind::Regex(rules)
+						if matches!(rules.action, llm::policy::Action::Mask)
+				)
+			});
+			if masks {
+				guard.validate().map_err(|reason| {
+					ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::new(reason)))
+				})?;
+				if !streaming && input_format != InputFormat::Realtime {
+					return Ok(Plan::Disabled);
+				}
+				if input_format != InputFormat::Completions {
+					return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+						strng::literal!(
+							"Incremental built-in masking supports streaming Chat Completions content and refusal only"
+						),
+					)));
+				}
+			}
 			if streaming
 				&& input_format == InputFormat::Completions
-				&& matches!(guard.response.as_slice(), [guard] if guard.is_streaming_ssn_reject()) =>
-		{
-			Ok(Plan::VerifiedChatSsnReject)
-		},
-		Mode::Enabled if guard.response.iter().any(|guard| matches!(&guard.kind,
-			llm::policy::ResponseGuardKind::Regex(rules) if matches!(rules.action, llm::policy::Action::Mask))) => {
-			guard.validate().map_err(|reason| ProxyError::AIRequest(
-				llm::AIError::UnsupportedConversion(strng::new(reason))))?;
-			if !streaming && input_format != InputFormat::Realtime {
-				return Ok(Plan::Disabled);
+				&& let Some(capability) = guard.verified_builtin()
+			{
+				return Ok(Plan::VerifiedChatBuiltin(capability));
 			}
-			if input_format != InputFormat::Completions {
-				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::literal!(
-					"Incremental SSN masking supports streaming Chat Completions content and refusal only"
-				))));
-			}
-			Ok(Plan::VerifiedChatSsnMask)
+			Ok(Plan::Windowed)
 		},
-		Mode::Enabled => Ok(Plan::Windowed),
 		Mode::Buffered if !streaming && input_format != InputFormat::Realtime => Ok(Plan::Disabled),
 		Mode::Buffered => {
 			if input_format != InputFormat::Completions {
@@ -4480,7 +4489,10 @@ mod tests {
 		};
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true),
-			Plan::VerifiedChatSsnReject
+			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+				detector: llm::policy::StreamingBuiltin::Ssn,
+				action: llm::policy::VerifiedAction::Reject
+			})
 		);
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, false),
@@ -4535,7 +4547,10 @@ mod tests {
 		};
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true).unwrap(),
-			Plan::VerifiedChatSsnMask
+			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+				detector: llm::policy::StreamingBuiltin::Ssn,
+				action: llm::policy::VerifiedAction::Mask
+			})
 		);
 		for format in [
 			llm::InputFormat::Completions,
@@ -4559,6 +4574,61 @@ mod tests {
 			select(&guard, llm::InputFormat::Responses, true).unwrap(),
 			Plan::Disabled
 		);
+	}
+
+	#[test]
+	fn sin_plan_selects_exact_detector_action_and_respects_client_protocol() {
+		use llm::policy::{
+			StreamingBuiltin, StreamingResponseGuardPlan as Plan, VerifiedAction, VerifiedBuiltinGuard,
+		};
+		for (action, expected) in [
+			("reject", VerifiedAction::Reject),
+			("mask", VerifiedAction::Mask),
+		] {
+			let mut guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":action,"rules":[{"builtin":"caSin"}]}}]})).unwrap();
+			let select = |guard: &PromptGuard, format, streaming| {
+				super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+			};
+			assert_eq!(
+				select(&guard, llm::InputFormat::Completions, true).unwrap(),
+				Plan::VerifiedChatBuiltin(VerifiedBuiltinGuard {
+					detector: StreamingBuiltin::CaSin,
+					action: expected
+				})
+			);
+			for format in [
+				llm::InputFormat::Responses,
+				llm::InputFormat::Messages,
+				llm::InputFormat::GenerateContent,
+				llm::InputFormat::Detect(None),
+				llm::InputFormat::Realtime,
+			] {
+				let result = select(&guard, format, true);
+				if action == "mask" {
+					assert!(result.is_err());
+				} else {
+					assert_eq!(result.unwrap(), Plan::Windowed);
+				}
+			}
+			assert_eq!(
+				select(&guard, llm::InputFormat::Completions, false).unwrap(),
+				if action == "mask" {
+					Plan::Disabled
+				} else {
+					Plan::Windowed
+				}
+			);
+			guard.streaming = PromptGuardStreamingMode::Disabled;
+			assert_eq!(
+				select(&guard, llm::InputFormat::Completions, true).unwrap(),
+				Plan::Disabled
+			);
+			guard.streaming = PromptGuardStreamingMode::Buffered;
+			assert!(
+				select(&guard, llm::InputFormat::Completions, true).is_err(),
+				"Buffered still requires its explicit deadline"
+			);
+		}
 	}
 
 	#[test]

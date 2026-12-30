@@ -5,7 +5,9 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::llm::policy::{ResponseGuardKind, buffered_chat};
+use crate::llm::policy::{
+	ResponseGuardKind, StreamingBuiltin, VerifiedAction, VerifiedBuiltinGuard, buffered_chat,
+};
 use crate::telemetry::metrics::GuardrailLabels;
 
 fn guard() -> ResponseGuard {
@@ -31,9 +33,13 @@ fn input(chunks: Vec<Bytes>) -> agent_http::RawBody {
 	))
 }
 fn wrap(chunks: Vec<Bytes>, client: &PolicyClient, limit: usize) -> agent_http::RawBody {
-	GuardedSseBody::verified_ssn_mask(
+	GuardedSseBody::verified_builtin(
 		input(chunks),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Mask,
+		},
 		client.clone(),
 		GuardrailLog::default(),
 		None,
@@ -322,9 +328,13 @@ async fn long_mask_stream_retires_edits_with_bounded_working_state_and_one_verdi
 		let before = checks(&client, GuardrailAction::Mask);
 		let log = GuardrailLog::default();
 		let stats = Arc::new(Mutex::new(RetentionStats::default()));
-		let mut body = GuardedSseBody::configured_verified_ssn_mask(
+		let mut body = GuardedSseBody::configured_verified_builtin(
 			input(input_chunks),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -369,9 +379,13 @@ async fn rewritten_json_budget_failure_never_replays_original_or_records_mask() 
 		wire.len() < 512,
 		"original wire fits; normalized changed JSON must be the failing resource"
 	);
-	let mut body = GuardedSseBody::verified_ssn_mask(
+	let mut body = GuardedSseBody::verified_builtin(
 		input(vec![wire]),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Mask,
+		},
 		client.clone(),
 		log.clone(),
 		None,
@@ -408,9 +422,13 @@ async fn successful_no_match_empty_stream_and_late_error_record_truthful_actions
 	] {
 		let log = GuardrailLog::default();
 		let wire = Bytes::from(chunks.concat());
-		let body = GuardedSseBody::verified_ssn_mask(
+		let body = GuardedSseBody::verified_builtin(
 			input(chunks),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -432,9 +450,13 @@ async fn successful_no_match_empty_stream_and_late_error_record_truthful_actions
 		delta(0, "reasoning", "late unsupported thinking"),
 		done(),
 	];
-	let mut body = GuardedSseBody::verified_ssn_mask(
+	let mut body = GuardedSseBody::verified_builtin(
 		input(chunks),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Mask,
+		},
 		client.clone(),
 		log.clone(),
 		None,
@@ -505,9 +527,13 @@ async fn mask_cancellation_preserves_only_already_released_verdict_and_drops_own
 			chunks: chunks.into(),
 			dropped: dropped.clone(),
 		});
-		let mut body = GuardedSseBody::verified_ssn_mask(
+		let mut body = GuardedSseBody::verified_builtin(
 			upstream,
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -564,9 +590,13 @@ async fn masked_head_of_line_backlog_drains_multiple_batches_before_trailers() {
 		let upstream = agent_http::RawBody::new(http_body_util::StreamBody::new(
 			futures_util::stream::iter(frames),
 		));
-		let mut body = GuardedSseBody::verified_ssn_mask(
+		let mut body = GuardedSseBody::verified_builtin(
 			upstream,
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			GuardrailLog::default(),
 			None,
@@ -632,9 +662,13 @@ async fn masked_prefix_survives_terminal_failure_without_releasing_done_or_origi
 		let upstream = agent_http::RawBody::new(http_body_util::StreamBody::new(
 			futures_util::stream::iter(frames),
 		));
-		let mut body = GuardedSseBody::verified_ssn_mask(
+		let mut body = GuardedSseBody::verified_builtin(
 			upstream,
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -697,9 +731,13 @@ async fn giant_mask_event_yields_during_semantic_work_and_replays_only_complete_
 		.concat(),
 	);
 	let expected = oracle(wire.clone()).await;
-	let mut body = GuardedSseBody::configured_verified_ssn_mask(
+	let mut body = GuardedSseBody::configured_verified_builtin(
 		input(vec![wire]),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Mask,
+		},
 		client.clone(),
 		GuardrailLog::default(),
 		None,
@@ -770,9 +808,13 @@ async fn rewritten_json_limit_is_exact_and_failure_has_no_partial_output() {
 	for limit in [serialized.len() - 1, serialized.len()] {
 		let client = crate::test_helpers::policy_client();
 		let log = GuardrailLog::default();
-		let mut body = GuardedSseBody::verified_ssn_mask(
+		let mut body = GuardedSseBody::verified_builtin(
 			input(vec![wire.clone()]),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Mask,
+			},
 			client.clone(),
 			log.clone(),
 			None,

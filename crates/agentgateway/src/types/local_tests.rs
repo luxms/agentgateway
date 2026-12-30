@@ -197,6 +197,40 @@ fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion
 	}
 }
 
+#[test]
+fn sin_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
+	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+	let sin = parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":"caSin"}]}}]}));
+	for (shared, model) in [(mode.clone(), sin.clone()), (sin.clone(), mode)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			merged.verified_builtin().unwrap().detector,
+			llm::policy::StreamingBuiltin::CaSin
+		);
+	}
+	let ssn = parse(
+		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}),
+	);
+	for (shared, model) in [(sin.clone(), ssn.clone()), (ssn.clone(), sin.clone())] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+	}
+	let mut buffered = sin;
+	buffered.streaming = llm::policy::PromptGuardStreamingMode::Buffered;
+	for (shared, model) in [(buffered.clone(), ssn.clone()), (ssn, buffered)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			merged.streaming,
+			llm::policy::PromptGuardStreamingMode::Buffered
+		);
+		assert_eq!(merged.response.len(), 2);
+	}
+}
+
 const TEST_OIDC_JWKS: &str = r#"{"keys":[{"use":"sig","kty":"EC","kid":"kid-1","crv":"P-256","alg":"ES256","x":"WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk","y":"xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"}]}"#;
 
 struct ClearTracingEnv {

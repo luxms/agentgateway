@@ -6,7 +6,9 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::llm::policy::{ResponseGuardKind, buffered_chat};
+use crate::llm::policy::{
+	ResponseGuardKind, StreamingBuiltin, VerifiedAction, VerifiedBuiltinGuard, buffered_chat,
+};
 use crate::telemetry::metrics::GuardrailLabels;
 
 fn guard() -> ResponseGuard {
@@ -26,9 +28,13 @@ fn input(chunks: Vec<Bytes>) -> agent_http::RawBody {
 	))
 }
 fn wrap(chunks: Vec<Bytes>, client: &PolicyClient, limit: usize) -> agent_http::RawBody {
-	GuardedSseBody::verified_ssn(
+	GuardedSseBody::verified_builtin(
 		input(chunks),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Reject,
+		},
 		client.clone(),
 		GuardrailLog::default(),
 		None,
@@ -208,9 +214,13 @@ async fn long_safe_stream_retires_events_and_keeps_working_buffers_bounded() {
 	assert!(wire.len() > 100 * limit);
 	for input_chunks in [vec![wire.clone()], chunks] {
 		let stats = Arc::new(Mutex::new(RetentionStats::default()));
-		let mut body = GuardedSseBody::configured_verified_ssn(
+		let mut body = GuardedSseBody::configured_verified_builtin(
 			input(input_chunks),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Reject,
+			},
 			client.clone(),
 			GuardrailLog::default(),
 			None,
@@ -254,9 +264,13 @@ async fn long_safe_stream_retires_events_and_keeps_working_buffers_bounded() {
 			Ok(Frame::trailers(trailers.clone())),
 		]),
 	));
-	let body = GuardedSseBody::verified_ssn(
+	let body = GuardedSseBody::verified_builtin(
 		source,
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Reject,
+		},
 		client.clone(),
 		GuardrailLog::default(),
 		None,
@@ -322,9 +336,13 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 		),
 	] {
 		let log = GuardrailLog::default();
-		let body = GuardedSseBody::verified_ssn(
+		let body = GuardedSseBody::verified_builtin(
 			input(vec![wire.clone()]),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Reject,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -340,9 +358,13 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 		Err(std::io::Error::other("upstream failed")),
 	]));
 	let log = GuardrailLog::default();
-	let mut body = GuardedSseBody::verified_ssn(
+	let mut body = GuardedSseBody::verified_builtin(
 		failing,
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Reject,
+		},
 		client.clone(),
 		log.clone(),
 		None,
@@ -376,9 +398,13 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 			]
 			.concat(),
 		);
-		let body = GuardedSseBody::verified_ssn(
+		let body = GuardedSseBody::verified_builtin(
 			input(vec![wire]),
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Reject,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -441,9 +467,13 @@ async fn cancellation_drops_pending_candidate_owner_without_a_guard_verdict() {
 		first: Some(event(0, "content", "123-45-", false)),
 		dropped: dropped.clone(),
 	});
-	let mut body = GuardedSseBody::verified_ssn(
+	let mut body = GuardedSseBody::verified_builtin(
 		upstream,
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Reject,
+		},
 		client.clone(),
 		log.clone(),
 		None,
@@ -486,9 +516,13 @@ async fn trailers_follow_completed_wire_and_cannot_finish_an_unresolved_choice()
 				Ok(Frame::trailers(trailers.clone())),
 			]),
 		));
-		let mut body = GuardedSseBody::verified_ssn(
+		let mut body = GuardedSseBody::verified_builtin(
 			upstream,
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Reject,
+			},
 			client.clone(),
 			GuardrailLog::default(),
 			None,
@@ -541,9 +575,13 @@ async fn terminal_marker_waits_for_validated_eof_even_after_safe_prefix_release(
 		let upstream = agent_http::RawBody::new(http_body_util::StreamBody::new(
 			futures_util::stream::iter(frames),
 		));
-		let mut body = GuardedSseBody::verified_ssn(
+		let mut body = GuardedSseBody::verified_builtin(
 			upstream,
 			guard(),
+			VerifiedBuiltinGuard {
+				detector: StreamingBuiltin::Ssn,
+				action: VerifiedAction::Reject,
+			},
 			client.clone(),
 			log.clone(),
 			None,
@@ -610,9 +648,13 @@ async fn giant_active_event_yields_and_resumes_semantic_work_without_partial_rel
 		]
 		.concat(),
 	);
-	let mut body = GuardedSseBody::configured_verified_ssn(
+	let mut body = GuardedSseBody::configured_verified_builtin(
 		input(vec![wire.clone()]),
 		guard(),
+		VerifiedBuiltinGuard {
+			detector: StreamingBuiltin::Ssn,
+			action: VerifiedAction::Reject,
+		},
 		client.clone(),
 		GuardrailLog::default(),
 		None,

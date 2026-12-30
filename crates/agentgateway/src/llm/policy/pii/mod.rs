@@ -2,6 +2,7 @@
 
 use once_cell::sync::Lazy;
 
+use super::streaming_finite::StreamingBuiltin;
 use crate::llm::policy::pii::email_recognizer::EmailRecognizer;
 use crate::llm::policy::pii::phone_recognizer::PhoneRecognizer;
 pub(super) use crate::llm::policy::pii::recognizer::Recognizer;
@@ -28,21 +29,33 @@ pub static CC: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 pub static SSN: Lazy<us_ssn_recognizer::UsSsnRecognizer> =
 	Lazy::new(us_ssn_recognizer::UsSsnRecognizer::new);
 
-pub(super) fn ssn_has_final_match(text: &str, start: usize, terminal: bool) -> bool {
-	SSN.has_final_match_from(text, start, terminal)
+pub(super) fn finite_has_final_match(
+	detector: StreamingBuiltin,
+	text: &str,
+	start: usize,
+	terminal: bool,
+) -> bool {
+	match detector {
+		StreamingBuiltin::Ssn => SSN.has_final_match_from(text, start, terminal),
+		StreamingBuiltin::CaSin => CA_SIN.has_final_match_from(text, start, terminal),
+	}
 }
 
-pub(super) fn ssn_final_spans(
+pub(super) fn finite_final_spans(
+	detector: StreamingBuiltin,
 	text: &str,
 	start: usize,
 	terminal: bool,
 	limit: usize,
 ) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
-	SSN.final_spans_from(text, start, terminal, limit)
+	match detector {
+		StreamingBuiltin::Ssn => SSN.final_spans_from(text, start, terminal, limit),
+		StreamingBuiltin::CaSin => CA_SIN.final_spans_from(text, start, terminal, limit),
+	}
 }
 
-pub static CA_SIN: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
-	Lazy::new(|| Box::new(ca_sin_recognizer::CaSinRecognizer::new()));
+pub static CA_SIN: Lazy<ca_sin_recognizer::CaSinRecognizer> =
+	Lazy::new(ca_sin_recognizer::CaSinRecognizer::new);
 
 pub fn recognizer(r: &dyn Recognizer, text: &str) -> Vec<recognizer_result::RecognizerResult> {
 	r.recognize(text)

@@ -92,10 +92,12 @@ mod moderation;
 mod pii;
 mod streaming_chat;
 mod streaming_committed_chat;
+mod streaming_finite;
 pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_replay;
-mod streaming_ssn;
+pub(crate) use streaming_committed_chat::VerifiedAction;
+pub(crate) use streaming_finite::StreamingBuiltin;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -333,6 +335,13 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
+	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
+		match self.response.as_slice() {
+			[guard] => guard.verified_builtin(),
+			_ => None,
+		}
+	}
+
 	pub(crate) fn validate_fragment(&self) -> Result<(), String> {
 		for guard in &self.request {
 			guard.validate_scope()?;
@@ -360,10 +369,15 @@ impl PromptGuard {
 			}
 			if self.streaming.is_enabled()
 				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
-				&& !matches!(self.response.as_slice(), [guard] if guard.is_streaming_ssn_mask())
-			{
+				&& !matches!(
+					self.verified_builtin(),
+					Some(VerifiedBuiltinGuard {
+						action: VerifiedAction::Mask,
+						..
+					})
+				) {
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN or Canadian SIN Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -413,16 +427,21 @@ impl PromptGuardStreamingMode {
 	}
 }
 
+/// An admitted finite built-in capability. Construction stays inside policy validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedBuiltinGuard {
+	pub(crate) detector: StreamingBuiltin,
+	pub(crate) action: VerifiedAction,
+}
+
 /// A request-specific plan, admitted before the provider is called.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingResponseGuardPlan {
 	#[default]
 	Disabled,
 	Windowed,
-	/// One local SSN reject rule over Chat message fields, using committed text frontiers.
-	VerifiedChatSsnReject,
-	/// One local SSN mask rule over Chat content/refusal, using original-source edits.
-	VerifiedChatSsnMask,
+	/// One reviewed finite built-in rule using committed text frontiers and source edits.
+	VerifiedChatBuiltin(VerifiedBuiltinGuard),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
@@ -2078,7 +2097,7 @@ impl Policy {
 						Builtin::CreditCard => &**pii::CC,
 						Builtin::PhoneNumber => &**pii::PHONE,
 						Builtin::Email => &**pii::EMAIL,
-						Builtin::CaSin => &**pii::CA_SIN,
+						Builtin::CaSin => &*pii::CA_SIN,
 					};
 					let results = pii::recognizer(rec, working.as_deref().unwrap_or(original_content));
 					if results.is_empty() {
@@ -2962,8 +2981,8 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
-	/// Incremental SSN cells have one rule and no ordered mutations to compose.
-	fn streaming_ssn_action(&self) -> Option<&Action> {
+	/// Exact single-rule capabilities only; arbitrary regexes and mixed pipelines stay outside.
+	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
 		if self.scope.is_empty()
 			|| self
 				.scope
@@ -2972,27 +2991,23 @@ impl ResponseGuard {
 		{
 			return None;
 		}
-		match &self.kind {
-			ResponseGuardKind::Regex(RegexRules { action, rules })
-				if matches!(
-					rules.as_slice(),
-					[RegexRule::Builtin {
-						builtin: Builtin::Ssn
-					}]
-				) =>
-			{
-				Some(action)
-			},
-			_ => None,
-		}
-	}
-
-	pub(crate) fn is_streaming_ssn_reject(&self) -> bool {
-		matches!(self.streaming_ssn_action(), Some(Action::Reject))
-	}
-
-	pub(crate) fn is_streaming_ssn_mask(&self) -> bool {
-		matches!(self.streaming_ssn_action(), Some(Action::Mask))
+		let ResponseGuardKind::Regex(RegexRules { action, rules }) = &self.kind else {
+			return None;
+		};
+		let [RegexRule::Builtin { builtin }] = rules.as_slice() else {
+			return None;
+		};
+		let detector = match builtin {
+			Builtin::Ssn => StreamingBuiltin::Ssn,
+			Builtin::CaSin => StreamingBuiltin::CaSin,
+			_ => return None,
+		};
+		let action = match action {
+			Action::Reject => VerifiedAction::Reject,
+			Action::Mask => VerifiedAction::Mask,
+			Action::Audit => return None,
+		};
+		Some(VerifiedBuiltinGuard { detector, action })
 	}
 
 	/// Webhooks always inspect messages; other guards walk scoped response text.

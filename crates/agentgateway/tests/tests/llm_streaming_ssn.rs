@@ -3,14 +3,14 @@ use futures_util::StreamExt as _;
 
 use crate::common::prelude::*;
 
-fn event(text: &str, finish: bool) -> bytes::Bytes {
+pub(super) fn event(text: &str, finish: bool) -> bytes::Bytes {
 	bytes::Bytes::from(format!(
 		"data: {}\n\n",
 		json!({"id":"chat-ssn","model":"test-model","object":"chat.completion.chunk","created":1,
 		"choices":[{"index":0,"delta":{"content":text},"finish_reason":if finish {json!("stop")} else {Value::Null}}]})
 	))
 }
-fn request() -> Body {
+pub(super) fn request() -> Body {
 	Body::from(
 		serde_json::to_vec(
 			&json!({"model":"test-model","stream":true,"messages":[{"role":"user","content":"test"}]}),
@@ -18,7 +18,7 @@ fn request() -> Body {
 		.unwrap(),
 	)
 }
-async fn provider(
+pub(super) async fn provider(
 	before: Vec<bytes::Bytes>,
 	after: bytes::Bytes,
 ) -> (
@@ -67,6 +67,14 @@ async fn gateway(addr: std::net::SocketAddr) -> (TestBind, MemoryClient) {
 }
 
 async fn gateway_action(addr: std::net::SocketAddr, action: &str) -> (TestBind, MemoryClient) {
+	gateway_builtin(addr, action, "ssn").await
+}
+
+pub(super) async fn gateway_builtin(
+	addr: std::net::SocketAddr,
+	action: &str,
+	builtin: &str,
+) -> (TestBind, MemoryClient) {
 	let mut bind = setup_proxy_test("{}")
 		.unwrap()
 		.with_bind(simple_bind())
@@ -79,7 +87,7 @@ async fn gateway_action(addr: std::net::SocketAddr, action: &str) -> (TestBind, 
 	bind
 		.attach_route_policy(
 			json!({"ai":{"routes":{"/v1/chat/completions":"completions"},"promptGuard":{
-				"streaming":"Enabled","response":[{"regex":{"action":action,"rules":[{"builtin":"ssn"}]},
+				"streaming":"Enabled","response":[{"regex":{"action":action,"rules":[{"builtin":builtin}]},
 					"rejection":{"status":451,"bodyExpression":"'classified by ' + guardrails[0].guard"}}]
 			}}}),
 		)
@@ -181,7 +189,7 @@ async fn verified_ssn_holds_candidate_prefix_and_renders_configured_cel_rejectio
 	}
 }
 
-fn collected_content(wire: &[u8]) -> String {
+pub(super) fn collected_content(wire: &[u8]) -> String {
 	let mut result = String::new();
 	for payload in std::str::from_utf8(wire)
 		.unwrap()

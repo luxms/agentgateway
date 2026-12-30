@@ -6,6 +6,22 @@ pub struct CaSinRecognizer {
 }
 
 impl CaSinRecognizer {
+	pub(super) fn has_final_match_from(&self, text: &str, start: usize, terminal: bool) -> bool {
+		self.recognizer.has_final_match_from(text, start, terminal)
+	}
+
+	pub(super) fn final_spans_from(
+		&self,
+		text: &str,
+		start: usize,
+		terminal: bool,
+		limit: usize,
+	) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
+		self
+			.recognizer
+			.final_spans_from(text, start, terminal, limit)
+	}
+
 	pub fn new() -> Self {
 		let mut recognizer = PatternRecognizer::new(
 			"CA_SIN",

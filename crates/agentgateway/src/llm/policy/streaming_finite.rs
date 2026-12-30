@@ -1,14 +1,35 @@
-//! Finite commitment frontier for the existing SSN recognizer, not arbitrary regexes.
+//! Finite commitment frontier for the reviewed SSN and Canadian SIN recognizers, not arbitrary regexes.
 
 use std::ops::Range;
 
 use super::pii;
 
 pub(super) const SEMANTIC_QUANTUM: usize = 4096;
-const MAX_MATCH_BYTES: usize = 11;
+/// The closed set whose ASCII width and Unicode boundary behavior have been reviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamingBuiltin {
+	Ssn,
+	CaSin,
+}
 
-#[derive(Default)]
-pub(super) struct SsnCommitState {
+impl StreamingBuiltin {
+	pub(super) fn marker(self) -> &'static str {
+		match self {
+			Self::Ssn => "<SSN>",
+			Self::CaSin => "<CA_SIN>",
+		}
+	}
+
+	fn reviewed_max_bytes(self) -> usize {
+		// Both original recognizers use only ASCII digit bodies and separators.
+		match self {
+			Self::Ssn | Self::CaSin => 11,
+		}
+	}
+}
+
+pub(super) struct FiniteCommitState {
+	detector: StreamingBuiltin,
 	// `tail` starts at committed; `previous` is the actual scalar immediately before it.
 	tail: String,
 	previous: Option<char>,
@@ -16,7 +37,16 @@ pub(super) struct SsnCommitState {
 	committed: u64,
 }
 
-impl SsnCommitState {
+impl FiniteCommitState {
+	pub(super) fn new(detector: StreamingBuiltin) -> Self {
+		Self {
+			detector,
+			tail: String::new(),
+			previous: None,
+			observed: 0,
+			committed: 0,
+		}
+	}
 	pub(super) fn observed(&self) -> u64 {
 		self.observed
 	}
@@ -43,13 +73,18 @@ impl SsnCommitState {
 				.observed
 				.checked_add(part.len() as u64)
 				.ok_or_else(|| {
-					crate::http::Error::new(std::io::Error::other("SSN stream text offset overflow"))
+					crate::http::Error::new(std::io::Error::other(
+						"finite builtin stream text offset overflow",
+					))
 				})?;
-			if pii::ssn_has_final_match(&context, start, false) {
+			if pii::finite_has_final_match(self.detector, &context, start, false) {
 				return Ok(true);
 			}
 			// Any future match beginning strictly before N-11 already has its right boundary.
-			let mut keep = context.len().saturating_sub(MAX_MATCH_BYTES).max(start);
+			let mut keep = context
+				.len()
+				.saturating_sub(self.detector.reviewed_max_bytes())
+				.max(start);
 			while !context.is_char_boundary(keep) {
 				keep -= 1;
 			}
@@ -63,7 +98,7 @@ impl SsnCommitState {
 			.retained_len()
 			.checked_add(part.len())
 			.filter(|size| *size <= limit)
-			.ok_or_else(|| failure("SSN candidate text budget exceeded"))?;
+			.ok_or_else(|| failure("finite builtin candidate text budget exceeded"))?;
 		let mut context = String::with_capacity(size);
 		if let Some(previous) = self.previous {
 			context.push(previous);
@@ -98,7 +133,7 @@ impl SsnCommitState {
 				size -= 1;
 			}
 			if size == 0 {
-				return Err(failure("SSN candidate text budget exceeded"));
+				return Err(failure("finite builtin candidate text budget exceeded"));
 			}
 			let (part, rest) = text.split_at(size);
 			edits.extend(self.mask_step(
@@ -132,12 +167,16 @@ impl SsnCommitState {
 		self.observed = self
 			.observed
 			.checked_add(part.len() as u64)
-			.ok_or_else(|| failure("SSN stream text offset overflow"))?;
-		let spans = pii::ssn_final_spans(&context, start, terminal, max_edits).map_err(failure)?;
+			.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
+		let spans = pii::finite_final_spans(self.detector, &context, start, terminal, max_edits)
+			.map_err(failure)?;
 		let mut keep = if terminal {
 			context.len()
 		} else {
-			context.len().saturating_sub(MAX_MATCH_BYTES).max(start)
+			context
+				.len()
+				.saturating_sub(self.detector.reviewed_max_bytes())
+				.max(start)
 		};
 		while !context.is_char_boundary(keep) {
 			keep -= 1;
@@ -168,7 +207,7 @@ impl SsnCommitState {
 		}
 		let start = context.len();
 		context.push_str(&self.tail);
-		if pii::ssn_has_final_match(&context, start, true) {
+		if pii::finite_has_final_match(self.detector, &context, start, true) {
 			return true;
 		}
 		self.tail.clear();
@@ -183,4 +222,7 @@ fn failure(reason: &'static str) -> crate::http::Error {
 }
 
 #[cfg(test)]
-mod tests;
+mod ssn_tests;
+
+#[cfg(test)]
+mod sin_tests;
