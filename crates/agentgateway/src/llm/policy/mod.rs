@@ -332,7 +332,7 @@ impl PromptGuard {
 			guard.kind.validate()?;
 			guard.rejection.validate()?;
 		}
-		for guard in &self.response {
+		for (index, guard) in self.response.iter().enumerate() {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
 			guard.rejection.validate()?;
@@ -343,6 +343,13 @@ impl PromptGuard {
 					.any(|scope| *scope != ContentScope::Messages)
 			{
 				return Err("streaming response guards only support the messages scope".into());
+			}
+			if self.streaming.is_enabled()
+				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
+			{
+				return Err(format!(
+					"response[{index}].regex.action: streaming response guards do not support masking; use reject or audit; setting streaming to Disabled turns off streamed-response inspection"
+				));
 			}
 		}
 		Ok(())
@@ -2097,7 +2104,7 @@ impl Policy {
 		guardrail_log: Option<&GuardrailLog>,
 		streaming: bool,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
-		let (outcome, detail) = match Self::evaluate_single_response_guard(
+		let (outcome, mut detail) = match Self::evaluate_single_response_guard(
 			guard,
 			resp,
 			http_headers,
@@ -2113,10 +2120,22 @@ impl Policy {
 			result => result?,
 		};
 
-		if streaming && matches!(outcome, GuardrailOutcome::Masked(_)) {
-			// Streaming cannot apply masking; do not report this as a passed check.
-			return Ok((GuardrailAction::Allow, None));
-		}
+		// A successful mask verdict requires rewriting the wire content. Until streamed
+		// mutations are supported, reject instead of releasing the original content.
+		let outcome = if streaming && matches!(outcome, GuardrailOutcome::Masked(_)) {
+			let reason = "streaming_mask_unsupported: cannot apply the guard's mask to streamed content";
+			detail
+				.get_or_insert_with(GuardDetail::default)
+				.action_reason = Some(reason.into());
+			tracing::warn!(
+				guard = guard.kind.name(),
+				reason,
+				"rejecting unsupported streaming mask"
+			);
+			GuardrailOutcome::Rejected(guard.rejection.as_response())
+		} else {
+			outcome
+		};
 
 		let (action, rejected) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
 		let rejection = rejected.map(|rejected| {

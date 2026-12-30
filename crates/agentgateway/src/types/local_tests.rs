@@ -17,7 +17,7 @@ use crate::*;
 #[test]
 fn merged_prompt_guards_validate_streaming_scopes() {
 	let streaming: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
-		"streaming": "Enabled", "response": [{"regex": {"rules": []}}]
+		"streaming": "Enabled", "response": [{"regex": {"action": "reject", "rules": []}}]
 	}))
 	.unwrap();
 	let tools: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
@@ -30,6 +30,28 @@ fn merged_prompt_guards_validate_streaming_scopes() {
 			err
 				.to_string()
 				.contains("streaming response guards only support the messages scope")
+		);
+	}
+}
+
+#[test]
+fn merged_prompt_guards_reject_streaming_masks() {
+	let streaming: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"streaming": "Enabled"
+	}))
+	.unwrap();
+	let mask: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"response": [{"regex": {"rules": [{"builtin": "email"}]}}]
+	}))
+	.unwrap();
+	// Each fragment is valid alone; combining their inherited mode/rules is not.
+	streaming.validate().unwrap();
+	mask.validate().unwrap();
+	for (shared, model) in [(streaming.clone(), mask.clone()), (mask, streaming)] {
+		let error = super::merge_prompt_guards(Some(shared), Some(model)).unwrap_err();
+		assert!(
+			error.to_string().contains("response[0].regex.action"),
+			"{error}"
 		);
 	}
 }

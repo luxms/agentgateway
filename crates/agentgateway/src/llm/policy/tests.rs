@@ -4019,7 +4019,7 @@ fn streaming_response_scope_validation() {
 		let config = serde_json::json!({
 			"streaming": "Enabled",
 			"request": [{"regex": {"rules": []}, "scope": ["toolInput", "toolOutput"]}],
-			"response": [{"regex": {"rules": []}, "scope": ["messages", scope]}]
+			"response": [{"regex": {"action": "reject", "rules": []}, "scope": ["messages", scope]}]
 		});
 		let result = serde_json::from_value::<PromptGuard>(config.clone())
 			.unwrap()
@@ -5280,4 +5280,155 @@ mod rejection_body_expression {
 		assert_eq!(status, StatusCode::FORBIDDEN);
 		assert_eq!(body, default_body());
 	}
+}
+
+#[test]
+fn streaming_response_mask_validation() {
+	for streaming in ["Enabled", "Disabled"] {
+		for action in [None, Some("mask"), Some("reject"), Some("audit")] {
+			let mut regex = serde_json::json!({"rules": [{"builtin": "email"}]});
+			if let Some(action) = action {
+				regex["action"] = action.into();
+			}
+			let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": streaming,
+				"request": [{"regex": {"action": "mask", "rules": [{"builtin": "email"}]}}],
+				"response": [{"regex": regex}],
+			}))
+			.unwrap();
+			let result = guard.validate();
+			if streaming == "Enabled" && matches!(action, None | Some("mask")) {
+				let error = result.unwrap_err();
+				assert!(error.contains("response[0].regex.action"), "{error}");
+				assert!(error.contains("do not support masking"), "{error}");
+			} else {
+				result.unwrap();
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn streaming_mask_verdict_rejects_and_records_rejection() {
+	use crate::llm::policy::streaming_guardrails::make_evaluator;
+
+	// Exercise the runtime fallback directly, including callers which did not run
+	// configuration validation. Remote guards can also return a mask dynamically.
+	let guard: ResponseGuard = serde_json::from_value(serde_json::json!({
+		"regex": {"action": "mask", "rules": [{"pattern": "SECRET"}]},
+	}))
+	.unwrap();
+	let client = crate::test_helpers::policy_client();
+	let log = GuardrailLog::default();
+	let mut evaluator = make_evaluator(
+		&guard,
+		client.clone(),
+		HeaderMap::new(),
+		None,
+		None,
+		log.clone(),
+	);
+	assert!(evaluator.evaluate("clean content").await.unwrap().is_none());
+	assert!(matches!(
+		evaluator.evaluate("contains SECRET").await.unwrap(),
+		Some(StreamingGuardrailOutcome::Blocked(_))
+	));
+	drop(evaluator);
+	let entries = log.take().unwrap();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].action, GuardrailAction::Reject);
+	assert!(
+		entries[0]
+			.detail
+			.action_reason
+			.as_deref()
+			.unwrap()
+			.starts_with("streaming_mask_unsupported:")
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Reject),
+		1
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Allow),
+		0
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Mask),
+		0
+	);
+}
+
+#[tokio::test]
+async fn streaming_webhook_mask_does_not_fail_open() {
+	use wiremock::matchers::{method, path};
+	use wiremock::{Mock, MockServer, ResponseTemplate};
+
+	use crate::llm::policy::streaming_guardrails::make_evaluator;
+	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies, Target};
+
+	let server = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/response"))
+		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+			"action": {"body": {"choices": [{"message": {"role": "assistant", "content": "<masked>"}}]}, "reason": "mask requested"}
+		})))
+		.expect(1)
+		.mount(&server)
+		.await;
+	let guard = ResponseGuard {
+		rejection: Default::default(),
+		scope: default_response_scope(),
+		kind: ResponseGuardKind::Webhook(Webhook {
+			target: SimpleBackendReferenceWithPolicies {
+				target: Arc::new(SimpleBackendReference::InlineBackend(Target::Address(
+					*server.address(),
+				))),
+				policies: vec![],
+			}
+			.into(),
+			headers: Default::default(),
+			forward_header_matches: vec![],
+			failure_mode: FailureMode::FailOpen,
+			action: RejectAuditAction::Reject,
+		}),
+	};
+	let client = crate::test_helpers::policy_client();
+	let log = GuardrailLog::default();
+	let mut evaluator = make_evaluator(
+		&guard,
+		client.clone(),
+		HeaderMap::new(),
+		None,
+		None,
+		log.clone(),
+	);
+	assert!(matches!(
+		evaluator.evaluate("SECRET").await.unwrap(),
+		Some(StreamingGuardrailOutcome::Blocked(_))
+	));
+	drop(evaluator);
+	let entries = log.take().unwrap();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].action, GuardrailAction::Reject);
+	assert!(
+		entries[0]
+			.detail
+			.action_reason
+			.as_deref()
+			.unwrap()
+			.starts_with("streaming_mask_unsupported:")
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Reject),
+		1
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::FailOpen),
+		0
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Allow),
+		0
+	);
 }
