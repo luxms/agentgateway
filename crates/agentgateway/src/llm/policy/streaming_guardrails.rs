@@ -1207,26 +1207,58 @@ mod tests {
 
 	#[tokio::test]
 	async fn event_limit_is_enforced_at_every_transport_split() {
+		let json = r#"{"choices":[{"delta":{"content":"private"}}]}"#;
 		for newline in ["\n", "\r\n"] {
-			let event = format!(
-				"data: {{\"choices\":[{{\"delta\":{{\"content\":\"private\"}}}}]}}{newline}{newline}"
-			);
-			// The decoder counts nonblank line bytes, excluding CR/LF delimiters.
-			let event_bytes = event.len() - 2 * newline.len();
-			let event = Bytes::from(event);
-			for limit in [event_bytes - 1, event_bytes, event_bytes + 1] {
-				for chunks in all_partitions(&event) {
-					let mut guarded = GuardedSseBody::new(
-						make_body(chunks),
-						vec![Box::new(PassEvaluator)],
-						limit,
-						None,
-					);
-					if limit < event_bytes {
-						assert!(guarded.frame().await.unwrap().is_err());
-						assert!(guarded.frame().await.is_none());
-					} else {
-						assert_eq!(guarded.collect().await.unwrap().to_bytes(), event);
+			for lines in [
+				vec![format!("data: {json}")],
+				vec![format!("\u{feff}data: {json}")],
+				vec![": comment".into(), format!("data: {json}")],
+				vec!["ignored: field".into(), format!("data: {json}")],
+				vec!["data: {".into(), format!("data: {}", &json[1..])],
+				vec![
+					"\u{feff}: comment".into(),
+					"event: message".into(),
+					"ignored: field".into(),
+					"data: {".into(),
+					format!("data: {}", &json[1..]),
+				],
+			] {
+				// Comments and ignored fields count; the initial BOM and CR/LF do not.
+				let event_bytes: usize = lines
+					.iter()
+					.enumerate()
+					.map(|(i, line)| {
+						if i == 0 {
+							line.trim_start_matches('\u{feff}').len()
+						} else {
+							line.len()
+						}
+					})
+					.sum();
+				let event = Bytes::from(format!("{}{newline}{newline}", lines.join(newline)));
+				for limit in [event_bytes - 1, event_bytes, event_bytes + 1] {
+					for chunks in all_partitions(&event) {
+						let mut guarded = GuardedSseBody::new(
+							make_body(chunks),
+							vec![Box::new(PassEvaluator)],
+							limit,
+							None,
+						);
+						if limit < event_bytes {
+							let mut emitted = Vec::new();
+							while let Ok(frame) = guarded.frame().await.expect("oversized event must fail") {
+								emitted.extend_from_slice(&frame.into_data().unwrap());
+							}
+							// The decoder may release the initial BOM before the event ends.
+							// No event fields or protected data may escape inspection.
+							assert!(
+								emitted.is_empty()
+									|| (event.starts_with(b"\xef\xbb\xbf") && emitted == b"\xef\xbb\xbf")
+							);
+							assert!(guarded.frame().await.is_none());
+						} else {
+							assert_eq!(guarded.collect().await.unwrap().to_bytes(), event);
+						}
 					}
 				}
 			}
@@ -1498,6 +1530,174 @@ mod tests {
 				GuardedSseBody::new(make_body(vec![clean.clone()]), vec![evaluator], 1024, None);
 			assert_eq!(guarded.collect().await.unwrap().to_bytes(), clean);
 			assert_eq!(allow.get(), 1);
+		}
+	}
+
+	struct PendingEvaluator {
+		calls: Arc<std::sync::atomic::AtomicUsize>,
+		ready: Arc<std::sync::atomic::AtomicBool>,
+		polls: Arc<std::sync::atomic::AtomicUsize>,
+		waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+	}
+
+	impl StreamingEvaluator for PendingEvaluator {
+		fn evaluate<'a>(
+			&'a mut self,
+			_window: &'a str,
+		) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+			self
+				.calls
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			Box::pin(futures_util::future::poll_fn(move |cx| {
+				self
+					.polls
+					.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				if self.ready.load(std::sync::atomic::Ordering::Relaxed) {
+					Poll::Ready(Ok(None))
+				} else {
+					*self.waker.lock().unwrap() = Some(cx.waker().clone());
+					Poll::Pending
+				}
+			}))
+		}
+	}
+
+	#[test]
+	fn pending_upstream_and_evaluator_hold_data_and_resume_without_extra_reads() {
+		use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+		use http_body::Body as _;
+
+		struct WakeCount(AtomicUsize);
+		impl futures_util::task::ArcWake for WakeCount {
+			fn wake_by_ref(this: &Arc<Self>) {
+				this.0.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+		let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+		let upstream_waker = Arc::new(std::sync::Mutex::new(None));
+		let evaluator_waker = Arc::new(std::sync::Mutex::new(None));
+		let upstream_ready = Arc::new(AtomicBool::new(false));
+		let upstream_polls = Arc::new(AtomicUsize::new(0));
+		let evaluator_ready = Arc::new(AtomicBool::new(false));
+		let evaluator_polls = Arc::new(AtomicUsize::new(0));
+		let evaluator_calls = Arc::new(AtomicUsize::new(0));
+		let data = delta_bytes("held content");
+		let mut input = Some(data.clone());
+		let stream = futures_util::stream::poll_fn({
+			let ready = upstream_ready.clone();
+			let polls = upstream_polls.clone();
+			let waker = upstream_waker.clone();
+			move |cx| {
+				polls.fetch_add(1, Ordering::Relaxed);
+				if ready.load(Ordering::Relaxed) {
+					Poll::Ready(input.take().map(Ok::<_, std::io::Error>))
+				} else {
+					*waker.lock().unwrap() = Some(cx.waker().clone());
+					Poll::Pending
+				}
+			}
+		});
+		let evaluator = PendingEvaluator {
+			calls: evaluator_calls.clone(),
+			ready: evaluator_ready.clone(),
+			polls: evaluator_polls.clone(),
+			waker: evaluator_waker.clone(),
+		};
+		let mut guarded = GuardedSseBody::with_threshold(
+			agent_http::RawBody::from_stream(stream),
+			vec![Box::new(evaluator)],
+			1024,
+			None,
+			1,
+		);
+		let waker = futures_util::task::waker(wakes.clone());
+		let mut cx = Context::from_waker(&waker);
+		assert!(Pin::new(&mut guarded).poll_frame(&mut cx).is_pending());
+		assert_eq!(upstream_polls.load(Ordering::Relaxed), 1);
+		assert_eq!(evaluator_polls.load(Ordering::Relaxed), 0);
+		assert_eq!(evaluator_calls.load(Ordering::Relaxed), 0);
+		upstream_ready.store(true, Ordering::Relaxed);
+		upstream_waker.lock().unwrap().take().unwrap().wake();
+		assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+		for expected in [1, 2] {
+			assert!(Pin::new(&mut guarded).poll_frame(&mut cx).is_pending());
+			assert_eq!(upstream_polls.load(Ordering::Relaxed), 2);
+			assert_eq!(evaluator_polls.load(Ordering::Relaxed), expected);
+			assert_eq!(evaluator_calls.load(Ordering::Relaxed), 1);
+		}
+		evaluator_ready.store(true, Ordering::Relaxed);
+		evaluator_waker.lock().unwrap().take().unwrap().wake();
+		assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+		let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut guarded).poll_frame(&mut cx) else {
+			panic!("inspected data must resume")
+		};
+		assert_eq!(frame.into_data().unwrap(), data);
+		assert_eq!(upstream_polls.load(Ordering::Relaxed), 2);
+		assert_eq!(evaluator_polls.load(Ordering::Relaxed), 3);
+		assert_eq!(evaluator_calls.load(Ordering::Relaxed), 1);
+		assert!(matches!(
+			Pin::new(&mut guarded).poll_frame(&mut cx),
+			Poll::Ready(None)
+		));
+		assert_eq!(upstream_polls.load(Ordering::Relaxed), 3);
+		assert_eq!(evaluator_polls.load(Ordering::Relaxed), 3);
+		assert_eq!(evaluator_calls.load(Ordering::Relaxed), 1);
+	}
+
+	#[tokio::test]
+	async fn fail_open_guard_cannot_override_strict_rejection_in_either_order() {
+		for strict_first in [false, true] {
+			let mut evaluators: Vec<Box<dyn StreamingEvaluator>> = vec![
+				Box::new(ErrorEvaluator {
+					mode: FailureMode::FailOpen,
+				}),
+				Box::new(BlockEvaluator),
+			];
+			if strict_first {
+				evaluators.reverse();
+			}
+			let (body, polls, dropped) = observed_body(vec![
+				Ok(Frame::data(delta_bytes("private content"))),
+				Ok(Frame::data(delta_bytes("unread"))),
+			]);
+			let mut guarded = GuardedSseBody::with_threshold(body, evaluators, 1024, None, 1);
+			let frame = guarded.frame().await.unwrap().unwrap().into_data().unwrap();
+			assert!(contains(&frame, b"guardrail_blocked"));
+			assert!(!contains(&frame, b"private content"));
+			assert!(guarded.frame().await.is_none());
+			assert!(guarded.frame().await.is_none());
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 1);
+			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+		}
+	}
+
+	#[tokio::test]
+	async fn oversize_after_released_content_is_terminal_even_without_line_ending() {
+		for complete in [false, true] {
+			let safe = delta_bytes("safe content");
+			let oversized = if complete {
+				delta_bytes(&"private".repeat(100))
+			} else {
+				Bytes::from(format!("data: {{\"private\":\"{}", "private".repeat(100)))
+			};
+			let (body, polls, dropped) = observed_body(vec![
+				Ok(Frame::data(safe.clone())),
+				Ok(Frame::data(oversized)),
+				Ok(Frame::data(delta_bytes("unread"))),
+			]);
+			let mut guarded =
+				GuardedSseBody::with_threshold(body, vec![Box::new(PassEvaluator)], 128, None, 1);
+			assert_eq!(
+				guarded.frame().await.unwrap().unwrap().into_data().unwrap(),
+				safe
+			);
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 1);
+			assert!(guarded.frame().await.unwrap().is_err());
+			assert!(guarded.frame().await.is_none());
+			assert!(guarded.frame().await.is_none());
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
+			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
 		}
 	}
 
