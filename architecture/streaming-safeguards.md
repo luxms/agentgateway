@@ -21,6 +21,8 @@ The proposed policy field remains `llm.policies.guardrails.streaming` in YAML, o
 | `Enabled` | Progressive inspection for explicitly supported detector/action/scope/protocol combinations. Reject/mask rules withhold unresolved sensitive candidates until their decision is stable. |
 | `Buffered` | Explicit bounded collection and whole-response inspection before returning headers or content, followed by sanitized SSE replay. Delays first byte until completion and evaluation. |
 
+The existing setting also gates Realtime WebSocket request and response guards. Disabled skips that guarded WebSocket path; ordinary HTTP request guards are independent. S1 does not repair Realtime terminal-copy or request-mutation gaps. Do not infer complete Realtime protection from enabling the setting.
+
 There is no public best-effort mode, automatic enablement or silent fallback from Enabled to Buffered. Arbitrary regex and remote contextual guards are Buffered-only unless a separate contract establishes incremental commitment. Buffering does not automatically support arbitrary remote mutations: the result must be representable in the selected client protocol.
 
 For live Enabled responses, an eventual rejection cannot retract previously released harmless content. After headers have been committed, rejection ends the stream with the applicable protocol error and cancels upstream work; it cannot change the HTTP status. Buffered mode can return the configured rejection status because evaluation precedes response-header commitment. A body wrapper running after a 200 response is returned cannot implement that guarantee.

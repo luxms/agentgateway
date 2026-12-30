@@ -2608,3 +2608,204 @@ test('costs and logs hash navigation stays on the current route when a base elem
 	await expect(page).toHaveURL(/\/llm\/logs\?log=log-1#conversation-step-4$/);
 	await expect(page.locator('#conversation-step-4')).toBeInViewport();
 });
+
+test('streaming guardrail settings preserve database policy and revisions', async ({ page }) => {
+	const gateway = await mockGateway(page, emptyConfig());
+	gateway.useHybridStore();
+	const original = {
+		request: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }],
+		response: [
+			{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] }, rejection: { status: 422 } }
+		]
+	};
+	const resource = {
+		kind: 'llm.policy',
+		id: 'guardrails',
+		source: 'database',
+		revision: 7,
+		value: original as Record<string, unknown>
+	};
+	const writes: Array<{ value: Record<string, unknown>; revision: string | undefined }> = [];
+	await page.route('**/api/config/resources**', async route => {
+		const request = route.request();
+		if (request.method() === 'GET') {
+			await route.fulfill({ json: { resources: [resource] } });
+			return;
+		}
+		if (request.method() === 'PUT') {
+			const { value } = request.postDataJSON() as { value: Record<string, unknown> };
+			writes.push({ value, revision: request.headers()['if-match'] });
+			resource.value = value;
+			resource.revision += 1;
+			await route.fulfill({ json: { resources: [resource] } });
+			return;
+		}
+		await route.fallback();
+	});
+	await page.goto('/llm/guardrails');
+	await expect(
+		page.getByText('Global streaming inspection: Disabled', { exact: true })
+	).toBeVisible();
+	expect(writes).toHaveLength(0);
+	for (const [index, mode] of ['Enabled', 'Disabled'].entries()) {
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: mode, exact: true }).click();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => writes.length).toBe(index + 1);
+		expect(writes[index]).toEqual({
+			value: { ...original, streaming: mode },
+			revision: String(7 + index)
+		});
+		await expect(
+			page.getByText(`Global streaming inspection: ${mode}`, { exact: true })
+		).toBeVisible();
+	}
+	expect(gateway.postedConfigs).toHaveLength(0);
+});
+
+test('streaming guardrail settings reject an existing implicit mask', async ({ page }) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: { response: [{ regex: { rules: [{ builtin: 'email' }] } }] }
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+	await expect(page.getByText(/Response guard 1 uses Mask/)).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(gateway.postedConfigs).toHaveLength(0);
+	await page.locator('.drawer').getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(page.getByText('Discard unsaved changes?')).toBeVisible();
+	await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
+	await expect(
+		page.getByText('Global streaming inspection: Disabled', { exact: true })
+	).toBeVisible();
+	expect(gateway.postedConfigs).toHaveLength(0);
+});
+
+test('streaming guardrail edits reject response masks but preserve request masks', async ({
+	page
+}) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = { guardrails: { streaming: 'Enabled' } };
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Add response guard' }).click();
+	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
+	await expect(page.getByRole('radio', { name: 'Mask', exact: true })).toBeChecked();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect(page.getByText(/Response guard 1 uses Mask/)).toBeVisible();
+	expect(gateway.postedConfigs).toHaveLength(0);
+	await page
+		.getByRole('radiogroup', { name: 'Action' })
+		.getByText('Reject', { exact: true })
+		.click();
+	await expect(page.getByRole('radio', { name: 'Reject', exact: true })).toBeChecked();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	await page.getByRole('button', { name: 'Add request guard' }).click();
+	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
+	await expect(page.getByRole('radio', { name: 'Mask', exact: true })).toBeChecked();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(2);
+	expect((gateway.postedConfigs[1].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: {
+			streaming: 'Enabled',
+			request: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }],
+			response: [{ regex: { action: 'reject', rules: [{ builtin: 'email' }] } }]
+		}
+	});
+});
+
+test('streaming guardrail settings remain read-only for hybrid file policies', async ({ page }) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: {
+			streaming: 'Enabled',
+			response: [{ regex: { action: 'audit', rules: [{ builtin: 'email' }] } }]
+		}
+	};
+	const gateway = await mockGateway(page, config);
+	gateway.useHybridStore();
+	await page.goto('/llm/guardrails');
+	await expect(
+		page.getByText('Global streaming inspection: Enabled', { exact: true })
+	).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Edit streaming inspection' })).toBeDisabled();
+	await expect(page.getByText('Guardrails are managed in the configuration file')).toBeVisible();
+	expect(gateway.postedConfigs).toHaveLength(0);
+});
+
+test('streaming guardrail settings cannot overwrite a stale database policy', async ({ page }) => {
+	const gateway = await mockGateway(page, emptyConfig());
+	gateway.useHybridStore();
+	const updated = {
+		streaming: 'Disabled',
+		request: [{ regex: { action: 'audit', rules: [{ builtin: 'email' }] } }]
+	};
+	const resource = {
+		kind: 'llm.policy',
+		id: 'guardrails',
+		source: 'database',
+		revision: 7,
+		value: { streaming: 'Disabled' } as Record<string, unknown>
+	};
+	const writes: Array<Record<string, unknown>> = [];
+	await page.route('**/api/config/resources**', async route => {
+		const request = route.request();
+		if (request.method() === 'GET') {
+			await route.fulfill({ json: { resources: [resource] } });
+			return;
+		}
+		if (request.method() === 'PUT') {
+			expect(request.headers()['if-match']).toBe('7');
+			writes.push(request.postDataJSON() as Record<string, unknown>);
+			resource.value = updated;
+			resource.revision = 8;
+			await route.fulfill({ status: 412, json: { error: 'revision conflict' } });
+			return;
+		}
+		await route.fallback();
+	});
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+	await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+	await expect(
+		page.getByText('Guardrails changed. Reopen to load the latest policy before making changes.')
+	).toBeVisible();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await expect(page.getByRole('option', { name: 'Enabled', exact: true })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+	await page
+		.getByRole('combobox', { name: 'Global streaming response inspection' })
+		.press('Escape');
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(writes).toEqual([{ value: { streaming: 'Enabled' } }]);
+	expect(resource.value).toEqual(updated);
+	await page.locator('.drawer').getByRole('button', { name: 'Cancel', exact: true }).click();
+	await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
+	await expect(
+		page.getByText('Global streaming inspection: Disabled', { exact: true })
+	).toBeVisible();
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await expect(page.getByRole('option', { name: 'Disabled', exact: true })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+	await page
+		.getByRole('combobox', { name: 'Global streaming response inspection' })
+		.press('Escape');
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(writes).toHaveLength(1);
+	expect(gateway.postedConfigs).toHaveLength(0);
+});

@@ -295,6 +295,21 @@ export function GuardrailsPage() {
 											Add {side} guard
 										</Button>
 									</header>
+									{side === 'response' && (
+										<StatusBanner
+											state={policy.streaming === 'Enabled' ? 'warn' : 'info'}
+											title={`Global streaming inspection: ${policy.streaming ?? 'Disabled'}`}
+										>
+											<p>
+												{policy.streaming === 'Enabled'
+													? 'Windowed response inspection is enabled. It can miss content across boundaries and does not support streaming masks.'
+													: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
+											</p>
+											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
+												Edit streaming inspection
+											</Button>
+										</StatusBanner>
+									)}
 									{items.map((item, i) => {
 										const guard = parseGuard(item);
 										const label = guardKindLabel(guard.kind);
@@ -332,6 +347,18 @@ export function GuardrailsPage() {
 							</Panel>
 						);
 					})}
+					{drawer === 'streaming' && !fileOwned && (
+						<StreamingGuardDrawer
+							policy={policy}
+							config={config.data}
+							databaseBacked={hybrid}
+							stale={stale}
+							saving={saving}
+							error={saveError}
+							onSave={save}
+							onClose={close}
+						/>
+					)}
 					{editing && !fileOwned && (
 						<GuardDrawer
 							key={drawer}
@@ -369,6 +396,107 @@ export function GuardrailsPage() {
 				</>
 			)}
 		</div>
+	);
+}
+
+function streamingMaskError(policy: LlmGuardrail) {
+	if (policy.streaming !== 'Enabled') return null;
+	const index = (policy.response ?? []).findIndex(
+		guard =>
+			'regex' in guard && guard.regex && (valueRecord(guard.regex).action ?? 'mask') === 'mask'
+	);
+	return index < 0
+		? null
+		: `Response guard ${index + 1} uses Mask, which is not supported for streaming responses. Change its action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+}
+
+function StreamingGuardDrawer(props: {
+	policy: LlmGuardrail;
+	config?: GatewayConfig | null;
+	databaseBacked: boolean;
+	stale: boolean;
+	saving: boolean;
+	error?: string;
+	onSave: (next: LlmGuardrail) => void;
+	onClose: () => void;
+}) {
+	const [mode, setMode] = useState(props.policy.streaming ?? 'Disabled');
+	const next: LlmGuardrail = { ...props.policy, streaming: mode };
+	const dirty = mode !== (props.policy.streaming ?? 'Disabled');
+	const error = streamingMaskError(next);
+	const blocker = useBlocker({
+		shouldBlockFn: ({ current, next }) =>
+			dirty && !props.saving && current.pathname !== next.pathname,
+		enableBeforeUnload: false,
+		withResolver: true
+	});
+	return (
+		<>
+			{blocker.status === 'blocked' && (
+				<ConfirmDialog
+					title="Discard unsaved changes?"
+					destructive
+					confirmLabel="Discard changes"
+					onCancel={blocker.reset}
+					onConfirm={blocker.proceed}
+				>
+					<p>Your streaming inspection changes will be lost.</p>
+				</ConfirmDialog>
+			)}
+			<Drawer
+				title="Streaming response inspection"
+				onClose={props.onClose}
+				dirty={dirty}
+				saving={props.saving}
+				error={props.error ?? error}
+				footer={requestClose => (
+					<ConfigDiffSaveActions
+						config={props.config}
+						resourceDiff={
+							props.databaseBacked ? { original: props.policy, modified: next } : undefined
+						}
+						diffTitle="Guardrails config diff"
+						saveLabel="Save streaming inspection"
+						saving={props.saving}
+						saveDisabled={!dirty || props.stale || Boolean(error)}
+						diffDisabled={!dirty}
+						onCancel={requestClose}
+						onSave={() => {
+							if (!error) props.onSave(next);
+						}}
+						applyDiff={config => setLlmGuardrails(config, next)}
+					/>
+				)}
+			>
+				<Field
+					label="Global streaming response inspection"
+					path="llm.policies.guardrails.streaming"
+				>
+					<Select
+						aria-label="Global streaming response inspection"
+						value={mode}
+						onChange={setMode}
+						disabled={props.saving}
+						options={[
+							{ value: 'Disabled', label: 'Disabled' },
+							{ value: 'Enabled', label: 'Enabled' }
+						]}
+					/>
+				</Field>
+				<p>
+					This changes the global setting only. Model settings may also enable inspection; a model
+					cannot disable an enabled global setting.
+				</p>
+				<StatusBanner state="warn" title="Streaming inspection limitations">
+					Enabled uses text windows and can miss sensitive content across boundaries or outside
+					supported fields. Streaming masks are unsupported: a remote mask verdict rejects the
+					response instead. Disabled skips streaming response inspection at this level; ordinary
+					HTTP request and nonstreaming response guards are unchanged. This setting also controls
+					supported Realtime WebSocket request and response guards; Realtime coverage remains
+					limited.
+				</StatusBanner>
+			</Drawer>
+		</>
 	);
 }
 
@@ -411,7 +539,7 @@ function GuardDrawer(props: {
 	});
 	function validate() {
 		if (!draft) return false;
-		const message = validateGuard(draft);
+		const message = validateGuard(draft) ?? streamingMaskError(next);
 		setError(message);
 		if (message) setStep(1);
 		return !message;
