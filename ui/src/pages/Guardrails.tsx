@@ -301,9 +301,11 @@ export function GuardrailsPage() {
 											title={`Global streaming inspection: ${policy.streaming ?? 'Disabled'}`}
 										>
 											<p>
-												{policy.streaming === 'Enabled'
-													? 'Windowed response inspection is enabled. It can miss content across boundaries and does not support streaming masks.'
-													: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
+												{policy.streaming === 'Buffered'
+													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
+													: policy.streaming === 'Enabled'
+														? 'Windowed response inspection is enabled. It can miss content across boundaries and does not support streaming masks.'
+														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
 												Edit streaming inspection
@@ -399,8 +401,28 @@ export function GuardrailsPage() {
 	);
 }
 
-function streamingMaskError(policy: LlmGuardrail) {
+function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | null) {
+	if (policy.streaming === 'Buffered') {
+		const index = (policy.response ?? []).findIndex(guard => {
+			const scope = valueRecord(guard).scope;
+			return (
+				!('regex' in guard) ||
+				!guard.regex ||
+				(Array.isArray(scope) && scope.some(item => item !== 'messages'))
+			);
+		});
+		return index < 0
+			? null
+			: `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports only local regex and built-in detectors in the messages scope.`;
+	}
 	if (policy.streaming !== 'Enabled') return null;
+	// The backend validates complete merged attachments and the selected API.
+	if (!config) return null;
+	const models = config.llm?.models ?? [];
+	if (models.length > 0 && models.every(model => model.guardrails?.streaming === 'Buffered')) {
+		return streamingPolicyError({ ...policy, streaming: 'Buffered' }, config);
+	}
+
 	const index = (policy.response ?? []).findIndex(
 		guard =>
 			'regex' in guard && guard.regex && (valueRecord(guard.regex).action ?? 'mask') === 'mask'
@@ -423,7 +445,7 @@ function StreamingGuardDrawer(props: {
 	const [mode, setMode] = useState(props.policy.streaming ?? 'Disabled');
 	const next: LlmGuardrail = { ...props.policy, streaming: mode };
 	const dirty = mode !== (props.policy.streaming ?? 'Disabled');
-	const error = streamingMaskError(next);
+	const error = streamingPolicyError(next, props.config);
 	const blocker = useBlocker({
 		shouldBlockFn: ({ current, next }) =>
 			dirty && !props.saving && current.pathname !== next.pathname,
@@ -479,22 +501,48 @@ function StreamingGuardDrawer(props: {
 						disabled={props.saving}
 						options={[
 							{ value: 'Disabled', label: 'Disabled' },
-							{ value: 'Enabled', label: 'Enabled' }
+							{ value: 'Enabled', label: 'Enabled' },
+							{ value: 'Buffered', label: 'Buffered' }
 						]}
 					/>
 				</Field>
 				<p>
-					This changes the global setting only. Model settings may also enable inspection; a model
-					cannot disable an enabled global setting.
+					This changes the global setting only. The strongest inherited mode wins: Buffered, then
+					Enabled, then Disabled. A model cannot weaken the global mode.
 				</p>
-				<StatusBanner state="warn" title="Streaming inspection limitations">
-					Enabled uses text windows and can miss sensitive content across boundaries or outside
-					supported fields. Streaming masks are unsupported: a remote mask verdict rejects the
-					response instead. Disabled skips streaming response inspection at this level; ordinary
-					HTTP request and nonstreaming response guards are unchanged. This setting also controls
-					supported Realtime WebSocket request and response guards; Realtime coverage remains
-					limited.
-				</StatusBanner>
+				{mode === 'Buffered' ? (
+					<StatusBanner state="info" title="Buffered inspection requirements">
+						<p>
+							Guarded Chat Completions replies wait for the entire response and guard verdict before
+							sending headers or content. Configure an explicit finite route request timeout.
+							Original replies, assembled content and sanitized output must fit the response buffer
+							budgets. Exceeding a limit fails the request; it does not switch modes.
+						</p>
+						<p>
+							Supports local regex and built-in Reject, Audit and Mask guards for message content,
+							refusal and simple reasoning fields. Tool arguments are excluded. Reasoning details,
+							audio, content arrays, snapshots and token log probabilities are unsupported. Signed
+							reasoning cannot be masked. Changed fields are replayed once in their first delta,
+							with later fragments emptied.
+						</p>
+						<p>
+							Protected streaming Responses, Anthropic, Gemini and Realtime operations are rejected
+							before provider dispatch. This includes Realtime with request-only guards. Unrelated
+							APIs, ordinary HTTP request guards and nonstreaming response guards retain their
+							existing behavior. Ordinary HTTP replies without response guards do not need
+							buffering.
+						</p>
+					</StatusBanner>
+				) : (
+					<StatusBanner state="warn" title="Streaming inspection limitations">
+						Enabled uses text windows and can miss sensitive content across boundaries or outside
+						supported fields. Streaming masks are unsupported: a remote mask verdict rejects the
+						response instead. Disabled skips streaming response inspection at this level; ordinary
+						HTTP request and nonstreaming response guards are unchanged. Enabled also controls
+						supported Realtime WebSocket request and response guards; Realtime coverage remains
+						limited.
+					</StatusBanner>
+				)}
 			</Drawer>
 		</>
 	);
@@ -539,7 +587,7 @@ function GuardDrawer(props: {
 	});
 	function validate() {
 		if (!draft) return false;
-		const message = validateGuard(draft) ?? streamingMaskError(next);
+		const message = validateGuard(draft) ?? streamingPolicyError(next, props.config);
 		setError(message);
 		if (message) setStep(1);
 		return !message;

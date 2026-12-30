@@ -2647,7 +2647,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		page.getByText('Global streaming inspection: Disabled', { exact: true })
 	).toBeVisible();
 	expect(writes).toHaveLength(0);
-	for (const [index, mode] of ['Enabled', 'Disabled'].entries()) {
+	for (const [index, mode] of ['Enabled', 'Buffered', 'Disabled'].entries()) {
 		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: mode, exact: true }).click();
@@ -2808,4 +2808,110 @@ test('streaming guardrail settings cannot overwrite a stale database policy', as
 	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
 	expect(writes).toHaveLength(1);
 	expect(gateway.postedConfigs).toHaveLength(0);
+});
+
+test('buffered inspection allows existing local masks and explains admission requirements', async ({
+	page
+}) => {
+	const config = emptyConfig();
+	const original = { response: [{ regex: { rules: [{ builtin: 'email' }] } }] };
+	(config.llm as Record<string, unknown>).policies = { guardrails: original };
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Buffered', exact: true }).click();
+	await expect(page.getByText('Buffered inspection requirements', { exact: true })).toBeVisible();
+	await expect(page.getByText(/Configure an explicit finite route request timeout/)).toBeVisible();
+	await expect(page.getByText(/Tool arguments are excluded/)).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+	await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: { ...original, streaming: 'Buffered' }
+	});
+	await expect(
+		page.getByText('Global streaming inspection: Buffered', { exact: true })
+	).toBeVisible();
+});
+
+for (const [name, guard] of [
+	['remote', { webhook: { target: { host: 'guard.example:80' } } }],
+	[
+		'tool scope',
+		{ scope: ['toolInput'], regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
+	]
+] as const) {
+	test(`buffered inspection rejects an existing ${name} response guard`, async ({ page }) => {
+		const config = emptyConfig();
+		(config.llm as Record<string, unknown>).policies = { guardrails: { response: [guard] } };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Buffered', exact: true }).click();
+		await expect(
+			page.getByText(/Response guard 1 is not supported by Buffered inspection/)
+		).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+		expect(gateway.postedConfigs).toHaveLength(0);
+	});
+}
+
+for (const unpromotedSibling of [false, true]) {
+	test(`global Enabled masks respect ${unpromotedSibling ? 'an unpromoted sibling' : 'all model Buffered promotions'}`, async ({
+		page
+	}) => {
+		const config = emptyConfig();
+		const llm = config.llm as Record<string, unknown>;
+		const original = { response: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }] };
+		llm.policies = { guardrails: original };
+		llm.models = [
+			{ name: 'promoted', provider: 'openAI', guardrails: { streaming: 'Buffered' } },
+			{
+				name: 'sibling',
+				provider: 'openAI',
+				...(unpromotedSibling ? {} : { guardrails: { streaming: 'Buffered' } })
+			}
+		];
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		if (unpromotedSibling) {
+			await expect(page.getByText(/Response guard 1 uses Mask/)).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+			expect(gateway.postedConfigs).toHaveLength(0);
+		} else {
+			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+			await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+			expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+				guardrails: { ...original, streaming: 'Enabled' }
+			});
+		}
+	});
+}
+
+test('response guard editor permits masks promoted to Buffered by every model', async ({
+	page
+}) => {
+	const config = emptyConfig();
+	const llm = config.llm as Record<string, unknown>;
+	llm.policies = { guardrails: { streaming: 'Enabled' } };
+	llm.models = [{ name: 'promoted', provider: 'openAI', guardrails: { streaming: 'Buffered' } }];
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Add response guard' }).click();
+	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: {
+			streaming: 'Enabled',
+			response: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }]
+		}
+	});
 });
