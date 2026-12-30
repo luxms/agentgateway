@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
 													: policy.streaming === 'Enabled'
-														? 'Windowed response inspection is enabled. It can miss content across boundaries and does not support streaming masks.'
+														? 'Enabled inspects a single SSN Reject rule incrementally for Chat Completions. Other policies use windows that can miss content across boundaries. Streaming masks are unsupported.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -535,12 +535,20 @@ function StreamingGuardDrawer(props: {
 					</StatusBanner>
 				) : (
 					<StatusBanner state="warn" title="Streaming inspection limitations">
-						Enabled uses text windows and can miss sensitive content across boundaries or outside
-						supported fields. Streaming masks are unsupported: a remote mask verdict rejects the
-						response instead. Disabled skips streaming response inspection at this level; ordinary
-						HTTP request and nonstreaming response guards are unchanged. Enabled also controls
-						supported Realtime WebSocket request and response guards; Realtime coverage remains
-						limited.
+						<p>
+							Enabled inspects Chat Completions incrementally when the effective response policy
+							contains exactly one built-in SSN Reject rule in the messages scope. Safe text is
+							released while a possible SSN stays held until its real boundary is known. This covers
+							content, refusal and simple reasoning fields, not tools or copied output fields.
+						</p>
+						<p>
+							Other Enabled policies use text windows and can miss sensitive content across
+							boundaries or outside supported fields. Streaming masks are unsupported: a remote mask
+							verdict rejects the response instead. Disabled skips streaming response inspection at
+							this level; ordinary HTTP request and nonstreaming response guards are unchanged.
+							Enabled also controls supported Realtime WebSocket guards; Realtime coverage remains
+							limited.
+						</p>
 					</StatusBanner>
 				)}
 			</Drawer>

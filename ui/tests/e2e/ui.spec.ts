@@ -2651,6 +2651,10 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: mode, exact: true }).click();
+		if (mode === 'Enabled') {
+			await expect(page.getByText(/contains exactly one built-in SSN Reject rule/)).toBeVisible();
+			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
+		}
 		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 		await expect.poll(() => writes.length).toBe(index + 1);
 		expect(writes[index]).toEqual({
