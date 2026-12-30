@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling and SSN channel commitments implemented; mutation source/edit mapping remains open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | First single-rule SSN Reject Chat capability implemented; masking, other detectors and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN Reject and content/refusal Mask Chat capabilities implemented; other detectors, reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -281,3 +281,30 @@ The 27 added Rust cases comprise four frontier/oracle tests, six classifier test
 > PostgreSQL and Keycloak test dependencies remained disabled, and internal test skips remain possible. The Rust build reported its cached missing-embedded-UI warning; the production UI build was separately verified. Browser APIs are mocked. No schema settings changed. Local evidence does not imply GitHub CI, production deployment or native non-Chat protocol coverage.
 
 The immediate next increment is SSN masking with cross-delta source edits, followed by the remaining detector proofs, ordered mutation composition and protocol/field expansion. Email-token restoration remains preserved on its separate feature branch and requires the planned independent integration work. No upstream publication, release-branch merge or deployment is part of this delivery.
+
+## S4 follow-up — Incremental SSN Mask source edits
+
+Source commit [`b0ffaf6a`](https://github.com/luxms/agentgateway/commit/b0ffaf6a), with UI support/tests in [`c4aed254`](https://github.com/luxms/agentgateway/commit/c4aed254), extends the exact single-rule SSN/messages cell with `action: mask` for streamed client Chat Completions content/refusal. It reuses the existing transport body, Chat classifier, finite SSN frontier and recognizer patterns. It does not introduce a second stream parser or duplicate the Buffered collector. The short review list tracks it separately as **SG-13**, preserving SG-12's original Reject evidence.
+
+Masking retains original-source intervals until a complete edit is commit-safe. A finalized match crossing the conservative cut retreats that cut; only whole coalesced edits are published. The first affected field piece receives `<SSN>`, and covered text in later pieces is removed. Edit retirement waits until all original pieces through the edit end have been released. Prepared event replacements are bounded before original wire is split, and transformed lengths never change original offsets. Unchanged events retain their exact bytes.
+
+The bounded JSON writer and SSE data-line rewriter move into `streaming_replay.rs`, immediately used by both Buffered and incremental Mask. Only these small helpers are extracted. Original decoded JSON charges, retained fields/edits, working text and prepared output have separate logical budgets; the [operator guide](streaming-safeguards-incremental.md) states their limits and synchronous serialization caveat. The candidate-span cap is checked before duplicate/overlap coalescing. This may fail conservatively before the final edit count is exhausted, rather than allocating unbounded candidate state.
+
+The effective policy must have exactly one SSN/messages Mask rule. Unsupported inherited combinations fail validation; unsupported protected streaming client APIs fail preflight. Ordinary nonstreaming masking and explicitly selected Buffered retain their existing behavior. Nonempty reasoning is rejected before its event is released, including when a signature would arrive later. There is no fallback to windows or Buffered on shape, resource or projection errors. Mask metrics/logs require an actually prepared replacement; parser/resource errors do not fabricate detector findings, and prior sanitized output is never replaced by originals after failure.
+
+The architect independently reviewed admission, source-coordinate projection, frontier overlap handling, state retirement and bounded preparation. The test engineer supplied independent complete-response/Buffered oracles and body/HTTP regressions. The final local regression gate used Rust 1.100.0, Node 26.15.0 and pnpm 12.29.0:
+
+| Check | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **4,937 passed, 0 failed, 6 ignored** with the explicit Rust 1.100.0 tool path, across 19 standard harnesses; gateway unit 3,017 and integration 467. |
+| Rust formatting with repository import/comment settings | Passed. |
+| Repository Clippy all-target checks | Passed with the explicit Rust 1.100.0 tool path; no lint warnings. |
+| `pnpm lint` | Passed, including **53 UI unit tests**. |
+| Relevant streaming/Buffered browser tests, two workers with `CI=1` | **13 passed**, including implicit/explicit SSN Mask and combined-policy rejection. |
+| Production `pnpm build` | Passed. |
+
+The 23 added Rust cases comprise four Mask frontier tests, fourteen body tests, three configuration/merge/admission tests and two real HTTP tests. The first full run exposed one older mode-dispatch fixture that directly constructed an invalid Enabled arbitrary-regex Mask policy; changing that fixture to explicit Reject preserves its dispatch assertions. The corrected preliminary full run passed. Independent review confirmed the fixture correction does not weaken the protection. The local shell resolved Homebrew compiler/lint executables even when Cargo was invoked through `rustup run`; final validation explicitly prepends the Rust 1.100.0 toolchain bin directory. This avoids attributing a toolchain version from Cargo alone. Earlier local evidence entries recorded the requested Rustup toolchain; they do not by themselves verify which child compiler this shell selected. The test counts remain observed results, while the final run here verifies the effective compiler path. Minor lint-only test assertion/loop cleanup preceded the final pinned run, which passed all 4,937 cases again.
+
+PostgreSQL/Keycloak dependencies remained disabled and internal skips are possible beyond the reported ignored cases. Browser configuration APIs are mocked. The preliminary Rust app build reported a cached missing-embedded-UI warning; the final pinned rebuild did not report it. Production UI output was also built separately. These local results are not a claim of remote GitHub CI success.
+
+This completes one incremental mutation cell, not S2/S4 as a whole. Other built-ins, ordered transformed-stage composition, reasoning mutation, native protocol/tool/snapshot coverage, Realtime repairs and separate email-token integration remain open. Buffered remains the explicit option for complete-response rules; no upstream publication, release merge or deployment is authorized by this increment.

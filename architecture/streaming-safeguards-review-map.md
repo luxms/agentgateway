@@ -3,7 +3,7 @@
 Tracking: [Luxms issue #4](https://github.com/luxms/agentgateway/issues/4) · [draft PR #5](https://github.com/luxms/agentgateway/pull/5).
 
 > [!IMPORTANT]
-> `SG-*` are local review IDs, not upstream issue numbers. The first table lists fixes to existing paths. The second lists protections in the new optional Buffered path. Neither table certifies the existing Enabled window implementation against sensitive-prefix disclosure.
+> `SG-*` are local review IDs, not upstream issue numbers. The first table lists fixes to existing paths. The second lists protections in the new optional Buffered path. Neither table certifies the existing Enabled window implementation against sensitive-prefix disclosure. SG-12 and SG-13 apply only to their exact admitted SSN Chat cells.
 
 Keep these IDs stable. Update each row with its published fix commit and regression evidence; add distinct findings without renumbering earlier ones. Keep unimplemented guarantees in the open-work list.
 
@@ -19,6 +19,7 @@ Keep these IDs stable. Update each row with its published fix commit and regress
 | SG-06 | HTTP frame grouping changes scheduling; working copies/poll work grow poorly → bounded decoder feeds, consumed-event scheduling and cooperative polling. | [3107c9dc](https://github.com/luxms/agentgateway/commit/3107c9dc) | `event_thresholds_are_independent_of_transport_partitions` in [retention tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/retention_tests.rs); HTTP `llm_streaming_guard_release_is_independent_of_provider_body_grouping`. |
 | SG-11 | Duplicate JSON keys hide earlier values from inspection while original bytes remain forwardable → both existing SSE inspectors use the same strict parser as Buffered; parser failures terminate even under FailOpen. | [dd76a5d7](https://github.com/luxms/agentgateway/commit/dd76a5d7) | Every byte split/escaped/nested-key cases in [duplicate tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/duplicate_tests.rs); four [HTTP cases](../crates/agentgateway/tests/tests/llm_streaming_json.rs), including valid Enabled and unchanged Disabled controls. |
 | SG-12 | Released SSN prefixes and artificial window boundaries → a single SSN Reject rule on Chat message fields uses real per-channel commitment, with ordered/bounded event retention and no window fallback. Other Enabled policies remain outside this guarantee. | [424e7b73](https://github.com/luxms/agentgateway/commit/424e7b73) | Complete-recognizer [frontier matrix](../crates/agentgateway/src/llm/policy/streaming_ssn/tests.rs); Buffered-oracle splits, limits, termination, fairness and queue recovery in [body tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/committed_tests.rs); gated progress and CEL rejection in [HTTP tests](../crates/agentgateway/tests/tests/llm_streaming_ssn.rs). |
+| SG-13 | Cross-delta SSN masks cannot be safely discarded or applied independently → original-source edits emit one `<SSN>` marker and suppress all covered later pieces, with bounded replay before releasing originals. Exact single-rule Chat content/refusal capability only; other Mask policies/protocols reject. | [b0ffaf6a](https://github.com/luxms/agentgateway/commit/b0ffaf6a) | Buffered-oracle partitions, marker placement, Unicode, framing, budgets/lifecycle in [Mask body tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/mask_tests.rs); progressive masked [HTTP tests](../crates/agentgateway/tests/tests/llm_streaming_ssn.rs). |
 
 ## New optional Buffered path — separate review scope
 
@@ -33,8 +34,8 @@ These are new-path guarantees, not fixes applied to every existing protocol or t
 
 ## Still open — do not describe as fixed
 
-- Incremental safe-release frontiers and true lexical boundaries beyond the exact single-rule SSN Reject Chat cell. Legacy windows still cannot repair a previously released sensitive prefix.
-- Verified incremental masking/detection for each built-in, arbitrary-rule eligibility and latency/retention limits.
+- Incremental safe-release frontiers and true lexical boundaries beyond the exact single-rule SSN Reject/Mask Chat cells. Legacy windows still cannot repair a previously released sensitive prefix.
+- Remaining built-in masking/detection proofs, ordered multi-rule mutation composition, reasoning masks, arbitrary-rule eligibility and wider latency/retention measurements.
 - Additional protocols, reasoning-detail item identities, tools, final snapshots, remote mutation guards and Realtime lifecycle/mutation behavior.
 - Shared-helper integration with the separate email-token restoration feature and recognizer accuracy changes.
 
