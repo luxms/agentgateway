@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects a single SSN Reject rule incrementally for Chat Completions. Other policies use windows that can miss content across boundaries. Streaming masks are unsupported.'
+														? 'Enabled inspects one SSN Reject or Mask rule incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -423,13 +423,28 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 		return streamingPolicyError({ ...policy, streaming: 'Buffered' }, config);
 	}
 
+	const responses = policy.response ?? [];
+	if (responses.length === 1) {
+		const guard = responses[0];
+		const scope = valueRecord(guard).scope;
+		const rules = 'regex' in guard && guard.regex ? valueRecord(guard.regex).rules : undefined;
+		if (
+			Array.isArray(rules) &&
+			rules.length === 1 &&
+			valueRecord(rules[0]).builtin === 'ssn' &&
+			(scope === undefined ||
+				(Array.isArray(scope) && scope.length > 0 && scope.every(item => item === 'messages')))
+		)
+			return null;
+	}
+
 	const index = (policy.response ?? []).findIndex(
 		guard =>
 			'regex' in guard && guard.regex && (valueRecord(guard.regex).action ?? 'mask') === 'mask'
 	);
 	return index < 0
 		? null
-		: `Response guard ${index + 1} uses Mask, which is not supported for streaming responses. Change its action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports exactly one SSN Mask rule in the messages scope for Chat content and refusal. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
 }
 
 function StreamingGuardDrawer(props: {
@@ -537,17 +552,19 @@ function StreamingGuardDrawer(props: {
 					<StatusBanner state="warn" title="Streaming inspection limitations">
 						<p>
 							Enabled inspects Chat Completions incrementally when the effective response policy
-							contains exactly one built-in SSN Reject rule in the messages scope. Safe text is
-							released while a possible SSN stays held until its real boundary is known. This covers
-							content, refusal and simple reasoning fields, not tools or copied output fields.
+							contains exactly one built-in SSN Reject or Mask rule in the messages scope. Safe text
+							is released while a possible SSN stays held until its real boundary is known. This
+							covers content, refusal and simple reasoning fields for Reject. Mask supports content
+							and refusal; nonempty reasoning is rejected. Tools and copied output fields are not
+							covered.
 						</p>
 						<p>
 							Other Enabled policies use text windows and can miss sensitive content across
-							boundaries or outside supported fields. Streaming masks are unsupported: a remote mask
-							verdict rejects the response instead. Disabled skips streaming response inspection at
-							this level; ordinary HTTP request and nonstreaming response guards are unchanged.
-							Enabled also controls supported Realtime WebSocket guards; Realtime coverage remains
-							limited.
+							boundaries or outside supported fields. Other streaming masks are unsupported: a
+							remote mask verdict rejects the response instead. Disabled skips streaming response
+							inspection at this level; ordinary HTTP request and nonstreaming response guards are
+							unchanged. Enabled also controls supported Realtime WebSocket guards; Realtime
+							coverage remains limited.
 						</p>
 					</StatusBanner>
 				)}
