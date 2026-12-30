@@ -20,7 +20,7 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | First Chat channel-isolation increment locally validated; remaining infrastructure planned |
+| S2 | Small protocol/channel/release helpers | Chat isolation and bounded scheduling locally validated; execution/replay integration planned |
 | S3 | Explicit Buffered execution | Planned; enum value is not yet available |
 | S4 | Proven incremental built-ins and masks | Planned; current Enabled is not certified |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
@@ -62,6 +62,10 @@ After channel isolation, make decoder consumption the scheduling boundary: feed 
 * Collect within size/deadline budgets before committing response headers. Apply the complete existing ordered guard pipeline to semantic content.
 * Replay sanitized deltas and all terminal copies while preserving representable metadata and identity. Reject remote output changes that the adapter cannot map safely.
 * Start with Chat Completions text and explicitly representable mutation kinds. Publish that limited capability matrix; do not imply all remote guards or APIs are supported.
+
+The existing request/backend/idle timeouts are optional. The initial Buffered operation must have an explicit overall request deadline, carried unchanged through collection, guard evaluation and replay preparation; an idle timeout alone is insufficient. Reject missing deadline support before the selected provider operation with an actionable diagnostic, rather than silently collecting indefinitely or inventing a default duration. Also retain the translated body/logger owner through the final verdict instead of consuming and dropping it before inspection.
+
+Bound mutation growth inside the existing ordered regex pipeline, before each replacement allocation. An input-body limit and a final output check cannot prevent repeated replacement rules from expanding intermediate strings. Add a checked path to the shared implementation rather than a second regex engine, with per-field/aggregate accounting and a final serialized replay limit. Preserve the existing order and unrestricted callers outside the new bounded operation. A timeout cannot preempt a synchronous expansion loop, so both limits are required.
 
 **Completion:** local mock-provider HTTP tests prove delayed headers, configured rejection status, sanitized client-parseable SSE, cancellation and bounded exhaustion. Multi-guard tests prove sequential semantics, including later guards matching replacement labels and earlier masks preventing later original-value matches. Old omitted/Disabled and Enabled configuration round trips remain valid with explicit diagnostics for unsupported operations. UI shows actual effective mode and its latency implication.
 
@@ -173,3 +177,28 @@ The architect and independent test engineer reviewed the production change and t
 | Repository format flags and all-target Clippy flags under `--locked --profile ci` | Both passed. |
 
 The S1 PostgreSQL/Keycloak and GitHub CI caveats still apply. No UI files changed in this increment; the prior S1 UI results were not rerun or represented as new results. This increment fixes cross-choice and simple-field mixing, not the candidate-prefix, artificial-boundary or full-response semantics addressed by later stages.
+
+### S2 retention increment — bounded feeds and deterministic scheduling
+
+Implementation and regression tests: [`3107c9dc`](https://github.com/luxms/agentgateway/commit/3107c9dc).
+
+This increment replaces whole-frame copying with a cursor over one unread upstream frame and bounded, contiguous original-wire storage. A feed copies at most 4 KiB and stops at the first CR or LF. The existing SSE decoder alone interprets those delimiters and fields. That distinction matters for control-only records: a decoder call must not absorb a different set of later records merely because the transport grouped more bytes together.
+
+Evaluation decisions use decoded text and the decoder-consumed wire prefix, not unparsed bytes from later events. Approved bytes are released in order; resulting HTTP body frames can be coalesced, while their concatenated SSE bytes remain unchanged. Thresholds and guard windows are independent of transport partitions, including control prefixes and split CRLF. This does not establish candidate commitment: the legacy window engine still has its known sensitive-prefix and artificial-boundary faults.
+
+For the existing event line-byte budget `B`, this wrapper admits at most `4B + 8` bytes into its retained wire storage. Arithmetic is checked before polling upstream. The bound includes a prior consumed prefix below `B`, line-ending/BOM overhead for the current event, and lookahead needed to recognize an excess byte. Each feed checks remaining capacity before appending to both the wire and decoder buffers. Keeping one coalesced wire buffer costs an additional bounded copy and avoids allocating a queue entry for every one-byte transport fragment.
+
+These are bounds on this wrapper's logical working buffers, not on process RSS. The unread source frame, upstream translation buffers, decoder auxiliary allocations, parsed JSON, allocator capacity and client-retained output are distinct. The per-channel state limit from the first S2 increment remains. Test high-water observations report unread input length separately; that length is not a measurement of its backing allocation capacity.
+
+The buffering loop yields after 32 iterations or 64 KiB fed per poll. It wakes itself to resume, stops feeding while evaluation is pending, and does not poll upstream while its current input cursor has unread bytes. These limits do not preempt an individual JSON parse or arbitrary evaluator future. Normal EOF/trailers stop upstream polling but retain the upstream body through final inspection and delivery; rejection, parser failure and cancellation discard unread input and held content. Successful decoder EOF also preserves permitted control-only tails that remain in its source buffer.
+
+The architect and independent test engineer reviewed the production changes and tests. Validation on the final source:
+
+| Check | Result |
+| --- | --- |
+| Focused `llm::policy::streaming` unit tests | 68 passed, including 12 retention/lifetime tests and all previous streaming regressions. |
+| Gateway integration filter `llm_streaming_guard_` | Six passed, including the combined-versus-gated provider-body test. |
+| `cargo test --locked --profile ci --tests --benches --examples` | 4,836 passed, zero failed, six ignored across standard harnesses; includes 2,934 gateway unit and 449 gateway integration tests. Benchmark smoke targets and examples completed. The full run includes final fairness-resumption and server-task cleanup assertions. |
+| Repository format and all-target Clippy checks | Both passed. |
+
+The same unavailable PostgreSQL/Keycloak dependencies and unreported GitHub CI caveats apply. No UI files changed. S2 remains open for a mode-aware execution plan, content/completion classification, replay field associations and mutation budgets. The next implementation step carries the existing mode through runtime before adding the concrete Buffered collector. Incremental edit/commit mapping remains a later S2/S4 requirement; Buffered field coalescing cannot satisfy it. No Buffered value, mutation engine or new protocol coverage is enabled by this increment.

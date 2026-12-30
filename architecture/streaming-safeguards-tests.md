@@ -89,6 +89,22 @@ Use a gateway HTTP integration test to prove that client Chat Completions select
 
 Remote evaluators still receive synthetic text windows, not a complete conversation or protocol-native choice identities. Channel separation may increase their call count. Preserve one evaluator and aggregate outcome per configured guard and response; make no claim of complete contextual equivalence until the Buffered/capability work establishes it.
 
+### Bounded feeds, retention and scheduling
+
+Use the production wrapper, retaining the existing decoder. The first retention increment has these gates:
+
+* Record actual evaluator windows at text sizes 1023/1024/1025 and around the consumed-wire trigger. Compare one frame, per-event delivery, all two-way byte splits and bytewise input. A later unparsed event must not affect the current trigger.
+* Put a control-only prefix longer than the wire trigger between two text deltas. Its grouping with the next data event must not change evaluation windows. Cover LF, CR, CRLF, BOM, ignored fields, multiline data and allowed unterminated `[DONE]`.
+* Exercise worst-case CRLF overhead at the exact counted event-line limit and one byte above it. The raw-wire budget must not incorrectly reject valid events just because newline bytes are excluded from the decoder's line-byte budget.
+* Feed one source frame much larger than the derived retention budget, containing many valid small events. Observe high-water marks in the actual body: bounded wire and decoder lengths, bounded pending semantic text, and a separately reported unread source-frame length. Verify complete unchanged output; do not infer an RSS bound from these counters.
+* An always-ready stream of empty frames must yield, wake and resume to EOF without output or repeated upstream EOF polls. Many tiny events in one large frame must leave work for subsequent polls.
+* Cancellation during a pending evaluator must release its future and an owned unread source allocation. Once upstream EOF is known, retain its body while final evaluation is pending, avoid further reads, and drop it on completion or cancellation.
+* Zero event budget must terminate empty/blank-control streams without a busy loop and reject data. An overflowing derived retention budget must fail before polling upstream or allocating the advertised budget.
+* At the gateway HTTP layer, compare a combined provider body with a provider that waits until the client receives a safe threshold-sized event before sending a later violating event. Both must produce the same safe prefix and rejection. This verifies client-visible behavior; direct body partition tests establish exact transport-partition invariance.
+
+> [!IMPORTANT]
+> These scheduling tests deliberately retain the legacy window semantics. Making their outcome independent of network grouping does not prevent unresolved sensitive prefixes from escaping. The S4 privacy oracle remains a separate, unmet requirement until commitment is implemented.
+
 When the tokenization feature is available, run its existing tests and the marker fixture `Привет <AGW_EMAIL_<request-id>_0> 世界` across every marker split, every transport-byte split, bytewise delivery and interleaved supported fields/tools. Verify exact restored text, invalid/unknown markers, explicit choice completion, raw EOF, `[DONE]`, error events and channel limits. Preserve the distinction between explicit completion flushing a literal incomplete marker and raw truncation failing. New field support requires its own test and signed-content decision; do not treat these results as all-API coverage.
 
 ## S3 — Explicit Buffered mode
@@ -100,6 +116,10 @@ Use a local mock provider that pauses before its last delta and exposes whether 
 3. Repeat with permitted content and `mask`: parse replayed SSE and reconstruct each logical field. Every delta and terminal/aggregate copy must contain the sanitized result, with preserved IDs, finish information and usage.
 4. Test a remote mutation that changes choice cardinality/identity or cannot be projected safely. Return an explicit unsupported-mutation error; never replay original content after a successful mask verdict.
 5. Exercise total response budget, per-event budget, timeout, evaluator error, client disconnect and provider error. Verify bounded retained data and upstream drop/cancellation, without claiming remote generation necessarily stopped.
+
+Prove that periodic provider bytes cannot extend the overall deadline, and that a missing required deadline is rejected before the provider call. Keep the original absolute deadline through collection, guard evaluation and replay preparation. Hold the translated body/logger owner through the final verdict and test its lifetime when evaluation is pending.
+
+Mutation-budget tests must exercise intermediate growth, not only final replay size: repeated rules that expand each character into a replacement label, multiple fields whose combined size crosses the budget, and a later rule matching an earlier replacement. Check growth before allocating the oversized replacement, preserving sequential semantics; a final size check or async timeout alone is insufficient.
 
 Configuration tests cover omitted/default `Disabled`, serialization of all three modes, and monotone merged mode `Buffered > Enabled > Disabled`. Compile the effective global/provider/model attachment: a global fragment that becomes valid under model Buffered must not be rejected prematurely. A failed UI/database save changes neither persisted configuration nor the running generation; revision conflicts remain rejected.
 
