@@ -1,7 +1,7 @@
 //! Incremental SSE decoding for provider streams.
 //!
 //! Events don't depend on how the input is split into reads, and LF, CR and CRLF line endings
-//! are all accepted. Only each event's data is kept.
+//! are all accepted. Event-type capture is opt-in; existing callers receive only data.
 //!
 //! An event over the limit is reported once as [`SseFrame::TooLarge`] and skipped, and decoding
 //! resumes with the next event. The limit counts an event's line bytes, excluding line endings.
@@ -42,6 +42,9 @@ pub struct SseDecoder {
 	searched: usize,
 	event_bytes: usize,
 	data: Data,
+	capture_event_type: bool,
+	current_event_type: Option<Range<usize>>,
+	last_event_type: Option<Bytes>,
 	/// A non-comment line of the current event was read, so input ending now cuts the event.
 	field_pending: bool,
 	/// The last line ended in CR, so a following LF belongs to that ending.
@@ -69,12 +72,28 @@ impl SseDecoder {
 			searched: 0,
 			event_bytes: 0,
 			data: Data::None,
+			capture_event_type: false,
+			current_event_type: None,
+			last_event_type: None,
 			field_pending: false,
 			after_cr: false,
 			at_start: true,
 			skipping: false,
 			skipped_part_of_line: false,
 		}
+	}
+
+	/// Retain the last `event` field for each returned data event. Framing is unchanged.
+	#[must_use]
+	pub const fn with_event_type(mut self) -> Self {
+		self.capture_event_type = true;
+		self
+	}
+
+	/// Raw event-type bytes for the most recently returned data event, when enabled.
+	/// Control-only records do not supply a type to the next data event.
+	pub fn event_type(&self) -> Option<&[u8]> {
+		self.last_event_type.as_deref()
 	}
 }
 
@@ -169,6 +188,19 @@ impl SseDecoder {
 			return None;
 		}
 		self.field_pending = true;
+		if self.capture_event_type {
+			let event_start = if line == b"event" {
+				Some(end)
+			} else {
+				line
+					.strip_prefix(b"event:")
+					.map(|value| end - value.strip_prefix(b" ").unwrap_or(value).len())
+			};
+			if let Some(value) = event_start {
+				self.current_event_type = Some(value..end);
+				return None;
+			}
+		}
 		// Other fields are ignored. Per the SSE spec, a bare `data` is empty and one space after
 		// the colon is dropped.
 		let value = if line == b"data" {
@@ -204,6 +236,11 @@ impl SseDecoder {
 		self.event_bytes = 0;
 		self.field_pending = false;
 		let data = std::mem::replace(&mut self.data, Data::None);
+		let event_type = self.current_event_type.take();
+		if !matches!(data, Data::None) {
+			// Copy only the bounded header value, not a slice retaining the entire raw frame.
+			self.last_event_type = event_type.map(|range| Bytes::copy_from_slice(&src[range]));
+		}
 		let read = std::mem::take(&mut self.read);
 		match data {
 			Data::None => {
@@ -245,6 +282,8 @@ impl SseDecoder {
 		self.skipped_part_of_line = false;
 		self.event_bytes = 0;
 		self.data = Data::None;
+		self.current_event_type = None;
+		self.last_event_type = None;
 		self.field_pending = false;
 		SseFrame::TooLarge
 	}
