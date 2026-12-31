@@ -1,0 +1,111 @@
+# Realtime built-in commitment and ordered mutations
+
+> [!IMPORTANT]
+> **RT2 implemented, independently source-reviewed and locally validated.** The baseline is published RT1 (`4b545b91`). This increment provides progressive enforcement for the five reviewed built-ins. The final full Rust suite passed 5,776 tests with zero failures and seven ignored across 19 harnesses; the focused runtime repeat passed 21 tests. UI lint, 53 unit tests, 135 browser tests and the production build passed. Formatting and schema checks passed, with no schema diff. The final Clippy repeat passed with warnings and disallowed methods/fields denied. These are local results, not publication, CI or deployment claims. Explicit Buffered remains available for admitted HTTP operations; Realtime has no automatic Buffered fallback.
+
+## Capability and remaining scope
+
+The implemented cell is Enabled Realtime response **Messages** text and generated transcript fields, using local SSN, Canadian SIN, credit-card, email and phone rules with Mask, Reject and Audit. Preserve configured rule order, duplicate Mask stages and original guard ordinals across single or multiple guards. Compile the same closed built-in sequence used by the existing native clients; do not copy recognizers or admit arbitrary regex through an approximate frontier.
+
+The runtime must receive the exact effective policy that passed admission for the selected backend. `send_backend_call` resolves backend-preferred policy before Realtime preflight; carry that admitted guard on the successful HTTP 101 response into the existing upgrade context, rather than reconstructing a route-only guard afterward. This particular backend merge selects the backend prompt guard when present; it does not concatenate route/backend guard lists. Preserve that precedence, original upgrade headers and request snapshot, with attempt-local ownership across retries.
+
+RT1 request mutation, complete-message framing, protected-only extension negotiation and scoped writer ownership remain in place. Ordinary HTTP APIs and the existing non-admitted Realtime window path keep their separately disclosed contracts. Response Mask is admitted only for the exact locally validated cell; unsupported contextual/remote masks remain explicit errors. Custom/remote incremental eligibility, response tools, additional request scopes, full audio privacy and token-restoration integration remain required work in the broader goal.
+
+Audio bytes remain opaque and may have reached the client before a transcript becomes available. Transcript masking changes only transcript text; rejecting a transcript cannot retract earlier audio. A blocked response suppresses later associated audio. This is a text inspection guarantee, not an audio sanitization claim.
+
+The admitted mutation cell is plain native text/transcript metadata. Unsupported protected metadata produces an inspection error before releasing its event or completion copy, even when the text does not match. A late extension may terminate after an already sanitized plain prefix, but must not produce an apparently valid signed completion. This is an unsupported-format error, not a late Mask-to-Reject promotion; the stable-Mask ordering policy remains unchanged. Reject/Audit preserve this metadata.
+
+The checks cover response event envelopes, created/done response objects, assistant message items and their content parts, and explicit content-part events. Within those objects, the recognized families are:
+
+- Signature keys `signature`, `thoughtSignature`, `thought_signature`, `reasoning_signature` and `fingerprint`, using the existing shared predicate: null or an empty string is absent; any other nonnull value is unsupported for Mask.
+- Encryption keys `encrypted_content`, `encryptedContent` and `encrypted`, with the same emptiness rule.
+- `annotations`, `citations`, `logprobs`, `logprobsResult` and `logprobs_result`: null or an empty array is absent; nonempty values and wrong types are unsupported for Mask.
+
+Checks recurse only through concrete compatibility envelopes `extra_content`, `extraContent` and `google`. Generic user-defined `metadata` maps are not signature envelopes: a tag such as `metadata.signature` is preserved and does not prevent masking. The check does not recursively inspect user text or opaque function/audio payloads. Exact locations, empty controls and late observations have explicit acceptance gates; broader signed-field support remains an open capability task.
+
+## Minimal reuse seam
+
+The relevant existing implementations are [MaskPipeline](../crates/agentgateway/src/llm/policy/streaming_mask_pipeline.rs), the extracted [SequenceEvidence](../crates/agentgateway/src/llm/policy/streaming_sequence_evidence.rs) and its [CommittedChatInspection](../crates/agentgateway/src/llm/policy/streaming_committed_chat.rs) consumer, the [Realtime identity ledger](../crates/agentgateway/src/parse/websocket/realtime_response.rs), and the [WebSocket proxy](../crates/agentgateway/src/parse/websocket.rs).
+
+`SequenceEvidence` has been extracted from the existing sequence ledger, with the SSE consumer converted in the same change; this extraction is source-reviewed and included in the passing full local suite. Keep SSE-specific scoped-stage caches, channel iteration and cleanup/drain cursors in their current owner. The shared evidence API is:
+
+- `new(actions: Arc<[BuiltinGuardAction]>)`; construction charges its guard records before allocation.
+- `masks_may_reject()` configures the existing native SSE exception before observation. Plain admitted Realtime text uses the default stable-Mask semantics.
+- `observe(guard, event, effective_action) -> Result<bool>` records a factual effect and reports whether cleanup control changed.
+- `candidate()`, `revision()`, `audit_hit(index)`, `winner(completed)`, `outcome(index, completed)` and `mark_prepared(event)` preserve the existing ordering and sparse-abort rules.
+
+A narrow `policy/realtime_sequence.rs` facade exposes the existing concrete pipeline to the Realtime owner. Reuse `register_event_field`, `input_len`, `append`, `step`, `finish`, `reconcile_step`, `field_text`, `release_field` and existing accounting/effect accessors. The pipeline is already the detector scheduler; do not build a second matcher, ordered evaluator or transport wrapper. There are no synthetic SSE records and no conversion of native WebSocket events into lossy Chat messages.
+
+The facade keeps one evidence scope per known response and concrete channel pipelines. The existing connection ledger retains item ownership and the global wire FIFO. Its cooperative driver finishes current bounded work before accepting another semantic event, yields after each actual Phone row and after a bounded batch of ordinary steps, and never starts another Card/Phone job while one owns pending work. Reconciliation visits bounded channel/stage records and drains newly actionable pipelines before admitting more text.
+
+## Identity, fresh text and closure
+
+A protected channel is `(response_id, output_index, item_id, content_index, kind)`, where kind distinguishes text from generated transcript. Item ownership and duplicate/lifecycle validation reuse RT1; independent channels never concatenate. A delta advances a checked absolute source offset. A complete snapshot must agree with the active original prefix and contributes only its genuinely new suffix to recognition.
+
+Classification emits concrete work and copy descriptors, conceptually:
+
+- `Text(channel, source_range, event_owner, destination)` for a fresh nonempty suffix.
+- `Finish(channel)` for actual text/part/item closure, including events without fresh text.
+- `EndResponse(status)` only for a valid response terminal, after all terminal-copy fields have been classified.
+- A copy dependency for every original delta/full-copy destination, even when it contributes no new source.
+
+Register owners immediately before their input is fed; duplicate snapshots and empty strings do not create artificial lexical ends. A semantic field ends at its actual protocol closure, not at a frame, event, evaluation threshold or FIFO pressure boundary. Finish all remaining channels on a valid `response.done` and drain their pending work before deciding completion.
+
+A valid `response.done` with completed, incomplete or cancelled status closes every produced semantic field and drains genuine finish work, including open detector candidates. It settles factual configured outcomes over the complete text actually produced and preserves the provider status; completed inspection does not mean successful model generation. An operation with no inspected nonempty text emits no verdict. An unblocked failed terminal, provider error, malformed event or transport truncation fails inspection without manufacturing field completion or Allows; only previously established sparse evidence is eligible. A previously blocked response continues to suppress owned copies. Usage observation never authorizes forwarding a blocked terminal.
+
+Unbound in-progress assistant items remain bounded and held until ownership or semantic completion. A complete assistant copy without response ownership is a standalone complete-copy operation: inspect its independent fields in configured order and do not invent a cancellation ID or claim precedence over an unknown future response. Once ownership becomes known, blocked-item tombstones propagate containment as in RT1.
+
+## Projection of every copy
+
+Each active channel retains bounded original text for snapshot reconciliation and a bounded transformed archive for repeated-copy projection. Original wire destinations remain concrete JSON locations; raw event IDs, item IDs, ordering, metadata and opaque audio/tool values are preserved.
+
+The pipeline emits each replacement once at its original owner and deletes covered continuation text. Keep completed owner output charged in the pipeline until its original event reaches connection FIFO preparation. Only then append that owner's transformed output to the archive. Require each fresh source range to start at the previously projected original endpoint; a full snapshot must end at the current projected endpoint. A delta uses its owner output and a full snapshot uses the archive at that FIFO position.
+
+Appending transformed history as soon as a pipeline field finishes would be incorrect: an earlier snapshot may still wait behind another channel, and would then see future text. FIFO-only archive updates avoid a second endpoint map while preserving exact earlier snapshots. Duplicate copies add dependencies but never rerun the detector or append transformed history again. Empty unchanged fields remain unchanged.
+
+Before releasing a message, validate every replacement destination, checked aggregate encoded size and dependency transition. Serialize changed JSON with a bounded writer and encode a valid unmasked server WebSocket message; unchanged messages preserve their original raw framing. A message containing several channels is atomic: no original protected destination escapes because another field is ready. Publish prepared evidence only after successful projection/preparation at the established wire-queue handoff. Serialization/resource failures must not publish final Allows or claim an unapplied Mask.
+
+## Response-wide guard precedence
+
+Each response shares one configured-order evidence scope across all its channels. Mask stages transform input for later stages; Audit probes pass their committed view unchanged. Positive Audit can deactivate that guard's probes across this response, but not another response. No applicable stages means unchanged passage, or a discard sink after suppression, rather than accidental inspection by a different scope.
+
+A later configured Reject is immediately sufficient to suppress further wire for that response. It is not always sufficient to choose the configured rejection body or cancel upstream. Earlier guards may still inspect future items. Keep bounded earlier-stage inspection alive, discard dead output and prune stages at/after the tentative candidate. **Do not send `response.cancel` until the winner is settled**: premature cancellation would remove the evidence needed to honor earlier configured guards.
+
+The shared ledger settles early only when every preceding outcome is already final under stable-Mask/Audit semantics; otherwise a valid response terminal and drained semantic work settle it. Render the actual winning guard's configured rejection once. Cancel that concrete response ID only while the provider response is still active. A finding settled by `response.done`, or by a later complete-copy inspection of an already terminal response, blocks the copy without sending a stale upstream cancellation. Ledger ownership and blocked tombstones remain intact. Other response scopes continue. Complete outcomes cover only the visited guard prefix; never log speculative later guards.
+
+On error/disconnect, use shared sparse evidence: stable positive Audit and prepared Mask before the first configured Reject, without unknown Allows or an unfinalized Reject. Emit before the owning logger is destroyed. The Realtime owner tracks whether any nonempty text was inspected: an empty or metadata-only operation emits no verdict. A nonempty completed scope produces one factual outcome per visited configured guard, once. Metrics record those outcomes per scope. Accumulate log entries in a temporary scope log bounded by admitted guard count, then reuse `merge_most_severe_guardrails` to retain only the most severe outcome per existing `(phase, guard kind)` key in the connection log. The shared log is a bounded severity summary, not an ordered response/guard history; its entries do not expose response scope, guard ordinal or partial flags. Copying evidence into a replacement scope must not re-emit its original completed outcomes.
+
+## Retirement and later complete copies
+
+After terminal processing and retirement of all dependent wire records, drop that response's original/transformed text and pipeline state. Keep bounded ownership, closure and blocked tombstones. Cumulative inspected session text may exceed B; lifetime identity quotas remain explicit and fail closed rather than silently forgetting a blocked identity.
+
+A later complete retrieval or repeated terminal copy is a **fresh bounded complete-copy inspection operation** under the same configured policy. It is not a byte-equality check against text that was deliberately retired, and it must not reuse an earlier Allow to skip inspection. A repeated response terminal inspects all supplied item fields together; an individual retrieval inspects that item's fields together. Reapply masks to the provided original copy and preserve all of its concrete destinations.
+
+The fresh operation has fresh evidence and contributes only its own factual outcomes and metrics; it does not re-emit the original operation's outcomes. Connection logs merge these fresh results into the same bounded severity summary. Repeated retrievals must not grow a lifetime outcome vector, even when their text/history has already retired. The existing entry schema does not identify a response or distinguish an original operation from a later complete-copy inspection. A new finding blocks its copy and retains containment for the known identity. Existing blocked identities bypass neither suppression nor tombstone checks. Late deltas, reopening and new channels after terminal remain invalid. Standalone complete copies may be buffered as whole bounded messages; this does not permit disguising ordinary live delta inspection as whole-response buffering.
+
+## Aggregate resource and fairness contract
+
+Do not give each active response an independently uncharged B. The connection owner maintains checked aggregate charges across all response scopes and standalone-copy work:
+
+- Original active semantic histories share B; transformed histories share a separate B.
+- Pipeline retained source, queues, output fragments and finite scratch use the existing shared B contract, with one derived Phone workspace across the connection.
+- Original held wire and retained decoded/projected event values each have a separate 2B allowance. Every outgoing JSON payload must fit B before framing; its temporary unmasked frame is at most B + 10 bytes. Multi-field projection checks the final aggregate serialized size before copying replacements, so a growing field does not incorrectly fail when another field shrinks.
+- Ready `Forward` frames have a separate, fixed per-`process` allowance. At entry, let W be retained original wire bytes, R the incoming raw message bytes, and N the retained event count. The checked allowance is **F = 15 × (W + R) + 10 × (N + 1)**. Charge actual forwarded frame lengths before each insertion into the returned batch; removing a held event never replenishes this allowance. The largest current fixed marker is the 15-byte `<EMAIL_ADDRESS>`; the other four are shorter. The extra ten bytes per record cover an unmasked server frame header. This conservative factor covers repeated short prefix snapshots that each own a whole marker completed by a later suffix; a threefold expansion assumption for each fragment would not suffice. No empty source copy manufactures a marker, and the current fixed markers cannot be recursively matched by later built-in stages. The maximum must remain coupled to the closed marker set when it changes.
+- Identity strings and provisional unbound values each share a separate B allowance. Identity records, live operations, held events, aggregate pipeline records and aggregate edits each use their existing max(1, floor(B / 64)) caps; held ownership references use max(1, floor(B / 16)). These are separate component quotas, not one interchangeable pool.
+- Sequence metadata is charged across the connection: 96 bytes per configured guard per live operation and 96 bytes per retained stage per channel, within B. Check raw stage/guard cardinality before allocating, preserving duplicate stages.
+- Release, reconciliation, suppression and terminal cleanup update cached aggregate charges by checked deltas. Preflight retirement and all other fallible work before publishing prepared tickets or settled outcomes. The shared work counter persists across chunks and fields, yielding after an actual Phone row or 32 driver steps; bounded setup, serialization and individual parser calls are not a wall-clock latency guarantee.
+
+These are logical component limits, not a process RSS ceiling or allocator-capacity accounting. The ready batch is O(B), not a record-count × maximum-event-size allocation: held W is at most 2B, incoming raw R remains subject to RT1's 8B + 14 framing cap, and N has the existing event cap. One currently prepared frame is bounded separately while the batch is charged. Reuse RT1 framing and two-message transport queues. A single active original/transformed history can exhaust its component bound; retired responses do not consume a cumulative text budget. Identity tombstones still have a connection-lifetime quota. No scanner work runs after its response has been pruned or its owner dropped. Cancellation drops the sole pending workspace and all retained event/history owners; scoped bounded teardown remains unchanged.
+
+## Acceptance gates and coverage
+
+1. Authored complete-response oracle: each text/transcript part is an independent semantic field, all five built-ins and all actions, single/multiple guards, duplicate rules and transformed-order creation/removal. No same-implementation collector oracle alone.
+2. Actual progressive delivery: paused providers receive/emit safe text and final mask markers before response.done; all semantic cuts and representative bytewise/fragmented transport cuts agree. Reject never releases source beyond its proven safe frontier; open email/card components produce one marker as they extend.
+3. All-copy projection: deltas, text/part/item done, final-only suffixes, response.done, and queued earlier snapshots while later source advances. Reassembled deltas and every complete copy equal the authored transformed value; no repeated recognition or future-text injection.
+4. Configured precedence: later observed Reject followed by an earlier guard's future match, mixed Mask/Audit/Reject, multiple items/responses, and suppressed output while draining. Assert no early cancel truncates the earlier guard, exact winning CEL response, and no later speculative outcomes.
+5. Lifecycle: text.done is not response completion; incomplete/cancelled terminal completion, failed/error/truncated transport, actual pending Card/Phone cancellation, unbound binding/complete copies and scoped logger destruction.
+6. Retirement: many completed responses cumulatively exceed B; later safe and newly sensitive complete copies are freshly inspected, masks are reapplied, blocked IDs never reopen, and original completion outcomes are not duplicated, metrics reflect fresh factual scopes and connection-log cardinality stays bounded.
+7. Resource witnesses: concurrent scopes hit a genuine aggregate limit, exact source/transformed history bounds, stage/evidence admission, atomic multi-field projection, FIFO pressure, copy-descriptor quotas and terminal work without synthetic records. Failures release no original sensitive payload or invented Allow.
+8. Real HTTP 101 and duplex fixtures: actual client/server bytes, masking direction, preserved controls/audio, protected extension behavior, progress, error delivery, bounded backpressure teardown and request-path nonregression. Audio preservation tests carry an explicit no-audio-privacy assertion.
+
+The locally validated increment includes shared-evidence extraction, Realtime semantic integration, admission and the integrated five-detector action/order/copy/progress tests. The cancellation fixture observes actual pending Card and Phone work across real yields; the ordinary-work fixture exceeds the cooperative step budget with duplicate SSN stages and observes a ready peer task running. Those fixture corrections did not change production behavior. This completes the reviewed RT2 cell, not the broader S2–S6 objective or the remaining capabilities listed above.

@@ -581,3 +581,31 @@ Local final-source validation (2027-01-01, Mac local time):
 Local artifacts: `/tmp/streaming-safeguards-rt1-final-tests.log`, `/tmp/streaming-safeguards-rt1-clippy-final.log`, `/tmp/streaming-safeguards-rt1-fmt-final.log`, `/tmp/streaming-safeguards-rt1-schema.log` and `/tmp/streaming-safeguards-rt1-final-source.json`. GitHub CI and deployment are separate evidence.
 
 These tests establish the exercised wire and lifecycle behavior. They do not establish live-provider compatibility, audio privacy, exhaustive RFC close-status validation, historical byte equality after retirement, hard RSS/CPU ceilings, or safe legacy-window release. A prior actual window Allow can remain in telemetry after a later protocol failure; zero-inspection failures must not invent an Allow. Optional PostgreSQL/Keycloak and live-cloud prerequisites were not enabled. This stage changes no UI source or public schema, and no new browser/deployment result is claimed.
+
+
+## RT2 acceptance evidence
+
+**Locally validated.** Tests exercise the production Realtime owner with actual WebSocket framing and an independently authored complete-policy oracle. Each response part/transcript remains an independent Messages field in the oracle.
+
+- [Runtime/duplex tests](../crates/agentgateway/src/parse/websocket/realtime_incremental_tests.rs): all five detectors/actions and scalar cuts; all 25 ordered Mask pairs; transport cuts/UTF-8 fragmentation; per-step privacy and early sanitized progress; every covered copy; configured future-guard precedence; independent channels; exact unchanged wire; bounded connection logs and per-scope metrics; valid partial terminal statuses versus failed/disconnected operations; long marker continuation; actual pending Card/Phone cancellation; and ready-task scheduling during a large simple event.
+- [HTTP 101 cases](../crates/agentgateway/tests/tests/llm_realtime_incremental.rs): provider-paused early Mask delivery, targeted cancellation with the correct winner, final-only/retrieval/transcript copies, unchanged Disabled behavior, and actual backend-only/replacement/Disabled/empty policy selection and extension negotiation.
+- Shared evidence and concrete facade invariants cover partial outcomes, immutable-Mask behavior preserved for existing HTTP consumers, marker ownership, metadata/cardinality boundaries and unsupported immutable metadata.
+- Resource fixtures use real framed events and positive controls: aggregate active histories, terminal history retirement, atomic final event growth/shrink, discarded-batch evidence, and prepared output ownership. These are logical component/fairness checks, not hard RSS or wall-clock guarantees.
+
+Keep the existing RT1 request, framing, compression and backpressure regressions. UI coverage asserts both the new Realtime description and its explicit audio limitation while retaining Buffered controls. Final broad Rust, lint, format, schema and browser results belong to the matching source snapshot in the implementation record; an early exploratory selector is not the final gate.
+
+Local final-source validation (2027-01-01):
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,776 passed, 0 failed, 7 ignored, 19 harnesses**; 50 additional cases over RT1. |
+| Focused `realtime_incremental` runtime tests | **21 passed**; includes actual pending Card/Phone cancellation and ready-task scheduling. |
+| Clippy with warnings/disallowed methods/fields denied | Passed on the final source snapshot. |
+| Repository `cargo fmt --check` | Passed. |
+| `cargo run --locked --profile ci -p xtask -- schema` | Passed; no generated schema diff. |
+| UI `pnpm lint`, `CI=1 pnpm test:e2e`, `pnpm build` | **53 unit tests**, typecheck/Biome, **135 browser tests** and production build passed. |
+| Source identity | All **695 Rust/manifest hashes** matched the final verified snapshot after the gates; Rust 1.100.0. |
+
+Local logs: `/tmp/streaming-safeguards-rt2-final-tests-second.log`, `/tmp/streaming-safeguards-rt2-fixture-tests.log`, `/tmp/streaming-safeguards-rt2-clippy-second.log`, `/tmp/streaming-safeguards-rt2-fmt-check.log`, `/tmp/streaming-safeguards-rt2-schema.log`, `/tmp/streaming-safeguards-rt2-ui-{lint,e2e,build}.log`; source manifest `/tmp/streaming-safeguards-rt2-final-source.json`.
+
+The first broad run exposed two test-fixture defects: the cooperative-work fixture did not reach the actual yield threshold, and cancellation was sampled before actual pending scanner work. The corrected fixtures retain real scheduling/privacy assertions and observe owned Card/Phone work; the final full repeat above passed without production changes for those corrections. Node 26.13.0/pnpm 12.18.0 differ from the pinned 26.15.0/12.29.0; tool versions and lockfiles were not changed. Default-member Rust gates exclude xtask/fuzz; optional PostgreSQL/Keycloak/live-cloud prerequisites were not enabled. Browser configuration APIs and provider peers are local fixtures. These are local validation results, not GitHub CI, live-provider, deployment or hard RSS/latency guarantees.

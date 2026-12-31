@@ -1,7 +1,7 @@
 # Realtime guard lifecycle and request mutations
 
 > [!IMPORTANT]
-> RT1 is implemented, independently source-reviewed and locally validated: 5,726 Rust tests passed, 7 ignored, with lint, formatting and schema gates passed. It repairs existing WebSocket guard behavior; it does not establish verified incremental release frontiers or complete S5. RT2 remains required. Explicit Buffered remains available for admitted HTTP operations, with no automatic fallback from Realtime.
+> RT1 is implemented, independently source-reviewed and locally validated: 5,726 Rust tests passed, 7 ignored, with lint, formatting and schema gates passed. It repairs existing WebSocket guard behavior; it does not establish verified incremental release frontiers or complete S5. This document preserves the RT1 checkpoint; the subsequent [locally validated RT2 implementation](streaming-safeguards-realtime-incremental.md) delivers built-in incremental release and ordered settlement. Explicit Buffered remains available for admitted HTTP operations, with no automatic fallback from Realtime.
 
 Review IDs: **SG-42** request mutation/mapping; **SG-43** complete-message framing/extension negotiation; **SG-44** response identity/copies/cancellation; **SG-45** scoped writer teardown. Commit and regression links are tracked in the [review map](streaming-safeguards-review-map.md); local execution evidence is recorded in the [implementation plan](streaming-safeguards-implementation.md#rt1--existing-realtime-containment-repairs-sg-42sg-45).
 
@@ -68,7 +68,9 @@ Reader and writer futures remain scoped inside the proxy future; no writer task 
 - Real duplex and HTTP 101 fixtures exercise allowed traffic, intervention delivery, pending asynchronous evaluation, disconnection, backpressure and task cancellation. Tests assert actual forwarded bytes and owner outcomes, not only helper return values.
 - Boundary tests distinguish message bytes, retained event/identity quotas and service failures. Provider status, usage and cancellation assertions must describe what was observed, without claiming remote inference cancellation.
 
-## RT2 and remaining scope
+## RT2 requirements at the RT1 checkpoint
+
+The [subsequent RT2 contract](streaming-safeguards-realtime-incremental.md) records delivery and local validation of these built-in requirements. The remaining unsupported capabilities stay explicit.
 
 RT1 retains the legacy window evaluator for admitted Realtime response text. It does not prove that overlap prevents a sensitive prefix from escaping, that an artificial window edge is a real lexical boundary, or that ordered guards have complete-response precedence over future text. These limitations remain explicit even after terminal-copy containment is fixed.
 
