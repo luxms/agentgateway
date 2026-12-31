@@ -4036,7 +4036,7 @@ fn streaming_response_scope_validation() {
 				result
 					.unwrap_err()
 					.to_string()
-					.contains("streaming response guards only support the messages scope")
+					.contains("streaming response guards support messages")
 			);
 		}
 		let mut config = config;
@@ -5788,4 +5788,37 @@ fn mask_guard_capability_never_promotes_mixed_custom_empty_or_other_scopes() {
 			);
 		}
 	}
+}
+
+#[test]
+fn buffered_chat_tools_scope_admission_preserves_modes_and_remote_restrictions() {
+	for action in ["mask", "reject", "audit"] {
+		for scopes in [
+			serde_json::json!(["toolInput"]),
+			serde_json::json!(["messages", "toolInput"]),
+		] {
+			let response = serde_json::json!([{"scope":scopes,"regex":{"action":action,"rules":[{"builtin":"email"},{"pattern":"secret.*END"}]}}]);
+			let mut guard: PromptGuard =
+				serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":response}))
+					.unwrap();
+			guard.validate().unwrap();
+			guard.streaming = PromptGuardStreamingMode::Enabled;
+			assert!(guard.validate().is_err());
+			guard.streaming = PromptGuardStreamingMode::Disabled;
+			guard.validate().unwrap();
+		}
+	}
+	for scope in ["toolOutput", "systemPrompt"] {
+		let guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[{"scope":["messages",scope],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]})).unwrap();
+		assert!(guard.validate().is_err());
+	}
+	let mut remote = serde_json::json!({"bedrockGuardrails":{"guardrailIdentifier":"g","guardrailVersion":"1","region":"us-east-1"},"scope":["toolInput"]});
+	let guard: PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[remote.clone()]}))
+			.unwrap();
+	guard.validate_fragment().unwrap();
+	assert!(guard.validate().is_err());
+	remote["scope"] = serde_json::json!(["messages"]);
+	let guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[remote,{"scope":["toolInput"],"regex":{"rules":[{"builtin":"email"}]}}]})).unwrap();
+	guard.validate().unwrap();
 }

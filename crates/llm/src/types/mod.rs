@@ -126,8 +126,10 @@ pub enum ContentScope {
 	ToolOutput,
 	/// Tool call arguments.
 	///
-	/// In APIs that send tool arguments as opaque JSON, such as Completions, the arguments are masked as a single string,
-	/// meaning a prompt guard has the potential to rewrite the arguments into invalid JSON.
+	/// Ordinary Completions guards inspect opaque encoded arguments as one string,
+	/// so a mask may produce invalid JSON. Explicit Buffered streaming Chat guards
+	/// instead inspect decoded JSON string values and re-encode changed arguments;
+	/// object keys and non-string values are not inspected.
 	ToolInput,
 }
 

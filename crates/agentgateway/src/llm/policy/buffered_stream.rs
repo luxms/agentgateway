@@ -19,14 +19,22 @@ pub(crate) async fn collect<B>(
 	body: &mut B,
 	limit: usize,
 	format: InputFormat,
+	inspect_tools: bool,
 ) -> Result<BufferedStream, crate::http::Error>
 where
 	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
 {
+	if inspect_tools && format != InputFormat::Completions {
+		return Err(crate::http::Error::new(std::io::Error::other(
+			"Buffered toolInput inspection requires Chat Completions",
+		)));
+	}
 	match format {
-		InputFormat::Completions => Ok(BufferedStream::Chat(Box::new(
-			buffered_chat::collect(body, limit).await?,
-		))),
+		InputFormat::Completions => Ok(BufferedStream::Chat(Box::new(if inspect_tools {
+			buffered_chat::collect_with_tools(body, limit).await?
+		} else {
+			buffered_chat::collect(body, limit).await?
+		}))),
 		InputFormat::Responses => Ok(BufferedStream::Responses(Box::new(
 			buffered_responses::collect(body, limit).await?,
 		))),

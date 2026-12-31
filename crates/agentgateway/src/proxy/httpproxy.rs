@@ -642,6 +642,17 @@ fn streaming_response_guard_plan(
 	match guard.streaming {
 		Mode::Disabled => Ok(Plan::Disabled),
 		Mode::Enabled => {
+			if (streaming || input_format == InputFormat::Realtime)
+				&& guard.response.iter().any(|guard| {
+					guard
+						.scope
+						.iter()
+						.any(|scope| *scope != agent_llm::ContentScope::Messages)
+				}) {
+				guard.validate().map_err(|reason| {
+					ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::new(reason)))
+				})?;
+			}
 			let masks = guard.response.iter().any(|guard| {
 				matches!(
 					&guard.kind,
@@ -722,6 +733,18 @@ fn streaming_response_guard_plan(
 			guard.validate().map_err(|reason| {
 				ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::new(reason)))
 			})?;
+			if input_format != InputFormat::Completions
+				&& guard
+					.response
+					.iter()
+					.any(|guard| guard.scope.contains(&agent_llm::ContentScope::ToolInput))
+			{
+				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+					strng::literal!(
+						"Buffered toolInput guards currently support Chat Completions function arguments only"
+					),
+				)));
+			}
 			let deadline = deadline
 				.ok_or_else(|| {
 					ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::literal!(
@@ -4598,7 +4621,6 @@ mod tests {
 			serde_json::json!([single, {"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}]),
 			serde_json::json!([{"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}]),
 			serde_json::json!([{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
-			serde_json::json!([{"scope":["messages","toolInput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
 		] {
 			let guard =
 				serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
@@ -5245,6 +5267,82 @@ mod tests {
 				.unwrap(),
 			Plan::Disabled
 		);
+	}
+
+	#[test]
+	fn buffered_chat_tools_plan_checks_scope_protocol_mode_and_deadline() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let deadline = http::filters::RequestDeadline(
+			std::time::Instant::now() + std::time::Duration::from_secs(30),
+		);
+		for action in ["mask", "reject", "audit"] {
+			for scope in [
+				serde_json::json!(["toolInput"]),
+				serde_json::json!(["messages", "toolInput"]),
+			] {
+				let mut guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[{"scope":scope,"regex":{"action":action,"rules":[{"builtin":"email"}]}}]})).unwrap();
+				assert_eq!(
+					super::streaming_response_guard_plan(
+						Some(&guard),
+						llm::InputFormat::Completions,
+						true,
+						Some(&deadline)
+					)
+					.unwrap(),
+					Plan::Buffered {
+						deadline: deadline.0.into()
+					}
+				);
+				assert!(
+					super::streaming_response_guard_plan(
+						Some(&guard),
+						llm::InputFormat::Completions,
+						true,
+						None
+					)
+					.is_err()
+				);
+				for format in [
+					llm::InputFormat::Responses,
+					llm::InputFormat::Messages,
+					llm::InputFormat::GenerateContent,
+					llm::InputFormat::Realtime,
+					llm::InputFormat::Detect(None),
+				] {
+					assert!(
+						super::streaming_response_guard_plan(Some(&guard), format, true, Some(&deadline))
+							.is_err()
+					);
+					if format != llm::InputFormat::Realtime {
+						assert_eq!(
+							super::streaming_response_guard_plan(Some(&guard), format, false, None).unwrap(),
+							Plan::Disabled
+						);
+					}
+				}
+				guard.streaming = PromptGuardStreamingMode::Enabled;
+				assert!(
+					super::streaming_response_guard_plan(
+						Some(&guard),
+						llm::InputFormat::Completions,
+						true,
+						None
+					)
+					.is_err()
+				);
+				guard.streaming = PromptGuardStreamingMode::Disabled;
+				assert_eq!(
+					super::streaming_response_guard_plan(
+						Some(&guard),
+						llm::InputFormat::Completions,
+						true,
+						None
+					)
+					.unwrap(),
+					Plan::Disabled
+				);
+			}
+		}
 	}
 
 	#[test]

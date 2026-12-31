@@ -3863,9 +3863,13 @@ impl AIProvider {
 			};
 			check_deadline()?;
 			let verdict = tokio::time::timeout_at(deadline, async {
-				let mut collected = policy::buffered_stream::collect(resp.body_mut(), buffer, input_format)
-					.await
-					.map_err(AIError::ResponseDecoding)?;
+				let inspect_tools = guards
+					.iter()
+					.any(|guard| guard.scope.contains(&agent_llm::ContentScope::ToolInput));
+				let mut collected =
+					policy::buffered_stream::collect(resp.body_mut(), buffer, input_format, inspect_tools)
+						.await
+						.map_err(AIError::ResponseDecoding)?;
 				check_deadline()?;
 				let mut guarded = collected.guard_response();
 				let mut completed = guarded.to_llm_response(LogContentFields::default());

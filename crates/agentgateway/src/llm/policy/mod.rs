@@ -93,6 +93,7 @@ pub(crate) mod buffered_responses;
 mod buffered_sse;
 pub(crate) mod buffered_stream;
 mod chat_events;
+mod chat_tool_events;
 mod generate_content_events;
 mod google_model_armor;
 mod messages_events;
@@ -380,13 +381,14 @@ impl PromptGuard {
 		let verified_mask =
 			self.streaming.is_enabled() && VerifiedBuiltinSequence::from_guards(&self.response).is_some();
 		for (index, guard) in self.response.iter().enumerate() {
-			if !self.streaming.is_disabled()
-				&& guard
-					.scope
-					.iter()
-					.any(|scope| *scope != ContentScope::Messages)
-			{
-				return Err("streaming response guards only support the messages scope".into());
+			if !self.streaming.is_disabled() {
+				let buffered_tools = self.streaming == PromptGuardStreamingMode::Buffered
+					&& matches!(guard.kind, ResponseGuardKind::Regex(_));
+				if guard.scope.iter().any(|scope| {
+					*scope != ContentScope::Messages && !(buffered_tools && *scope == ContentScope::ToolInput)
+				}) {
+					return Err("streaming response guards support messages; Buffered Chat local regex and built-in guards additionally support toolInput".into());
+				}
 			}
 			if self.streaming.is_enabled()
 				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
@@ -411,8 +413,9 @@ pub enum PromptGuardStreamingMode {
 	/// Apply prompt guards to streaming responses and realtime websocket messages.
 	#[serde(rename = "Enabled")]
 	Enabled,
-	/// Inspect complete Chat Completions message fields before sending any response bytes.
-	/// Requires an explicit request timeout and supports local regex and built-in guards.
+	/// Inspect complete supported streamed responses before sending headers or content.
+	/// Requires an explicit request timeout. Chat local toolInput guards inspect decoded
+	/// function-argument string values; supported remote guards inspect messages only.
 	#[serde(rename = "Buffered")]
 	Buffered,
 }
