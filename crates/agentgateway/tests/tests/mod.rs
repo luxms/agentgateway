@@ -46,3 +46,5 @@ mod llm_buffered_messages;
 mod llm_streaming_responses;
 
 mod llm_streaming_messages;
+
+mod llm_buffered_generate_content;

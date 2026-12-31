@@ -702,11 +702,14 @@ fn streaming_response_guard_plan(
 		Mode::Buffered => {
 			if !matches!(
 				input_format,
-				InputFormat::Completions | InputFormat::Responses | InputFormat::Messages
+				InputFormat::Completions
+					| InputFormat::Responses
+					| InputFormat::Messages
+					| InputFormat::GenerateContent
 			) {
 				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 					strng::literal!(
-						"Buffered response guards currently support streaming Chat Completions, Responses and Messages message text only"
+						"Buffered response guards currently support streaming Chat Completions, Responses, Messages and Gemini GenerateContent message text only"
 					),
 				)));
 			}
@@ -5149,6 +5152,7 @@ mod tests {
 			llm::InputFormat::Completions,
 			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
 		] {
 			let plan =
 				|deadline| super::streaming_response_guard_plan(Some(&guard), format, true, deadline);
@@ -5177,6 +5181,7 @@ mod tests {
 		for input in [
 			llm::InputFormat::Completions,
 			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Responses,
 		] {
 			assert_eq!(
@@ -5187,11 +5192,7 @@ mod tests {
 		let deadline = http::filters::RequestDeadline(
 			std::time::Instant::now() + std::time::Duration::from_secs(30),
 		);
-		for input in [
-			llm::InputFormat::GenerateContent,
-			llm::InputFormat::Realtime,
-			llm::InputFormat::Detect(None),
-		] {
+		for input in [llm::InputFormat::Realtime, llm::InputFormat::Detect(None)] {
 			assert!(
 				super::streaming_response_guard_plan(Some(&guard), input, true, Some(&deadline)).is_err()
 			);

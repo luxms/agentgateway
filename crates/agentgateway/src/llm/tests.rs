@@ -5904,3 +5904,5 @@ mod buffered_messages_tests;
 mod incremental_responses_tests;
 
 mod streaming_messages_tests;
+
+mod buffered_generate_content_tests;
