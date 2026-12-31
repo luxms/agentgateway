@@ -385,7 +385,7 @@ The scanner preserves one source cursor per stored pattern and advances it throu
 
 Raw candidates per scan and retained mask components have distinct quotas. An extension does not consume another component slot; new disjoint components are checked before insertion. Exact limits, genuine candidate/working exhaustion, full queues and head-of-line retention remain test obligations. No privacy or protocol guarantee is inferred from an internal helper alone.
 
-The card scan quantum is also constrained by the existing raw-candidate budget. With five patterns whose non-overlapping raw matches are at least 13 bytes long, a stable-frontier advance of `D` bytes admits at most `5 * ceil(D / 13)` newly settled raw matches. UTF-8 alignment can add at most three bytes to the frontier advance. The implementation therefore limits an ordinary scan's input to `13 * floor(K / pattern_count) - 3` where positive, in addition to existing context and 4 KiB limits. This prevents a gateway-selected batch from exhausting `K` when smaller batches of the same admitted delta would pass. Deliberately tiny quotas and terminal candidate bursts retain explicit budget errors; they are not silently increased.
+The card scan quantum is also constrained by the existing raw-candidate budget. With five patterns whose non-overlapping raw matches are at least 13 bytes long, a stable-frontier advance of `D` bytes admits at most `5 * ceil(D / 13)` newly settled raw matches. UTF-8 alignment can add at most three bytes to the frontier advance. The implementation therefore limits an ordinary scan's input to `13 * floor(K / pattern_count) - 3` where positive, in addition to existing context and 4 KiB limits. This prevents a gateway-selected batch from exhausting `K` when smaller batches of the same admitted delta would pass. At SG-16, deliberately tiny quotas and terminal candidate bursts retained explicit budget errors. SG-21 supersedes that runtime batching limitation with resumable Card steps under the unchanged per-step allowance; actual retained-component, byte and output limits still apply.
 
 The regression gate must compare one admissible approximately 2,000-byte card-list delta against many smaller deltas at the same `B = 4096`, as well as long lists exceeding total working storage. Tests must demonstrate the distinction between genuine quotas and avoidable batching artifacts rather than accepting the latter as the feature's limit.
 
@@ -568,12 +568,35 @@ Keep raw rule order and duplicates; later stages inspect marker text normally. S
 
 Acceptance must expose a known progress risk: a long email/card component can emit only one short marker, leaving a later fixed-horizon detector waiting for more transformed text while original events accumulate. Larger artificial delimiters or treating field barriers as EOF would conceal this defect. Test the real long-component case against Buffered and require useful bounded progress; detector-specific commitment of tails with no viable sensitive start may be needed. No pipeline implementation or broader coverage is claimed by SG-19.
 
-### Ordered Mask prerequisite: real delimiters (planned, not implemented)
+### Ordered Mask prerequisite: real delimiters (SG-21)
 
-Independent source review identified a narrow progress prerequisite: every existing built-in replacement ends in actual `>` text. The next detector must inspect that text normally, but should not retain a completed harmless marker until the original upstream component ends. For SSN/SIN, a candidate cannot span `>`; after normal recognition, a frontier may advance through the rightmost actual `>` in searchable context while preserving it as the real predecessor. Keep provisional suffixes after that delimiter and do not turn field ownership barriers into lexical boundaries or EOF.
+The [delimiter contract](streaming-safeguards-delimiters.md) implements the narrow progress prerequisite identified during ordered-Mask design. Every existing built-in replacement ends in actual `>` text. SSN/SIN/Card perform normal recognition before committing through that real delimiter. Phone separates its raw-candidate cutoff from its privacy-release position, retaining a released `>` when it can prefix a future candidate. No marker bypass, synthetic delimiter, field-boundary-as-EOF or pattern change is introduced.
 
-Cards also cannot span `>`, but increasing their stable frontier can flush up to the retained 68-byte horizon in a one-byte input step. The current input-quantum proof does not cover that candidate burst. Preserve raw iterator selection before Luhn, and establish bounded draining/work accounting before adding this optimization. Invalid raw-match suppression and overlapping accepted chains must remain identical to complete recognition.
+Card drain steps preserve per-pattern raw iterator selection before Luhn and consume at most the unchanged raw-candidate allowance. Pending context is owned once, charged while retained, and released before the shared scheduler starts another member. Finishing Card continues into later members, including Phone, before the channel is marked finished. Genuine retained-result, byte and output limits still fail explicitly; an avoidable input/EOF candidate burst is no longer a single-call quota failure.
 
-Phone needs a separate proof: `>` can be the consumed raw prefix of a future candidate. A match whose raw start is on `>` but whose captured digit run begins after it is not settled by that delimiter. Privacy commitment may pass the delimiter only while retaining the unconsumed raw prefix for later search. The current `max(raw_cursor, committed)` and terminal-target cursor advancement cannot be reused unchanged for this purpose.
+The next stage remains the ordered per-channel Mask chain with real Chat integration. Preserve raw rule order and duplicates, transformed-text semantics and original field ownership. Extract the existing projector only with that real second consumer. Admission stays unchanged until all 25 ordered pairs, duplicate/three-stage rules, real long email/card components, empty/deleted-field barriers and actual HTTP progress pass. Add explicit mid-CardDrain cancellation before that more complex ownership path is admitted. Multiple guards remain a separate precedence task.
 
-Required fixtures include every actual marker, finalized identifiers before `>` with provisional identifiers after it, Unicode boundaries and all delta cuts; card invalid suppression and overlap chains; `>` followed by `212-555-0100` and later digit extensions; and a field-end barrier with no real delimiter that must leave an unresolved candidate held. Then test actual long email/card components through the ordered pipeline and original event writer. No delimiter optimization or ordered Mask admission is implemented in this stage.
+SG-21 is split into phone commitment/tests [`c134e60b`](https://github.com/luxms/agentgateway/commit/c134e60b) and finite/Card/shared scheduling/tests [`738a8e98`](https://github.com/luxms/agentgateway/commit/738a8e98). Both retain the previous public admission, schema and recognizer semantics. Independent architecture review found no source blocker.
+
+### SG-21 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| Focused delimiter tests | **19 unit tests and 10 HTTP cases passed** (14 unit and 10 HTTP cases are new) |
+| Repository default-member tests/benches/examples | **5,088 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration harnesses | **3,131 / 504 passed** |
+| Repository formatting / diff whitespace | Passed |
+| All-target Clippy | Passed without warnings |
+
+The first focused run exposed incorrect new test assumptions, not a runtime change: the generic content collector rejects expected error events, retained Card operations occur before EOF too, and a finalized Phone Reject may return its error immediately. The corrected tests assert the exact error event/terminal EOF, all fresh/resumed byte peaks, and at most one actual Phone row per poll. The final focused and full gates passed on identical Rust sources.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast delimiter
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+```
+
+Rust 1.100.0 was selected explicitly in `PATH`. All 11 changed Rust/test files matched the digests used for the focused/full gates. PostgreSQL/Keycloak dependencies were not enabled; some tests skip internally in addition to the seven ignored tests. The manual phone timing probe remains ignored. Cargo default members exclude `xtask` and fuzz packages. No UI changed; SG-19 UI checks remain historical evidence. These are local checks, not remote CI or deployment evidence.
+
+The new lifecycle tests execute cancellation after the first actual Phone row following a Card drain; existing tests cancel unresolved retained Card candidates. Mid-CardDrain cancellation itself is source-reviewed through ordinary owned values and has not been directly executed. This explicit gap belongs in the next ordered-pipeline gate. The current evidence does not certify other API protocols, reversible email-token restoration, detector accuracy, process RSS or hard latency limits.

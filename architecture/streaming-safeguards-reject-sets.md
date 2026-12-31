@@ -15,9 +15,9 @@ The client operation is streamed Chat Completions. Content, refusal, reasoning a
 
 Each channel owns at most five existing recognizer states. Source is read from the one parsed event; no extra body, SSE decoder, copied event or detector algorithm is introduced. A channel's release frontier is the minimum commitment of its selected detectors. The existing event queue releases only a consecutive ready prefix, preserving head-of-line ordering across fields and choices.
 
-Members advance in synchronized bounded rounds over the same UTF-8-aligned source interval. A later round cannot start until all members have consumed the current interval and any pending phone evaluation is drained. The canonical internal order is Email, SSN, SIN, credit card, Phone. Email goes first so a resolving scalar can free an at-cap candidate; Phone goes last and retains the existing single pending evaluator and one actual DP row per body poll. This order is not a user-configurable rule order for mutation.
+Members advance in synchronized bounded rounds over the same UTF-8-aligned source interval. A later round cannot start until all members have consumed the current interval and any pending Card scan or Phone evaluation is drained. The canonical internal order is Email, SSN, SIN, credit card, Phone. Email goes first so a resolving scalar can free an at-cap candidate; Phone goes last and retains the existing single pending evaluator and one actual DP row per body poll. This order is not a user-configurable rule order for mutation.
 
-Choice finish, DONE and EOF use the same bounded member operations. All phone rows remain resumable during terminal draining. Reject or inspection failure terminates the operation; held originals cannot be replayed afterward. Cancelling a pending operation drops its upstream owner without inventing a successful guard outcome.
+Choice finish, DONE and EOF use the same bounded member operations. Card batches and Phone rows remain resumable during terminal draining. Completion continues from the next detector index only after the current owned operation has drained; it cannot mark the entire channel finished after Card while Phone remains unchecked. Reject or inspection failure terminates the operation; held originals cannot be replayed afterward. Cancelling a pending operation drops its upstream owner without inventing a successful guard outcome.
 
 ## Aggregate resource accounting and chunk grouping
 
@@ -30,6 +30,8 @@ S + N*q + 2*(R + q) <= B
 Each detector's retained source grows by at most the number of bytes consumed. The additional term reserves the finite scanner's context and possible tail copies. The bound covers every intermediate scalar in the round, so batching cannot skip a source-budget failure that scalar processing would encounter. The round is also limited by the existing detector/candidate scan quanta and UTF-8 boundaries. A credit-card quota with no proven bulk quantum forces scalar processing.
 
 If no complete scalar fits this conservative bulk allowance, the engine processes exactly the next UTF-8 scalar in canonical order under actual per-member budgets. It does not retry a mutated scanner, truncate source, increase `B` for every rule or silently switch to Buffered. Genuine one-scalar exhaustion terminates inspection. Finite temporary-context checks apply both to append and finish; otherwise a fixed recognizer's terminal allocation could escape the shared budget while another channel retains text.
+
+A pending Card context replaces its old retained tail and is charged once in aggregate source. Its initial context/replacement reservation remains valid while other members wait. Resume reuses that context rather than copying it or recharging it against a newly reduced temporary allowance.
 
 Composite channel metadata uses the existing nominal 96-byte charge per selected detector: `max(1, B / (96*N))` channels. Event/field/wire limits remain shared. Phone retains its separately derived single-evaluator workspace allowance. These are logical component budgets, excluding allocator capacity, parser internals and process RSS; cold phone initialization remains non-preemptible.
 

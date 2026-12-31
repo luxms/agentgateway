@@ -41,7 +41,7 @@ Shared recognition and source coordinates:
 3. The scanner uses offset-aware `captures_at`, records capture 0's start/end separately from capture 2, and advances the saved raw cursor to capture 0's end before candidate evaluation. Invalid candidates still consume the cursor.
 4. The owned streaming candidate is evaluated at local base zero. Its returned byte ranges are mapped to original source offsets with checked arithmetic, and must end within the consumed raw capture. Only returned phone spans become edits; capture 1 is merely scanner context.
 
-Keep the real preceding scalar in the source context, but search at the saved raw cursor/context-search offset. Never prepend that scalar as new searchable input: that could reuse a non-digit prefix already consumed by the previous match. Never let a compacted buffer's index zero become an artificial `^` start. Only the original stream's zero offset may use that branch.
+Keep the real preceding scalar in the source context, but search at the saved raw cursor/context-search offset. Never reset search to a predecessor already consumed by a previous match. An unconsumed actual `>` may remain searchable after its privacy commitment; its cursor is preserved explicitly. Never let a compacted buffer's index zero become an artificial `^` start. Only the original stream's zero offset may use that branch.
 
 ## First conservative commitment proof
 
@@ -51,7 +51,7 @@ The raw cursor advances to each settled match’s full end before evaluation, ev
 
 A settled raw candidate's DP output is immutable. Reject can terminate on any returned number. Mask can queue the returned original spans and reuse the projector even if a span ends beyond S. Returned spans within a DP solution are nonoverlapping; future raw candidates cannot overlap the already consumed full candidate. Phone does not need email's indefinitely open-domain identity.
 
-A possible later optimization is to finalize a raw candidate as soon as a real class-ending character arrives, or when its maximum tail count is reached. The grammar makes that plausible, but it must be proved/tested separately from the conservative start-frontier method. Do not equate a temporary HTTP/SSE end with either condition.
+The delimiter increment adds one separately reviewed real boundary: `>`. Pending work records a raw-start cutoff and a monotone privacy endpoint. A candidate starting strictly before the delimiter has a final body; a raw match starting on that delimiter can capture a following run and remains provisional. Privacy may include `>` while raw search retains it. Width-derived settlement and genuine completion remain available. Other class-ending-character optimizations and maximum-tail-count shortcuts require their own proof; a temporary HTTP/SSE end is never a semantic boundary. See the [delimiter contract](streaming-safeguards-delimiters.md).
 
 ## Limits and cooperative work
 
@@ -62,7 +62,7 @@ The single active evaluator has a **separate derived logical workspace cap**, `p
 Thus phone source plus evaluator retention is bounded logically by `B + MAX_PHONE_WORK_BYTES`, in addition to the existing event, metadata, mapping, raw-wire and output budgets. Workspace does not compete with unrelated future source bytes for `B`; otherwise identical text could fail merely because it arrived in a larger delta. The workspace limit is an internal derived constant, not a new configuration setting or a minimum allowed `B`. Very small source budgets can still exhaust before the conservative frontier advances. Retained edit capacity is checked independently; a completed candidate can yield several disjoint phone spans.
 
 > [!IMPORTANT]
-> These are logical component budgets, not process-RSS bounds. Allocator capacity, parser internals and library metadata are not included in the evaluator charge. Source allocation and workspace are released on terminal completion or operation cancellation. `ChannelState` boxes only its phone variant, so the larger pending evaluator does not enlarge every SSN, SIN, card or email channel.
+> These are logical component budgets, not process-RSS bounds. Allocator capacity, parser internals and library metadata are not included in the evaluator charge. Source allocation and workspace are released on terminal completion or operation cancellation. Phone state and the separately owned pending Card context are boxed, so their larger storage is not replicated in every detector state.
 
 ## Shared scheduler and terminal work
 

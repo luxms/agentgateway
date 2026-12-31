@@ -346,3 +346,16 @@ Observe logical bytes at the actual context-copy and retained-tail replacement s
 - Require direct fixed-scanner append/finish success at the exact allowance and failure before allocation or position changes when the next scalar/context cannot fit. A valid singleton body's metadata cap leaves substantial finish headroom; do not invent an unreachable body-level finish-overflow fixture.
 - Place SSN/SIN values across the adaptive internal feed boundary, compare complete/Buffered recognition, and inspect output for sensitive prefixes. Cover a real Unicode left nonmatch, a right-word continuation that cancels the provisional match, and a paused upstream that ends on a candidate without a real boundary.
 - Cancellation must drop the upstream owner without releasing held candidates or recording Allow/Reject. Preserve existing Mask, composite, card and phone regressions; this change does not admit another policy/protocol capability.
+
+
+### Actual delimiter progress and bounded Card drain gate (SG-21)
+
+The [delimiter contract](streaming-safeguards-delimiters.md) applies only to the existing admitted Chat cells. It does not add ordered Mask admission.
+
+- Feed every existing marker through all five built-ins, both actions and scalar partitions. Compare complete-recognizer spans/masked text; cover real Unicode predecessors, finalized values before `>`, provisional values after it, and unfinished deltas that are not lexical boundaries.
+- Retain a released `>` as Phone's possible raw consumed prefix. Test later word/digit changes, repeated compaction and the true-source start anchor. Preserve whole-candidate evaluation and one actual DP row per body poll.
+- At `B=384`, use a sub-68-byte raw Card chain with more than six raw matches and no complete Card/Phone finding. Count raw work once with at most six candidates per step; compare exact wire and one Allow across multiple fields/choices and both choice-finish and DONE. Check a later Phone Reject and cancellation after the first actual Phone row following Card completion.
+- Observe actual finite allocation sites, distinguishing an already-owned pending context from a new copy. Check every fresh/resumed logical peak against `B`, require a genuine terminal retained-context observation, and preserve failure for a genuine disjoint-result quota.
+- Actual HTTP: all five detectors with Reject and Mask must deliver `<EMAIL_ADDRESS>` before the provider can continue. Subsequent split sensitive text must be replaced or yield the exact configured error without leaking source or forwarding DONE after rejection.
+
+Dropping a body while a Card drain itself is pending is source-reviewed, not directly exercised by these new tests. Existing cancellation tests cover retained Card candidates and the Card-to-Phone handoff. Add the exact pending-Card lifecycle case before ordered pipeline admission; do not claim it as executed coverage now. No UI, schema, detector accuracy or additional protocol admission changes belong to this gate.
