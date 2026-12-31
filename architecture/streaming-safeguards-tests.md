@@ -21,6 +21,8 @@ Use the smallest test layer that demonstrates a requirement, then add integratio
 
 Follow `crates/llm/AGENTS.md`: extend representative golden fixtures when practical, and keep focused tests for state-machine invariants. Test synthetic values only. No paid provider calls or production configuration changes are needed.
 
+The repository `make test` selectors (`--tests --benches --examples`) run Cargo's configured default workspace members. They exclude the `xtask` and fuzz workspace members; do not describe these results as an all-members fuzzing campaign. Locked CI-profile runs use the same selectors with `--locked --profile ci --no-fail-fast`.
+
 For every stage, record the tested commit, exact command, result and applicable environment in the tracking issue/PR. Separate product tests, standalone copied-source harnesses, CI, manual UI observations and deployed behavior. Historical probes that assert a defect are reproductions, not a passing security gate. Convert them to assertions of the corrected behavior before counting them as regression protection.
 
 ## Common test oracle
@@ -334,3 +336,13 @@ Exercise representative logical delta cuts separately from every two-way HTTP by
 Budget tests must include transient finite context/tail copies, not merely final retained bytes. Test synchronized bulk versus small-delta processing; at `B=2048`, two channels of `x560!` succeed while a third exhausts the shared budget. At `B=512`, Email+SSN with choice 0 containing ten emoji and choice 1 holding 458 unresolved ASCII bytes reaches the scalar-fallback boundary: finishing choice 0 first cannot allocate its 16-byte context from the remaining 13-byte allowance, while closing the email-holding choice first frees sufficient space. Both cases must avoid original replay or fabricated verdicts on error.
 
 Count actual phone evaluator rows per body poll through finish/DONE across fields, and test cancellation and malformed events. Admission/inheritance tests distinguish one guard with several rules from multiple guards; the latter remain outside this verified composition. UI and HTTP fixtures must install the complete intended policy once, rather than relying on a second policy attachment to replace the first.
+
+
+### Singleton SSN/SIN Reject working-copy gate (SG-20)
+
+Observe logical bytes at the actual context-copy and retained-tail replacement sites, with the shared body supplying its aggregate retained-source count and working allowance. Returned tail sizes alone cannot prove peak temporary storage. Exclude spare String capacity, allocator bookkeeping and parser/RSS memory from this explicitly component-level claim.
+
+- At `B=2048`, retain 21 channels of 32 ASCII bytes, then append a 1900-byte field to one channel. Both events fit their event/wire limits. The old unsliced operation held 252 source bytes plus a 1912-byte context. Require successful unchanged output under per-event, whole-wire and bytewise delivery, every observed copy within its allowance, and every channel's terminal context checked.
+- Require direct fixed-scanner append/finish success at the exact allowance and failure before allocation or position changes when the next scalar/context cannot fit. A valid singleton body's metadata cap leaves substantial finish headroom; do not invent an unreachable body-level finish-overflow fixture.
+- Place SSN/SIN values across the adaptive internal feed boundary, compare complete/Buffered recognition, and inspect output for sensitive prefixes. Cover a real Unicode left nonmatch, a right-word continuation that cancels the provisional match, and a paused upstream that ends on a candidate without a real boundary.
+- Cancellation must drop the upstream owner without releasing held candidates or recording Allow/Reject. Preserve existing Mask, composite, card and phone regressions; this change does not admit another policy/protocol capability.

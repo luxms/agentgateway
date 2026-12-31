@@ -115,7 +115,7 @@ The phone integration charges aggregate retained source against `B`, including p
 The phone scheduler drains pending work before another field/channel can start. Each actual DP row makes the shared body wake and yield immediately, including rows processed during choice completion, DONE and EOF draining; finalized Reject can terminate immediately. Candidate setup is a separate bounded step; the final-row step also counts and reconstructs results. Cold library initialization remains non-preemptible. The boxed phone state keeps the existing inline channel footprint for earlier detectors. Actual-body tests verify row counts through terminal draining and cancellation; scanner/body tests cover source and workspace accounting.
 
 > [!NOTE]
-> Singleton SSN/SIN Reject currently retains bounded tails but does not apply its passed working limit to temporary scan copies. With `B=2048`, 21 retained ASCII channels can hold 252 bytes while a valid 1900-byte delta allocates a 1912-byte scan context, exceeding `B` in total. Independent event/channel limits still bound this storage. This resource-accounting gap is tracked separately; the composite Reject path explicitly checks temporary storage.
+> SG-20 applies the existing temporary-copy allowance to singleton SSN/SIN Reject at append and finish. Large valid deltas are scanned in smaller UTF-8-aligned portions; allocation checks do not turn a transport boundary into a semantic ending. Aggregate retained source and reserved scan-context/replacement-tail copies stay within the logical working budget. This is component accounting, not a process-RSS bound.
 
 ## Multiple Reject detectors
 

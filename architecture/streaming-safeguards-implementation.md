@@ -515,7 +515,7 @@ The focused gate passed **10 unit tests and eight integration cases**, including
 
 | Gate | Result |
 | --- | --- |
-| Full locked CI-profile workspace tests/benches/examples | **5,060 passed, 0 failed, 7 ignored** across 19 standard harnesses; benches/examples completed successfully |
+| Repository default-member locked CI-profile tests/benches/examples | **5,060 passed, 0 failed, 7 ignored** across 19 standard harnesses; benches/examples completed successfully |
 | Gateway unit / integration harnesses | **3,113 / 494 passed** |
 | Focused Reject-set filter | **10 unit and eight integration cases passed**, including seven new HTTP cases |
 | All-target Clippy with disallowed-method/field checks | Passed without warnings |
@@ -528,11 +528,37 @@ The final browser run and production build ran sequentially because their build 
 
 PostgreSQL/Keycloak dependencies were not enabled; tests can skip internally beyond the ignored count. Browser configuration APIs were mocked. GitHub CI remains unreported. No upstream publication, merge, deployment or production configuration change was performed. This closes the one-guard built-in Reject composition cell, not S2–S5 as a whole.
 
-## Resource follow-up — Singleton SSN/SIN Reject (open)
+## Resource follow-up — Singleton SSN/SIN Reject (SG-20)
 
-Independent review found that `FiniteCommitState::append_reject` calls `append_fixed`, which passes `usize::MAX` to context allocation, while the singleton caller does not clamp its feed to the supplied working allowance. This is bounded by independent event/channel limits but can exceed `B` in source plus temporary copies: at `B=2048`, 21 channels of 32 ASCII bytes retain 252 bytes; a subsequent 1900-byte field can allocate a 1912-byte context, totaling 2164. Serialized fixtures fit the event and retained-wire budgets (1439 and 1956 bytes, totaling 3395 below 8200).
+Before SG-20, `FiniteCommitState::append_reject` called `append_fixed`, which passed `usize::MAX` to context allocation, while the singleton caller did not clamp its feed to the supplied working allowance. Independent event/channel limits bounded this path, but source plus temporary copies could exceed `B`: at `B=2048`, 21 channels of 32 ASCII bytes retain 252 bytes; a subsequent 1900-byte field can allocate a 1912-byte context, totaling 2164. Serialized fixtures fit the event and retained-wire budgets (1439 and 1956 bytes, totaling 3395 below 8200).
 
-Keep the current composite implementation isolated. A follow-up should adapt singleton finite Reject feeds to the actual remaining context/tail budget and cover append/finish with a production-body regression observing transient allocations. Do not claim this older path has the composite temporary-storage guarantee until that gate passes. This is a resource-accounting gap, not evidence of a sensitive-prefix release.
+SG-20 ([`116eb8a9`](https://github.com/luxms/agentgateway/commit/116eb8a9)) adapts singleton finite Reject feeds to the actual remaining context/tail allowance, with UTF-8-aligned portions that preserve feasible large-delta success. The fixed scanner independently checks its allowance before constructing append or finish contexts. The recognizer, source frontier, Mask rules, policy admission and public configuration are unchanged. This repairs component resource accounting; it is not a detector-accuracy change or a newly discovered sensitive-prefix release.
+
+Four focused regressions passed locally: actual context and replacement-tail observations across the 21-channel reproducer, exact helper append/finish limits with no allocation or position change on failure, positive/negative recognition across the adaptive feed boundary, and cancellation with a provisional candidate held. The body observes every genuine channel finish. Valid singleton metadata bounds leave substantial finish headroom, so an exact finish-overflow assertion belongs at the production helper rather than an invented body fixture. These observations cover logical source/context/replacement bytes, not spare String capacity, parser internals or process RSS.
+
+The instrumented old-path counterfactual restored the former singleton feed selection and unchecked append/finish contexts while retaining the same tests/observers. All four new tests failed: one allowed an over-budget helper append, and three observed a context exceeding the supplied working allowance. The fixed source was restored and verified against its recorded hashes before the full suite. This is executed regression evidence, not merely a source prediction.
+
+### SG-20 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| Focused fixed-scanner resource regressions | **4 passed** |
+| Instrumented old-path counterfactual | **All 4 failed as expected**; fixed source restored and hashes verified |
+| Repository default-member tests/benches/examples | **5,064 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration harnesses | **3,117 / 494 passed** |
+| Repository formatting / diff whitespace | Passed |
+| All-target Clippy | Passed without warnings |
+
+Commands use Rust 1.100.0 explicitly in `PATH` and the existing shared target directory:
+
+```sh
+cargo test --locked --profile ci -p agentgateway --lib singleton_fixed_reject
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+```
+
+PostgreSQL/Keycloak dependencies were not enabled, and tests can skip internally beyond the ignored count. The manual phone timing probe remains ignored. No UI source changed; SG-19's UI results remain historical evidence, not new runs. Cargo's default members exclude `xtask` and fuzz packages. These are local gates; remote CI, production deployment and additional protocol coverage are separate claims.
 
 ## Next composition slice — Ordered built-in masks (planned)
 
@@ -541,3 +567,13 @@ Sequential masks require transformed text: SSN then Email and Email then SSN pro
 Keep raw rule order and duplicates; later stages inspect marker text normally. Share text/state/metadata budgets across stages, run downstream-ready work before accepting more upstream text, and retain one pending phone workspace and row yield. Propagate semantic completion only after the preceding stage drains all text, edits and barriers. Multiple guards' rejection/logging precedence remains a separate task.
 
 Acceptance must expose a known progress risk: a long email/card component can emit only one short marker, leaving a later fixed-horizon detector waiting for more transformed text while original events accumulate. Larger artificial delimiters or treating field barriers as EOF would conceal this defect. Test the real long-component case against Buffered and require useful bounded progress; detector-specific commitment of tails with no viable sensitive start may be needed. No pipeline implementation or broader coverage is claimed by SG-19.
+
+### Ordered Mask prerequisite: real delimiters (planned, not implemented)
+
+Independent source review identified a narrow progress prerequisite: every existing built-in replacement ends in actual `>` text. The next detector must inspect that text normally, but should not retain a completed harmless marker until the original upstream component ends. For SSN/SIN, a candidate cannot span `>`; after normal recognition, a frontier may advance through the rightmost actual `>` in searchable context while preserving it as the real predecessor. Keep provisional suffixes after that delimiter and do not turn field ownership barriers into lexical boundaries or EOF.
+
+Cards also cannot span `>`, but increasing their stable frontier can flush up to the retained 68-byte horizon in a one-byte input step. The current input-quantum proof does not cover that candidate burst. Preserve raw iterator selection before Luhn, and establish bounded draining/work accounting before adding this optimization. Invalid raw-match suppression and overlapping accepted chains must remain identical to complete recognition.
+
+Phone needs a separate proof: `>` can be the consumed raw prefix of a future candidate. A match whose raw start is on `>` but whose captured digit run begins after it is not settled by that delimiter. Privacy commitment may pass the delimiter only while retaining the unconsumed raw prefix for later search. The current `max(raw_cursor, committed)` and terminal-target cursor advancement cannot be reused unchanged for this purpose.
+
+Required fixtures include every actual marker, finalized identifiers before `>` with provisional identifiers after it, Unicode boundaries and all delta cuts; card invalid suppression and overlap chains; `>` followed by `212-555-0100` and later digit extensions; and a field-end barrier with no real delimiter that must leave an unresolved candidate held. Then test actual long email/card components through the ordered pipeline and original event writer. No delimiter optimization or ordered Mask admission is implemented in this stage.
