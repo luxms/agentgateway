@@ -875,3 +875,49 @@ Native runtime matrices compare all five built-ins and ordered actions against t
 Rust 1.100.0 is explicitly selected. Node 26.13.0/pnpm 12.18.0 differ from repository pins; no lockfile/toolchain edits. PostgreSQL/Keycloak dependencies were not enabled; internal skips can occur beyond ignored cases. Default members exclude xtask/fuzz packages; browser configuration APIs are mocked. Current-head CI status is recorded separately on GitHub. No upstream publication, merge, deployment or production configuration changes were performed.
 
 Remaining work: verified incremental native Responses reusing the ledger and shared detector infrastructure; wider protocol/tool/annotation/signed-field contracts; separate email-token restoration integration and detector accuracy. S2–S6 remain open for their broader gates.
+
+## S5 increment — Native Responses incremental inspection (SG-31) and Enabled true EOF (SG-30)
+
+> [!IMPORTANT]
+> Local implementation, independent source review and the final full-suite validation passed. This is local evidence, not CI or deployment validation. S2–S6 remain open for their wider requirements.
+
+Isolated commits: [3f7bf77c](https://github.com/luxms/agentgateway/commit/3f7bf77c) (SG-30), [3d23492e](https://github.com/luxms/agentgateway/commit/3d23492e) (managed error reporting), [37652a34](https://github.com/luxms/agentgateway/commit/37652a34) (SG-31 runtime/tests), [0c73e93e](https://github.com/luxms/agentgateway/commit/0c73e93e) (UI).
+
+SG-30 corrects premature trailer termination in the shared Enabled wrapper introduced by SG-03 on this feature branch. It retains trailers until actual body EOF and rejects later errors/data/duplicate trailers. Existing safe prefixes stay delivered; terminal release and final guard outcomes require actual completion. This follow-up is distinct from SG-29, which already corrected the new optional Buffered collector.
+
+SG-31 uses the existing shared scheduler, channel engines, ordered guard pipeline and managed-owner lifecycle. It moves the Buffered Responses ledger into a shared concrete module and adds a small native copy/history adapter. Only fresh semantic suffixes enter detection; every delta/done/part/item/terminal copy projects the same transformed history. All five built-ins and ordered Mask/Reject/Audit messages guards are selected explicitly for client Responses after provider translation. Chat retains its existing paths. Custom/remote incremental guards, tools and other native protocols gain no new guarantee.
+
+Known immutable text converts Mask stages to effective Reject probes on that channel while retaining configured guard identities. Safe immutable text passes. Earlier native Mask guards remain unresolved when a later guard finds a rejection, since future immutable text can still select an earlier rejection. Late annotation/encryption after prepared changed output terminates before incompatible metadata or successful completion is released. Original and transformed semantic histories each have an aggregate B limit; safe wire output progresses and released copy descriptors retire, but native semantic text is not unbounded.
+
+### Error-delivery correction found during validation
+
+The initial native implementation emitted an SSE error and then returned a body Err. The actual HTTP test demonstrated that the error frame could be lost during transport abort. Native errors now end HTTP normally and use an opt-in managed-body reporter to notify existing error observers before forwarding the frame. This preserves failure telemetry without an invented guard verdict, timer or synthetic trailer. The reporter has a weak handle and first-error semantics; ownership follows existing transforms/replay, and callbacks occur outside its mailbox lock. Ordinary bodies and Chat transport-error handling retain their prior behavior.
+
+The initial progress fixtures also searched raw JSON for a contiguous marker plus delimiter even when separate delta records contained them. The corrected tests reassemble semantic delta text, require actual marker progress while the provider is paused, and retain exact complete-output/copy assertions. A tiny-budget fixture now distinguishes pre-frame metadata admission failure from admitted native protocol errors. The old native-dispatch fixture now supplies valid final copies and keeps explicit legacy custom-regex controls.
+
+### SG-30/31 validation
+
+| Gate | Result |
+| --- | --- |
+| Default-member Rust tests/benches/examples | **5,375 passed, 0 failed, 7 ignored**, 19 harnesses |
+| Gateway unit / integration | **3,321 / 591 passed**, 2 / 4 ignored |
+| New Rust cases | **52**: 18 native runtime, 2 native pending-work lifecycle, 5 immutable pipeline, 4 true-EOF, 1 native admission, 13 native HTTP, 2 legacy HTTP controls, 7 managed-body reporter |
+| Clippy | Passed with `-D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields` |
+| Formatting | Passed with repository import/comment options |
+| UI | Lint/typecheck/schema/Biome, **53 unit tests**, **42 selected browser cases**, production build passed |
+
+The final full run includes both HTTP/1.1 and HTTP/2 error delivery, actual Card/Phone pending cancellation, late standalone annotations and encrypted reasoning, exact-wire immutable no-match controls, and separate original/transformed history exhaustion with exact error diagnostics after progressive output. Existing Chat, Buffered and translation regressions passed. The first full run found two obsolete expectations (ignoring post-trailer data and rejecting native Responses admission) and an HTTP/2 mock that only accepted HTTP/1. The narrow fixture corrections preserve their valid-path/negative controls; the complete suite was rerun. The gated provider now accepts both HTTP versions with the same release barrier.
+
+Rust 1.100.0 was selected explicitly. All **26** changed Rust/test/UI source hashes matched the final Clippy, format and full-suite source. UI files also remained unchanged from their earlier completed gates. Node 26.13.0/pnpm 12.18.0 differ from repository pins; no lockfile/toolchain change was made. PostgreSQL/Keycloak and live provider integration were not enabled, and tests may skip internally beyond ignored cases. Default members exclude `xtask` and fuzz packages. Browser APIs are mocked. Logical component budgets do not establish RSS or hard per-poll latency bounds; no live-cloud or deployment result is claimed.
+
+Local evidence: `/tmp/streaming-safeguards-r2-full-final.log`, `-clippy-final.log`, `-fmt-final.log`, `-source-digests-final.json`, `-ui-lint.log`, `-ui-browser.log`, and `-ui-build.log` under the same prefix. Final Rust commands used `CARGO_TARGET_DIR=/Users/deem0n/Documents/Projects/agentgateway/target` and the explicit Rust toolchain path:
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+```
+
+The architect approved the shared native adapter, immutable-action/guard-priority contract and managed error-reporter ownership at source level. The independent test engineer authored and corrected the behavioral fixtures. These reviews complement the executed gates above; they do not replace them.
+
+Remaining work retains the original scope: broader protocol/tool/annotation/signed-field contracts, separate reversible email-token restoration integration, detector accuracy and the remaining S2–S6 gates. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.
