@@ -354,7 +354,7 @@ impl Drop for PendingCard {
 }
 
 #[tokio::test]
-async fn card_cancelled_provisional_candidates_and_raw_quota_failures_have_no_fabricated_verdict() {
+async fn card_cancelled_candidates_have_no_verdict_and_dense_invalid_lists_are_allowed() {
 	use http_body::Body as _;
 	let client = crate::test_helpers::policy_client();
 	for action in [VerifiedAction::Reject, VerifiedAction::Mask] {
@@ -388,33 +388,31 @@ async fn card_cancelled_provisional_candidates_and_raw_quota_failures_have_no_fa
 			done()
 		);
 		assert!(log.load_clone().unwrap_or_default().is_empty());
+
 		let log = GuardrailLog::default();
-		let source = delta(0, "content", &"4111111111111112 ".repeat(20));
+		let source = delta(0, "content", &"4111111111111112 ".repeat(40));
 		assert!(source.len() < 1024);
-		let mut body = wrap(
+		let expected = Bytes::from([source.clone(), done()].concat());
+		let output = wrap(
 			input(vec![source, done()]),
 			CARD,
 			action,
 			&client,
 			log.clone(),
 			1024,
-		);
-		let error = body.frame().await.unwrap().unwrap_err();
-		assert!(
-			error.to_string().contains("candidate span limit"),
-			"{error}"
-		);
-		assert!(body.frame().await.is_none());
-		drop(body);
-		assert!(log.load_clone().unwrap_or_default().is_empty());
+		)
+		.collect()
+		.await
+		.unwrap()
+		.to_bytes();
+		assert_eq!(output, expected);
+		let entries = log.load_clone().unwrap();
+		assert_eq!(entries.len(), 1);
+		assert_eq!(entries[0].action, GuardrailAction::Allow);
 	}
-	for action in [
-		GuardrailAction::Allow,
-		GuardrailAction::Reject,
-		GuardrailAction::Mask,
-	] {
-		assert_eq!(checks(&client, action), 0);
-	}
+	assert_eq!(checks(&client, GuardrailAction::Allow), 2);
+	assert_eq!(checks(&client, GuardrailAction::Mask), 0);
+	assert_eq!(checks(&client, GuardrailAction::Reject), 0);
 }
 
 #[tokio::test]
@@ -531,40 +529,197 @@ async fn card_marker_serialization_budget_is_exact_and_never_replays_original_on
 }
 
 #[tokio::test]
-async fn routine_card_list_mask_exhaustion_releases_no_originals_or_fabricated_verdict() {
+async fn routine_card_list_masks_identically_in_small_medium_and_one_allowed_large_delta() {
 	let client = crate::test_helpers::policy_client();
-	let log = GuardrailLog::default();
-	let source = delta(0, "content", &"4111-1111-1111-1111 ".repeat(100));
-	assert!(source.len() < 4096);
-	let wire = Bytes::from([source.clone(), done()].concat());
-	let expected = oracle(wire, CARD, VerifiedAction::Mask).await.1.unwrap();
+	let text = "4111-1111-1111-1111 ".repeat(100);
+	let full = Bytes::from([delta(0, "content", &text), done()].concat());
+	let expected = oracle(full, CARD, VerifiedAction::Mask).await.1.unwrap();
 	assert_eq!(
 		expected.get(&(0, "content".into())).unwrap(),
-		"<CREDIT_CARD> ",
-		"complete mask coalesces this routine list into one connected span"
+		"<CREDIT_CARD> "
 	);
-	let mut body = wrap(
-		input(vec![source, done()]),
-		CARD,
-		VerifiedAction::Mask,
-		&client,
-		log.clone(),
-		4096,
+	for cards_per_delta in [1, 20, 100] {
+		let mut chunks: Vec<_> = text
+			.as_bytes()
+			.chunks(cards_per_delta * 20)
+			.map(|part| delta(0, "content", std::str::from_utf8(part).unwrap()))
+			.collect();
+		chunks.push(done());
+		assert!(chunks.iter().all(|chunk| chunk.len() < 4096));
+		let log = GuardrailLog::default();
+		let output = wrap(
+			input(chunks),
+			CARD,
+			VerifiedAction::Mask,
+			&client,
+			log.clone(),
+			4096,
+		)
+		.collect()
+		.await
+		.unwrap()
+		.to_bytes();
+		assert_eq!(fields(&output), expected);
+		assert_eq!(
+			String::from_utf8_lossy(&output)
+				.matches("<CREDIT_CARD>")
+				.count(),
+			1
+		);
+		let entries = log.load_clone().unwrap();
+		assert_eq!(entries.len(), 1);
+		assert_eq!(entries[0].action, GuardrailAction::Mask);
+	}
+	assert_eq!(checks(&client, GuardrailAction::Mask), 3);
+	assert_eq!(checks(&client, GuardrailAction::Allow), 0);
+	assert_eq!(checks(&client, GuardrailAction::Reject), 0);
+}
+
+#[tokio::test]
+async fn open_card_component_extends_after_release_and_closes_before_another_card() {
+	let client = crate::test_helpers::policy_client();
+	let mut chunks = vec![Bytes::from_static(b"\xef\xbb\xbf: controls\r\n\r\n")];
+	for _ in 0..600 {
+		chunks.push(delta(0, "content", "4111-1111-1111-1111 "));
+	}
+	chunks.push(delta(0, "content", &format!("| {}", "safe ".repeat(20))));
+	chunks.push(delta(0, "content", "5555 5555 5555 4444"));
+	chunks.push(done());
+	let wire = Bytes::from(chunks.concat());
+	assert!(wire.len() > 4096 * 10);
+	let expected = oracle(wire.clone(), CARD, VerifiedAction::Mask)
+		.await
+		.1
+		.unwrap();
+	let expected_text = format!("<CREDIT_CARD> | {}<CREDIT_CARD>", "safe ".repeat(20));
+	assert_eq!(
+		expected.get(&(0, "content".into())).unwrap(),
+		&expected_text
 	);
-	let error = body.frame().await.unwrap().unwrap_err();
-	assert!(
-		error.to_string().contains("candidate span limit"),
-		"{error}"
-	);
-	assert!(body.frame().await.is_none());
-	assert!(body.frame().await.is_none());
-	drop(body);
-	assert!(log.load_clone().unwrap_or_default().is_empty());
-	for action in [
-		GuardrailAction::Allow,
-		GuardrailAction::Reject,
-		GuardrailAction::Mask,
+	for transport in [
+		chunks,
+		vec![wire.clone()],
+		(0..wire.len()).map(|at| wire.slice(at..at + 1)).collect(),
 	] {
-		assert_eq!(checks(&client, action), 0);
+		let log = GuardrailLog::default();
+		let output = wrap(
+			input(transport),
+			CARD,
+			VerifiedAction::Mask,
+			&client,
+			log.clone(),
+			4096,
+		)
+		.collect()
+		.await
+		.unwrap()
+		.to_bytes();
+		assert_eq!(fields(&output), expected);
+		assert!(output.starts_with(b"\xef\xbb\xbf: controls\r\n\r\n"));
+		assert_eq!(
+			String::from_utf8_lossy(&output)
+				.matches("<CREDIT_CARD>")
+				.count(),
+			2
+		);
+		assert!(!String::from_utf8_lossy(&output).contains("4111"));
+		assert_eq!(log.load_clone().unwrap().len(), 1);
+	}
+	assert_eq!(checks(&client, GuardrailAction::Mask), 3);
+}
+
+#[tokio::test]
+async fn long_invalid_raw_overlap_chain_streams_unchanged_across_compaction() {
+	let client = crate::test_helpers::policy_client();
+	let logical = "4000 5000 6000 3000 1000 ".repeat(600);
+	let mut chunks: Vec<_> = logical
+		.as_bytes()
+		.chunks(25)
+		.map(|part| delta(0, "content", std::str::from_utf8(part).unwrap()))
+		.collect();
+	chunks.push(done());
+	let wire = Bytes::from(chunks.concat());
+	assert!(wire.len() > 4096 * 10);
+	for action in [VerifiedAction::Reject, VerifiedAction::Mask] {
+		assert_eq!(
+			oracle(wire.clone(), CARD, action).await.0,
+			GuardrailAction::Allow
+		);
+		for transport in [chunks.clone(), vec![wire.clone()]] {
+			let log = GuardrailLog::default();
+			let output = wrap(input(transport), CARD, action, &client, log.clone(), 4096)
+				.collect()
+				.await
+				.unwrap()
+				.to_bytes();
+			assert_eq!(output, wire);
+			let entries = log.load_clone().unwrap();
+			assert_eq!(entries.len(), 1);
+			assert_eq!(entries[0].action, GuardrailAction::Allow);
+		}
+	}
+	assert_eq!(checks(&client, GuardrailAction::Allow), 4);
+	assert_eq!(checks(&client, GuardrailAction::Mask), 0);
+	assert_eq!(checks(&client, GuardrailAction::Reject), 0);
+}
+
+#[tokio::test]
+async fn full_component_budget_allows_extension_but_rejects_a_new_disjoint_component() {
+	for extra in [false, true] {
+		let client = crate::test_helpers::policy_client();
+		let log = GuardrailLog::default();
+		let mut chunks = vec![
+			delta(0, "content", "hold"),
+			delta(
+				1,
+				"content",
+				&format!("{}{}", "4111111111111111 | ".repeat(15), "safe ".repeat(20)),
+			),
+			delta(1, "content", &"4111-1111-1111-1111 ".repeat(4)),
+			delta(1, "content", &"4111-1111-1111-1111 ".repeat(4)),
+		];
+		if extra {
+			chunks.push(delta(
+				1,
+				"content",
+				&format!(
+					"| {}4111111111111111 | {}",
+					"safe ".repeat(20),
+					"safe ".repeat(20)
+				),
+			));
+		}
+		chunks.push(event(json!([{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}])));
+		chunks.push(done());
+		let wire = Bytes::from(chunks.concat());
+		let mut body = wrap(
+			input(chunks),
+			CARD,
+			VerifiedAction::Mask,
+			&client,
+			log.clone(),
+			1024,
+		);
+		if extra {
+			let error = body.frame().await.unwrap().unwrap_err();
+			assert!(error.to_string().contains("retained edit limit"), "{error}");
+			assert!(body.frame().await.is_none());
+			drop(body);
+			assert!(log.load_clone().unwrap_or_default().is_empty());
+			assert_eq!(checks(&client, GuardrailAction::Mask), 0);
+		} else {
+			let expected = oracle(wire, CARD, VerifiedAction::Mask).await.1.unwrap();
+			let output = body.collect().await.unwrap().to_bytes();
+			assert_eq!(fields(&output), expected);
+			assert_eq!(
+				String::from_utf8_lossy(&output)
+					.matches("<CREDIT_CARD>")
+					.count(),
+				16
+			);
+			assert_eq!(checks(&client, GuardrailAction::Mask), 1);
+		}
+		assert_eq!(checks(&client, GuardrailAction::Allow), 0);
+		assert_eq!(checks(&client, GuardrailAction::Reject), 0);
 	}
 }

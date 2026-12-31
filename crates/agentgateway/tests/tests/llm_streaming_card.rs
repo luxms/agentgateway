@@ -178,3 +178,51 @@ async fn verified_card_reject_settles_routine_list_before_provider_completion() 
 	assert!(!text.contains("1111"));
 	assert!(!text.contains("[DONE]"));
 }
+
+#[tokio::test]
+async fn verified_open_card_component_masks_beyond_buffer_after_client_observes_first_marker() {
+	const BUFFER: usize = 4096;
+	let before = vec![event("4111-1111-1111-1111 ", false); 5];
+	let mut remaining = vec![event("4111-1111-1111-1111 ", false); 600];
+	remaining.push(event("", true));
+	remaining.push(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+	let after = bytes::Bytes::from(remaining.concat());
+	assert!(after.len() > BUFFER * 10);
+	let (addr, release, _started, server) = provider(before, after).await;
+	let (mut bind, _initial_io) = gateway_builtin(addr, "mask", "creditCard").await;
+	bind
+		.attach_frontend_policy(json!({"http":{"maxBufferSize":BUFFER}}))
+		.await;
+	let io = bind.serve_http(BIND_KEY);
+	let result = tokio::time::timeout(Duration::from_secs(10), async {
+		let response = RequestBuilder::new(Method::POST, "http://lo/v1/chat/completions")
+			.body(request())
+			.send(io)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		let mut body = response.into_body();
+		let mut output = Vec::new();
+		while !String::from_utf8_lossy(&output).contains("<CREDIT_CARD>") {
+			output.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
+		}
+		assert!(!String::from_utf8_lossy(&output).contains("4111"));
+		assert!(!String::from_utf8_lossy(&output).contains("1111"));
+		// Only this client observation lets the provider extend the still-open component.
+		release.send(()).unwrap();
+		output.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+		output
+	})
+	.await;
+	server.abort();
+	let _ = server.await;
+	let output = result.expect("one marker must progress before long provider continuation");
+	assert_eq!(collected_content(&output), "<CREDIT_CARD> ");
+	assert_eq!(
+		String::from_utf8_lossy(&output)
+			.matches("<CREDIT_CARD>")
+			.count(),
+		1
+	);
+	assert!(!String::from_utf8_lossy(&output).contains("4111"));
+}

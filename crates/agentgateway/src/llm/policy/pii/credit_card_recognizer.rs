@@ -5,7 +5,120 @@ pub struct CreditCardRecognizer {
 	recognizer: PatternRecognizer,
 }
 
+/// Per-pattern raw iteration positions in original source bytes.
+/// Invalid checksums still consume their pattern's selected raw match.
+pub(in crate::llm::policy) struct CardScanner {
+	cursors: Vec<u64>,
+}
+
+impl CardScanner {
+	pub fn new() -> Self {
+		Self {
+			cursors: vec![0; super::CC.recognizer.pattern_count()],
+		}
+	}
+
+	/// Existing positive-width patterns consume at least 13 source bytes per raw match.
+	/// Each pattern therefore adds at most ceil(frontier_advance / 13) candidates;
+	/// allow three bytes for the UTF-8 floor moving between observations.
+	pub fn input_quantum(candidate_limit: usize) -> Option<usize> {
+		candidate_limit
+			.checked_div(super::CC.recognizer.pattern_count())
+			.map(|per_pattern| per_pattern.saturating_mul(13).saturating_sub(3))
+			.filter(|bytes| *bytes > 0)
+	}
+
+	/// `source_base` is the original offset at `search_start` (after the context scalar).
+	/// Return accepted source spans whose starts precede the proven stable frontier.
+	pub fn scan(
+		&mut self,
+		text: &str,
+		search_start: usize,
+		source_base: u64,
+		stable_end: u64,
+		terminal: bool,
+		limit: usize,
+	) -> Result<Vec<std::ops::Range<u64>>, &'static str> {
+		let patterns = &super::CC.recognizer;
+		if self.cursors.len() != patterns.pattern_count() {
+			return Err("card scanner pattern count mismatch");
+		}
+		if search_start > text.len() || !text.is_char_boundary(search_start) {
+			return Err("card scanner context offset invalid");
+		}
+		let source_end = source_base
+			.checked_add((text.len() - search_start) as u64)
+			.ok_or("card scanner source offset overflow")?;
+		if stable_end < source_base || stable_end > source_end || (terminal && stable_end != source_end)
+		{
+			return Err("card scanner stable frontier invalid");
+		}
+		let stable_at = usize::try_from(stable_end - source_base)
+			.ok()
+			.and_then(|n| n.checked_add(search_start))
+			.ok_or("card scanner stable frontier invalid")?;
+		if !text.is_char_boundary(stable_at) {
+			return Err("card scanner stable frontier invalid");
+		}
+		let mut candidates = 0usize;
+		let mut accepted = Vec::new();
+		for (pattern, cursor) in self.cursors.iter_mut().enumerate() {
+			let next = (*cursor).max(source_base);
+			if next > source_end {
+				return Err("card scanner source cursor invalid");
+			}
+			let mut local = usize::try_from(next - source_base)
+				.ok()
+				.and_then(|n| n.checked_add(search_start))
+				.ok_or("card scanner search offset overflow")?;
+			while let Some(found) = patterns.find_pattern_at(pattern, text, local)? {
+				let absolute_start = source_base
+					.checked_add((found.start - search_start) as u64)
+					.ok_or("card scanner source offset overflow")?;
+				if !terminal && absolute_start >= stable_end {
+					break;
+				}
+				if candidates >= limit {
+					return Err("finite builtin candidate span limit exceeded");
+				}
+				candidates += 1;
+				// Advancing before validation preserves captures_iter's invalid-match skipping.
+				*cursor = source_base
+					.checked_add((found.end - search_start) as u64)
+					.ok_or("card scanner source offset overflow")?;
+				local = found.end;
+				if luhn_checksum_is_valid(&text[found.clone()]) {
+					accepted.push(found);
+				}
+			}
+			*cursor = (*cursor).max(stable_end);
+		}
+		super::pattern_recognizer::coalesce_spans(accepted)
+			.into_iter()
+			.map(|span| {
+				let start = source_base
+					.checked_add((span.start - search_start) as u64)
+					.ok_or("card scanner source offset overflow")?;
+				let end = source_base
+					.checked_add((span.end - search_start) as u64)
+					.ok_or("card scanner source offset overflow")?;
+				Ok(start..end)
+			})
+			.collect()
+	}
+
+	#[cfg(test)]
+	pub fn cursors(&self) -> &[u64] {
+		&self.cursors
+	}
+	#[cfg(test)]
+	pub fn cursors_mut(&mut self) -> &mut Vec<u64> {
+		&mut self.cursors
+	}
+}
+
 impl CreditCardRecognizer {
+	#[cfg(test)]
 	pub(super) fn streaming_spans(
 		&self,
 		text: &str,

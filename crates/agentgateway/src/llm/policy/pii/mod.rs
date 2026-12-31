@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub(super) use credit_card_recognizer::CardScanner;
 use once_cell::sync::Lazy;
 
 use super::streaming_finite::StreamingBuiltin;
@@ -26,12 +27,14 @@ pub static PHONE: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 pub static CC: Lazy<credit_card_recognizer::CreditCardRecognizer> =
 	Lazy::new(credit_card_recognizer::CreditCardRecognizer::new);
 
-/// Raw candidates constrain scanner commitment even when Luhn rejects them.
+/// Independent complete-scan fixture access; production uses persistent CardScanner cursors.
+#[cfg(test)]
 pub(super) struct CardSpans {
 	pub raw: Vec<std::ops::Range<usize>>,
 	pub accepted: Vec<std::ops::Range<usize>>,
 }
 
+#[cfg(test)]
 pub(super) fn card_spans(
 	text: &str,
 	start: usize,

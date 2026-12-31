@@ -10,7 +10,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
-use super::streaming_finite::{FiniteCommitState, SEMANTIC_QUANTUM, StreamingBuiltin};
+use super::streaming_finite::{FiniteCommitState, StreamingBuiltin, extend_component};
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 
 type Key = (u64, &'static str);
@@ -48,6 +48,25 @@ impl Channel {
 			edits: VecDeque::new(),
 			released: 0,
 		}
+	}
+	fn insert_edits(
+		&mut self,
+		edits: Vec<Range<u64>>,
+		global_count: &mut usize,
+		limit: usize,
+		merge_components: bool,
+	) -> Result<(), crate::http::Error> {
+		for edit in edits {
+			if merge_components && extend_component(self.edits.back_mut(), &edit) {
+				continue;
+			}
+			if *global_count >= limit {
+				return Err(error("verified Chat retained edit limit exceeded"));
+			}
+			self.edits.push_back(edit);
+			*global_count += 1;
+		}
+		Ok(())
 	}
 }
 
@@ -293,7 +312,14 @@ impl CommittedChatInspection {
 					.as_str()
 					.expect("shared classifier checked field");
 			let remaining = &text[field.offset..];
-			let mut size = remaining.len().min(SEMANTIC_QUANTUM);
+			let candidate_limit = if self.detector == StreamingBuiltin::CreditCard {
+				self.max_fields
+			} else {
+				self.max_fields.saturating_sub(self.edits)
+			};
+			let mut size = remaining
+				.len()
+				.min(self.channels[&field.key].text.scan_quantum(candidate_limit));
 			// Charge both the scan context and a possible new retained tail, in addition
 			// to all existing channel tails, before allocating either copy.
 			let working_limit = self.limit.saturating_sub(self.pending_bytes) / 2;
@@ -313,19 +339,22 @@ impl CommittedChatInspection {
 				.expect("registered channel");
 			let before = channel.text.retained_len();
 			let blocked = match self.action {
-				VerifiedAction::Reject => channel.text.append_reject(
-					&remaining[..size],
-					working_limit,
-					self.max_fields.saturating_sub(self.edits),
-				)?,
+				VerifiedAction::Reject => {
+					channel
+						.text
+						.append_reject(&remaining[..size], working_limit, candidate_limit)?
+				},
 				VerifiedAction::Mask => {
-					let edits = channel.text.append_mask(
-						&remaining[..size],
-						working_limit,
-						self.max_fields.saturating_sub(self.edits),
+					let edits =
+						channel
+							.text
+							.append_mask(&remaining[..size], working_limit, candidate_limit)?;
+					channel.insert_edits(
+						edits,
+						&mut self.edits,
+						self.max_fields,
+						self.detector == StreamingBuiltin::CreditCard,
 					)?;
-					self.edits += edits.len();
-					channel.edits.extend(edits);
 					false
 				},
 			};
@@ -383,11 +412,16 @@ impl CommittedChatInspection {
 			return Ok(false);
 		}
 		let before = channel.text.retained_len();
+		let candidate_limit = if self.detector == StreamingBuiltin::CreditCard {
+			self.max_fields
+		} else {
+			self.max_fields.saturating_sub(self.edits)
+		};
 		match self.action {
 			VerifiedAction::Reject => {
 				if channel.text.finish_reject(
 					self.limit.saturating_sub(self.pending_bytes) / 2,
-					self.max_fields.saturating_sub(self.edits),
+					candidate_limit,
 				)? {
 					return Ok(true);
 				}
@@ -395,10 +429,14 @@ impl CommittedChatInspection {
 			VerifiedAction::Mask => {
 				let edits = channel.text.finish_mask(
 					self.limit.saturating_sub(self.pending_bytes) / 2,
-					self.max_fields.saturating_sub(self.edits),
+					candidate_limit,
 				)?;
-				self.edits += edits.len();
-				channel.edits.extend(edits);
+				channel.insert_edits(
+					edits,
+					&mut self.edits,
+					self.max_fields,
+					self.detector == StreamingBuiltin::CreditCard,
+				)?;
 			},
 		}
 		self.pending_bytes -= before;
@@ -512,11 +550,9 @@ impl CommittedChatInspection {
 						.get_mut(&field.key)
 						.expect("retained field channel");
 					channel.released = field.source.end;
-					while channel
-						.edits
-						.front()
-						.is_some_and(|edit| edit.end <= channel.released)
-					{
+					while channel.edits.front().is_some_and(|edit| {
+						edit.end <= channel.released && edit.end <= channel.text.committed()
+					}) {
 						channel.edits.pop_front();
 						self.edits -= 1;
 					}
@@ -585,3 +621,6 @@ fn project_field(
 	push(&mut output, remainder)?;
 	Ok(Some(output))
 }
+
+#[cfg(test)]
+mod component_tests;

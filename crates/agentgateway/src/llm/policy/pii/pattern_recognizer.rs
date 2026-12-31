@@ -78,8 +78,35 @@ impl PatternRecognizer {
 		Ok(coalesce_spans(spans))
 	}
 
+	pub(super) fn pattern_count(&self) -> usize {
+		self.patterns.len()
+	}
+
+	/// Resume one of the reviewed card patterns with its real preceding context.
+	pub(super) fn find_pattern_at(
+		&self,
+		pattern: usize,
+		text: &str,
+		start: usize,
+	) -> Result<Option<std::ops::Range<usize>>, &'static str> {
+		let pattern = self
+			.patterns
+			.get(pattern)
+			.ok_or("card scanner pattern count mismatch")?;
+		if start > text.len() || !text.is_char_boundary(start) {
+			return Err("card scanner search offset invalid");
+		}
+		Ok(
+			pattern
+				.regex
+				.find_at(text, start)
+				.map(|found| found.range()),
+		)
+	}
+
 	/// Card candidates preserve each pattern's raw nonoverlapping scan before validation.
 	/// Temporary-end matches remain present as scanner barriers, not settled findings.
+	#[cfg(test)]
 	pub(super) fn raw_spans_from(
 		&self,
 		text: &str,

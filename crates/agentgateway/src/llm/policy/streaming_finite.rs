@@ -38,6 +38,7 @@ struct ScanProgress {
 
 pub(super) struct FiniteCommitState {
 	detector: StreamingBuiltin,
+	card_scanner: Option<pii::CardScanner>,
 	// `tail` starts at committed; `previous` is the actual scalar immediately before it.
 	tail: String,
 	previous: Option<char>,
@@ -49,6 +50,7 @@ impl FiniteCommitState {
 	pub(super) fn new(detector: StreamingBuiltin) -> Self {
 		Self {
 			detector,
+			card_scanner: (detector == StreamingBuiltin::CreditCard).then(pii::CardScanner::new),
 			tail: String::new(),
 			previous: None,
 			observed: 0,
@@ -65,6 +67,16 @@ impl FiniteCommitState {
 
 	pub(super) fn retained_len(&self) -> usize {
 		self.tail.len() + self.previous.map_or(0, char::len_utf8)
+	}
+
+	pub(super) fn scan_quantum(&self, candidate_limit: usize) -> usize {
+		if self.detector == StreamingBuiltin::CreditCard {
+			pii::CardScanner::input_quantum(candidate_limit)
+				.unwrap_or(SEMANTIC_QUANTUM)
+				.min(SEMANTIC_QUANTUM)
+		} else {
+			SEMANTIC_QUANTUM
+		}
 	}
 
 	/// Card rejection needs one settled accepted match; it need not close the entire overlap chain.
@@ -139,7 +151,8 @@ impl FiniteCommitState {
 		self.committed = self.observed - self.tail.len() as u64;
 	}
 
-	/// Emit only complete edits before a cut that no finalized overlap crosses.
+	/// Cards publish settled accepted spans, which can extend beyond the committed source
+	/// frontier and grow a previously returned component. Fixed detectors return closed edits.
 	pub(super) fn append_mask(
 		&mut self,
 		text: &str,
@@ -162,7 +175,7 @@ impl FiniteCommitState {
 		while !text.is_empty() {
 			let mut size = text
 				.len()
-				.min(SEMANTIC_QUANTUM)
+				.min(self.scan_quantum(max_edits))
 				.min(working_limit.saturating_sub(self.retained_len()));
 			while !text.is_char_boundary(size) {
 				size -= 1;
@@ -175,13 +188,29 @@ impl FiniteCommitState {
 				part,
 				false,
 				working_limit,
-				max_edits.saturating_sub(edits.len()),
+				if self.detector == StreamingBuiltin::CreditCard {
+					max_edits
+				} else {
+					max_edits.saturating_sub(edits.len())
+				},
 				reject_on_match,
 			)?;
 			if progress.rejected {
 				return Ok(progress);
 			}
-			edits.extend(progress.edits);
+			if self.detector == StreamingBuiltin::CreditCard {
+				for edit in progress.edits {
+					if extend_component(edits.last_mut(), &edit) {
+						continue;
+					}
+					if edits.len() >= max_edits {
+						return Err(failure("finite builtin edit result limit exceeded"));
+					}
+					edits.push(edit);
+				}
+			} else {
+				edits.extend(progress.edits);
+			}
 			text = rest;
 		}
 		Ok(ScanProgress {
@@ -214,17 +243,7 @@ impl FiniteCommitState {
 			.observed
 			.checked_add(part.len() as u64)
 			.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
-		let (raw_barriers, spans) = if self.detector == StreamingBuiltin::CreditCard {
-			let pii::CardSpans { raw, accepted } =
-				pii::card_spans(&context, start, max_edits).map_err(failure)?;
-			(Some(raw), accepted)
-		} else {
-			(
-				None,
-				pii::finite_final_spans(self.detector, &context, start, terminal, max_edits)
-					.map_err(failure)?,
-			)
-		};
+
 		let mut keep = if terminal {
 			context.len()
 		} else {
@@ -236,23 +255,41 @@ impl FiniteCommitState {
 		while !context.is_char_boundary(keep) {
 			keep -= 1;
 		}
-		// For Reject, a selected accepted match starting before the original cut is
-		// immutable: its maximum raw width and real right context are already known.
-		// A later overlapping accepted match can enlarge a mask, but cannot undo this finding.
-		if reject_on_match && spans.iter().any(|span| terminal || span.start < keep) {
+		if self.detector == StreamingBuiltin::CreditCard {
+			let stable_end = base
+				.checked_add((keep - start) as u64)
+				.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
+			let edits = self
+				.card_scanner
+				.as_mut()
+				.expect("card detector owns its scanner")
+				.scan(&context, start, base, stable_end, terminal, max_edits)
+				.map_err(failure)?;
+			if reject_on_match && !edits.is_empty() {
+				return Ok(ScanProgress {
+					edits: Vec::new(),
+					rejected: true,
+				});
+			}
+			// Every pattern has consumed all starts before S; raw cursors preserve skipped
+			// invalid matches even when S cuts through their source interval.
+			self.commit(&context, keep);
+			if terminal {
+				self.previous = None;
+			}
 			return Ok(ScanProgress {
-				edits: Vec::new(),
-				rejected: true,
+				edits,
+				rejected: false,
 			});
 		}
-		// Card raw matches include invalid-Luhn/Unicode candidates. Cutting through one
-		// would restart captures_iter inside a span the complete recognizer already skipped.
-		// Sorted reverse traversal also closes chains of overlapping barriers.
-		for span in raw_barriers.as_ref().unwrap_or(&spans).iter().rev() {
+		let spans = pii::finite_final_spans(self.detector, &context, start, terminal, max_edits)
+			.map_err(failure)?;
+		for span in spans.iter().rev() {
 			if span.start < keep && keep < span.end {
 				keep = span.start;
 			}
 		}
+
 		let edits = spans
 			.into_iter()
 			.filter(|span| span.end <= keep)
@@ -308,6 +345,23 @@ impl FiniteCommitState {
 		self
 			.finish_reject(usize::MAX, usize::MAX)
 			.expect("test frontier completion")
+	}
+}
+
+/// Extend only the last strictly overlapping component, preserving its first source byte.
+/// Adjacent components keep distinct markers. Callers charge a slot only when this returns false.
+pub(super) fn extend_component(last: Option<&mut Range<u64>>, next: &Range<u64>) -> bool {
+	if let Some(last) = last
+		&& next.start < last.end
+	{
+		debug_assert!(
+			next.start >= last.start,
+			"accepted starts are source-ordered"
+		);
+		last.end = last.end.max(next.end);
+		true
+	} else {
+		false
 	}
 }
 
