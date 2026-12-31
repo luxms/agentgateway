@@ -142,14 +142,11 @@ async fn buffered_chat_withholds_headers_until_split_email_verdict(#[case] actio
 }
 
 #[rstest::rstest]
-#[case::missing_chat_deadline("chat", false)]
-#[case::missing_responses_deadline("responses", false)]
-#[case::unsupported_messages("messages", true)]
+#[case::missing_chat_deadline("chat")]
+#[case::missing_responses_deadline("responses")]
+#[case::missing_messages_deadline("messages")]
 #[tokio::test]
-async fn buffered_admission_rejects_before_contacting_provider(
-	#[case] format: &str,
-	#[case] with_deadline: bool,
-) {
+async fn buffered_admission_rejects_before_contacting_provider(#[case] format: &str) {
 	let mock = MockServer::start().await;
 	Mock::given(wiremock::matchers::path_regex("/.*"))
 		.respond_with(ResponseTemplate::new(200).set_body_string("must not be requested"))
@@ -165,13 +162,10 @@ async fn buffered_admission_rejects_before_contacting_provider(
 		false,
 		"{}",
 	);
-	let mut policy = json!({"ai":{
+	let policy = json!({"ai":{
 		"routes":{"/v1/chat/completions":"completions","/v1/responses":"responses","/v1/messages":"messages"},
 		"promptGuard":guard("reject")
 	}});
-	if with_deadline {
-		policy["timeout"] = json!({"requestTimeout":"10s"});
-	}
 	bind.attach_route_policy(policy).await;
 	let (path, request) = match format {
 		"responses" => ("http://lo/v1/responses",serde_json::to_vec(&json!({"model":"replaceme","stream":true,"input":"hello"})).unwrap()),
@@ -181,14 +175,7 @@ async fn buffered_admission_rejects_before_contacting_provider(
 	let response = send_request_body(io, Method::POST, path, &request).await;
 	assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 	let text = String::from_utf8(read_body_raw(response.into_body()).await.to_vec()).unwrap();
-	assert!(
-		text.contains(if with_deadline {
-			"Chat Completions"
-		} else {
-			"explicit request timeout"
-		}),
-		"{text}"
-	);
+	assert!(text.contains("explicit request timeout"), "{text}");
 	assert!(mock.received_requests().await.unwrap().is_empty());
 }
 

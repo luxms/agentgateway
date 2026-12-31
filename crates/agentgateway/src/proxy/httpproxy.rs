@@ -698,11 +698,11 @@ fn streaming_response_guard_plan(
 		Mode::Buffered => {
 			if !matches!(
 				input_format,
-				InputFormat::Completions | InputFormat::Responses
+				InputFormat::Completions | InputFormat::Responses | InputFormat::Messages
 			) {
 				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 					strng::literal!(
-						"Buffered response guards currently support streaming Chat Completions and Responses messages only"
+						"Buffered response guards currently support streaming Chat Completions, Responses and Messages message text only"
 					),
 				)));
 			}
@@ -5088,7 +5088,7 @@ mod tests {
 	}
 
 	#[test]
-	fn buffered_responses_and_chat_require_the_original_future_deadline() {
+	fn buffered_native_protocols_require_the_original_future_deadline() {
 		use llm::policy::StreamingResponseGuardPlan as Plan;
 		let guard = PromptGuard {
 			streaming: PromptGuardStreamingMode::Buffered,
@@ -5100,7 +5100,11 @@ mod tests {
 		);
 		let expired =
 			http::filters::RequestDeadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
-		for format in [llm::InputFormat::Completions, llm::InputFormat::Responses] {
+		for format in [
+			llm::InputFormat::Completions,
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+		] {
 			let plan =
 				|deadline| super::streaming_response_guard_plan(Some(&guard), format, true, deadline);
 			assert!(plan(None).is_err());
@@ -5139,7 +5143,6 @@ mod tests {
 			std::time::Instant::now() + std::time::Duration::from_secs(30),
 		);
 		for input in [
-			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Realtime,
 			llm::InputFormat::Detect(None),

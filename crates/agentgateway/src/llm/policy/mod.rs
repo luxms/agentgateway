@@ -87,11 +87,13 @@ pub mod webhook;
 mod azure_content_safety;
 mod bedrock_guardrails;
 pub(crate) mod buffered_chat;
+pub(crate) mod buffered_messages;
 pub(crate) mod buffered_responses;
 mod buffered_sse;
 pub(crate) mod buffered_stream;
 mod chat_events;
 mod google_model_armor;
+mod messages_events;
 mod moderation;
 #[cfg(test)]
 mod multiguard_reference_tests;

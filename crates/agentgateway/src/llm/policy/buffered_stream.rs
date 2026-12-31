@@ -3,11 +3,12 @@
 use agent_llm::ResponseType;
 use bytes::Bytes;
 
-use super::{buffered_chat, buffered_responses, buffered_sse};
+use super::{buffered_chat, buffered_messages, buffered_responses, buffered_sse};
 use crate::llm::InputFormat;
 
 pub(crate) enum BufferedStream {
 	Chat(Box<buffered_chat::BufferedChat>),
+	Messages(Box<buffered_messages::BufferedMessages>),
 	Responses(Box<buffered_responses::BufferedResponses>),
 }
 
@@ -26,6 +27,9 @@ where
 		InputFormat::Responses => Ok(BufferedStream::Responses(Box::new(
 			buffered_responses::collect(body, limit).await?,
 		))),
+		InputFormat::Messages => Ok(BufferedStream::Messages(Box::new(
+			buffered_messages::collect(body, limit).await?,
+		))),
 		_ => Err(crate::http::Error::new(std::io::Error::other(
 			"unsupported Buffered response protocol",
 		))),
@@ -37,6 +41,7 @@ impl BufferedStream {
 	pub(crate) fn guard_response(&mut self) -> Box<dyn ResponseType + '_> {
 		match self {
 			Self::Chat(response) => Box::new(response.guard_response()),
+			Self::Messages(response) => Box::new(response.guard_response()),
 			Self::Responses(response) => Box::new(response.guard_response()),
 		}
 	}
@@ -44,6 +49,7 @@ impl BufferedStream {
 	pub(crate) fn replay(self) -> Result<buffered_sse::Replay, crate::http::Error> {
 		match self {
 			Self::Chat(response) => response.replay(),
+			Self::Messages(response) => response.replay(),
 			Self::Responses(response) => response.replay(),
 		}
 	}

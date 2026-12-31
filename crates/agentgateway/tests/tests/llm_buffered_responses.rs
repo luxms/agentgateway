@@ -40,7 +40,7 @@ pub(super) fn event(value: Value) -> bytes::Bytes {
 		value["type"].as_str().unwrap()
 	))
 }
-fn native(reason: Option<&str>) -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn native(reason: Option<&str>) -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	let mut started = response("", None);
 	started["status"] = json!("in_progress");
 	started["output"] = json!([]);
