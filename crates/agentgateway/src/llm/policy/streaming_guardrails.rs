@@ -1445,13 +1445,23 @@ impl http_body::Body for GuardedSseBody {
 						Poll::Ready(Some(Err(error))) => *this.state = GuardedBodyState::Failed(error),
 						Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
 							Ok(data) => {
+								if this.trailers.is_some() {
+									*this.state =
+										GuardedBodyState::Failed(inspection_error("stream data follows trailers"));
+									continue;
+								}
 								if !data.is_empty() {
 									*this.input = Some(data);
 								}
 							},
 							Err(frame) => {
+								if this.trailers.is_some() {
+									*this.state =
+										GuardedBodyState::Failed(inspection_error("duplicate stream trailers"));
+									continue;
+								}
 								*this.trailers = Some(frame.into_trailers().expect("non-data frame is trailers"));
-								*this.upstream_eof = true;
+								// Trailers are retained, but only a subsequent None establishes EOF.
 							},
 						},
 						Poll::Ready(None) => *this.upstream_eof = true,
@@ -2359,9 +2369,6 @@ mod tests {
 			let (body, polls, dropped) = observed_body(vec![
 				Ok(Frame::data(data.clone())),
 				Ok(Frame::trailers(trailers.clone())),
-				Ok(Frame::data(delta_bytes(
-					"must not be polled after trailers",
-				))),
 			]);
 			let evaluator: Box<dyn StreamingEvaluator> = if blocked {
 				Box::new(BlockEvaluator)
@@ -2386,7 +2393,7 @@ mod tests {
 			}
 			assert!(guarded.frame().await.is_none());
 			assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
-			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
+			assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 3);
 		}
 	}
 
@@ -2953,3 +2960,6 @@ mod mask_guard_tests;
 
 #[cfg(test)]
 mod mixed_guard_tests;
+
+#[cfg(test)]
+mod transport_eof_tests;
