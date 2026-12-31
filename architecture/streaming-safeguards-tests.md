@@ -281,3 +281,19 @@ These tests certify only the admitted Chat cell. They do not complete mixed-rule
 - Test cancellation, terminal quota errors, exact output limits and unchanged invalid-list wire. Keep distinct scanner-candidate and component budgets; do not preserve an avoidable batching error as the required outcome.
 
 No UI or public schema changes are required for this correction. Existing SSN/SIN, Buffered and shared protocol/lifecycle regressions remain required.
+
+
+### Incremental email gate
+
+The [email contract](streaming-safeguards-email.md) targets the stored ASCII pattern, not an RFC reinterpretation. Its two unbounded runs require a distinct commitment proof; do not place email in the finite detector width table.
+
+- Compare intervals with the unchanged complete regex over structural-string enumeration, all ASCII class substitutions, Unicode delimiters and every scalar cut of named examples. Per-prefix checks must prove that every committed covered byte has a replacement; final equality alone is insufficient.
+- Preserve failed-candidate fallback (`a@b@c.d`, `a@b..c@d.e`, `a@b+c@d.e`) and nonoverlap after a valid match (`a@b.c@d.e`, `a@b.c+d@e.f`, `a@b.c.@d.e`). The pending dot belongs to the next candidate if its preceding domain does not extend.
+- A valid email prefix may Reject immediately. Mask must emit one marker, then extend the same component through a long domain after that marker was actually released. A pending dot stays uncommitted until resolved; true finish preserves an unmatched trailing dot.
+- Charge unresolved original bytes even when scanner state stores offsets only. Prove exact-limit failure without original replay for long local/pre-valid domain runs, and bounded progress for long already-valid domains. Large and small deltas must not acquire different results because of an avoidable internal batch quota.
+- Cover full component slots, closure with no further text, adjacent matches, multiple choices and fields, Buffered parity, unchanged wire, bytewise HTTP, errors, cancellation and truthful outcomes. A finish-only event must release the old component's accounting slot once its source was released.
+- HTTP fixtures must gate provider continuation on real client observation of harmless Reject output or a Mask marker; mocks must exercise the gateway's actual configured response buffer limit. A separate paused-provider fixture sends 1,024 local-part characters without a domain and requires both actions to withhold all content until the domain arrives. Reject then emits only the exact configured error event; Mask emits exactly one marker.
+- Preserve SG-06 transport scheduling coverage in two cases: its original explicit custom regex and 1,024-character window, plus the verified email detector with an equally sized prefix terminated by a real space. An unresolved local run is not a safe release fixture for the verified detector.
+- Admission tests cover exact singleton selection, implicit Mask, effective inherited policies, unsupported scopes/mixed rules and client protocol preflight. UI tests keep unsupported-phone and Buffered-promotion regressions while admitting email.
+
+This gate does not certify reversible token restoration, phone detection, mixed-rule pipelines or native protocols. Existing finite/card tests must retain their assertions after any internal enum relocation.

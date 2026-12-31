@@ -3,7 +3,7 @@
 Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
 
 > [!IMPORTANT]
-> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds limited [Buffered Chat Completions](streaming-safeguards-buffered.md) and [incremental SSN/SIN/card Reject/Mask](streaming-safeguards-incremental.md) capabilities. The broader incremental guarantees below remain targets. Containment fixes and narrow verified cells do not make every Enabled configuration safe at every boundary.
+> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds limited [Buffered Chat Completions](streaming-safeguards-buffered.md) and [incremental SSN/SIN/card/email Reject/Mask](streaming-safeguards-incremental.md) capabilities. The broader incremental guarantees below remain targets. Containment fixes and narrow verified cells do not make every Enabled configuration safe at every boundary.
 
 This design was prepared with substantial AI assistance and independent agent review. Implementation status and release gates belong in the [implementation plan](streaming-safeguards-implementation.md); acceptance criteria belong in the [test plan](streaming-safeguards-tests.md).
 
@@ -37,7 +37,7 @@ Use one capability definition for configuration, runtime and UI: client protocol
 
 The response policy now carries a request-specific `StreamingResponseGuardPlan`, including the admitted absolute deadline for Buffered. This replaces the former streaming boolean. Buffered dispatch is distinct from the old SSE-window and WebSocket paths.
 
-The incremental plans select exactly one SSN, Canadian SIN or credit-card response rule using Reject or Mask in the messages scope for streamed client Chat Completions. Mask initially supports content/refusal and rejects nonempty reasoning; unsupported Mask combinations or protected streaming client APIs fail explicitly. Other valid Enabled Reject/Audit combinations retain the disclosed window implementation until their own capability and migration gates pass. `GuardedSseBody` has one transport scheduler with separate window and commitment engines; `ChatEventState` supplies shared structural validation to the incremental and Buffered consumers.
+The incremental plans select exactly one SSN, Canadian SIN, credit-card or email response rule using Reject or Mask in the messages scope for streamed client Chat Completions. Mask initially supports content/refusal and rejects nonempty reasoning; unsupported Mask combinations or protected streaming client APIs fail explicitly. Other valid Enabled Reject/Audit combinations retain the disclosed window implementation until their own capability and migration gates pass. `GuardedSseBody` has one transport scheduler with separate window and commitment engines; `ChatEventState` supplies shared structural validation to the incremental and Buffered consumers.
 
 ## Correctness invariants
 

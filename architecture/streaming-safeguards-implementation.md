@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card commitments and single-rule source edits implemented; composed mutation maps remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card Reject and content/refusal Mask, including progressive connected-card lists, implemented; other detectors, reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card/email Reject and content/refusal Mask, including progressive connected-card lists and email domains, implemented; other detectors, reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -404,3 +404,35 @@ The HTTP addition requires the client to observe the first marker before its pro
 The first full run exposed a fixture-size assertion: 400 repetitions produced 40,814 wire bytes, just below the intended 40,960-byte threshold. The fixture now uses 600 repetitions (61,214 bytes), preserving the threshold, matching patterns, delta grouping and oracle assertions. The test engineer independently checked this correction; production code was unchanged. The final full run above passed after that correction and repository import formatting.
 
 PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible beyond the six ignored tests. Earlier browser configuration APIs were mocked. GitHub CI remains unreported; these results are local validation. No upstream publication, release merge, deployment or production configuration change was performed. S2–S5 remain open for their separately listed capabilities.
+
+## S4 follow-up — Incremental email detector
+
+SG-17 is implemented in [`412e1fee`](https://github.com/luxms/agentgateway/commit/412e1fee), with UI admission and regression changes in [`a080c3db`](https://github.com/luxms/agentgateway/commit/a080c3db). The [email contract](streaming-safeguards-email.md) describes the exact unbounded ASCII pattern, source offsets, fallback/nonoverlap semantics and budget proof. The existing complete recognizer is unchanged and remains the independent oracle.
+
+A concrete email state machine shares the existing Chat transport, source-edit projector and terminal lifecycle. It holds unresolved local/pre-valid-domain bytes within the configured budget. A first valid prefix can Reject immediately; Mask emits one `<EMAIL_ADDRESS>` marker and extends its original-source component as the domain grows. Pending dots remain unresolved until classified. Explicit open-component identity prevents retirement at the currently released end, while finish-only closure releases the retained slot. The finite SSN/SIN/card engine retains its separate width proofs; email is not assigned an invented maximum address length.
+
+The admitted capability remains exactly one built-in `email` rule with Reject or Mask, messages scope and client Chat Completions. Reject inspects four separate simple fields; Mask supports content/refusal and rejects nonempty reasoning. This is one-way masking, not the separate reversible email-token restoration feature. Buffered remains explicitly selected and optional; no inspection, representation or budget failure silently switches to it.
+
+### SG-17 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,009 passed, 0 failed, 6 ignored** across 19 standard test harnesses; workspace benches/examples completed successfully |
+| Gateway unit / integration harnesses | **3,075 / 481 passed**; includes 17 new scanner/body/component tests and five new email HTTP cases, plus one additional grouping case |
+| `cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields` | Passed with no warnings, Rust 1.100.0 explicitly selected in PATH |
+| Repository `cargo fmt --check` import configuration; `git diff --check` | Passed |
+| UI lint/typecheck/schema generation/Biome and unit tests | Passed; **53 unit tests** |
+| Selected streaming/Buffered browser regressions | **21 passed**; after strengthening one promotion fixture from email to unsupported phone, that test passed again (20 unchanged cases plus the final replacement case) |
+| UI production build and final changed-file Biome check | Passed |
+
+The final full suite and Clippy ran with frozen Rust/UI source hashes. The browser rerun initially timed out during test-server startup; limiting worker threads allowed it to pass without a product change. The initial Clippy pass found a single-element test loop after email admission; removing that loop preserved its phone-negative assertions, and the final pass was clean.
+
+Independent architect, implementation and test reviews found no remaining blocker. Scanner tests enumerate 335,923 short structural strings against the original regex and cover ASCII class substitutions, Unicode cuts, fallback/nonoverlap, exact unresolved-byte quotas and open components. Body tests compare whole-field Buffered output across delta/HTTP partitions, with cancellation, pending-dot EOF, errors, truthful outcomes and independent channels. Real HTTP tests observe early rejection or masking while the provider is paused, grow a domain through 800 further events, and require both actions to withhold a 1,024-character unfinished local part until its domain arrives.
+
+The full suite initially exposed an old SG-06 fixture assumption: 1,024 bare local-part characters cannot be considered safe output under the verified email detector. Its original explicit-regex/window case and assertions are preserved, alongside a new verified-email case with a real terminating space at the same wire-text length. The new unfinished-local fixture verifies the withheld case separately. Its initial Reject assertion used a success-only helper; it now asserts exactly one complete configured error event, with no content delta or DONE. The shared success helper was not weakened. These were test corrections; the reviewed email runtime did not change in response.
+
+PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible beyond the six ignored tests. Browser configuration APIs were mocked. GitHub CI remains unreported; these are local checks. No upstream publication, release merge, deployment or production configuration change was performed. Phone commitment, ordered mixed pipelines, reasoning masking, additional protocols/tools/Realtime, remote Buffered mutations and separate token-restoration integration remain open.
+
+### Next detector — phone (design only)
+
+The [phone contract](streaming-safeguards-phone.md) traces the actual bounded candidate regex and its whole-candidate dynamic-programming evaluator. It distinguishes consumed raw prefixes from returned number spans and recommends reusing the existing evaluator with a persistent raw cursor. Its UTF-8 width, raw-selection, oracle and evaluator-cost gates must pass before admission. Phone remains outside the verified streaming capability; this design is not validation or an accuracy change.
