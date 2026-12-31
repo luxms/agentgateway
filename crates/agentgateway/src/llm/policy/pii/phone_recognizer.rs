@@ -7,6 +7,9 @@ use regex::Regex;
 use super::recognizer::Recognizer;
 use super::recognizer_result::RecognizerResult;
 
+pub(super) static CANDIDATE_RE: Lazy<Regex> =
+	Lazy::new(|| Regex::new(r"(?i)(^|[^0-9])([+()]?[0-9][0-9\t\p{Zs}().\-+]{6,255})").unwrap());
+
 pub struct PhoneRecognizer {
 	regions: Vec<&'static str>,
 }
@@ -20,13 +23,11 @@ impl PhoneRecognizer {
 		let regions = vec!["US", "GB", "DE", "IL", "IN", "CA", "BR"];
 		Self { regions }
 	}
-}
 
-impl Recognizer for PhoneRecognizer {
-	fn recognize(&self, text: &str) -> Vec<RecognizerResult> {
-		static CANDIDATE_RE: Lazy<Regex> =
-			Lazy::new(|| Regex::new(r"(?i)(^|[^0-9])([+()]?[0-9][0-9\t\p{Zs}().\-+]{6,255})").unwrap());
-
+	/// Evaluate the complete regex-selected candidate; streaming callers must first
+	/// establish that its greedy endpoint is final. This is the same whole-run DP
+	/// and regional selection used by complete-response recognition.
+	pub(super) fn evaluate_candidate(&self, run: regex::Match<'_>) -> Vec<RecognizerResult> {
 		// Map region strings once.
 		fn to_country(code: &str) -> Option<country::Id> {
 			match code {
@@ -83,10 +84,16 @@ impl Recognizer for PhoneRecognizer {
 			best
 		};
 
+		split_numbers(run, best_match)
+	}
+}
+
+impl Recognizer for PhoneRecognizer {
+	fn recognize(&self, text: &str) -> Vec<RecognizerResult> {
 		let mut results = Vec::new();
 
 		for caps in CANDIDATE_RE.captures_iter(text) {
-			results.extend(split_numbers(caps.get(2).unwrap(), best_match));
+			results.extend(self.evaluate_candidate(caps.get(2).unwrap()));
 		}
 
 		results.sort_by_key(|r| (r.start, r.end, r.matched.clone()));
@@ -156,3 +163,9 @@ fn split_numbers(
 	}
 	numbers
 }
+
+#[cfg(test)]
+mod cost_tests;
+
+#[cfg(test)]
+mod oracle_tests;
