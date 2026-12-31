@@ -23,7 +23,7 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
 | S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and ordered built-in pipelines, mixed-action settlement and global Audit retirement implemented; broader protocol/helper integration remains open |
-| S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
+| S3 | Explicit Buffered execution | Local and remote Chat Completions/messages guards implemented and locally validated below; additional representations remain open |
 | S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for streamed Chat; reasoning mutation, remote/custom and broader protocol cells remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
@@ -786,3 +786,52 @@ pnpm build
 All 16 changed Rust/test source digests matched the final full run and Clippy; both UI source digests matched their completed gates. Rust 1.100.0 was selected explicitly. UI gates used Node 26.13.0/pnpm 12.18.0 rather than repository pins 26.15.0/12.29.0; no lockfile/toolchain change was made. PostgreSQL/Keycloak dependencies were not enabled, and internal skips can occur beyond ignored cases. The manual Phone timing probe remains ignored; default members exclude `xtask` and fuzz packages. Browser APIs are mocked. No new real access-log sink, explicit deadline-expiry, RSS or hard latency measurement is claimed. Global cleanup ownership was source-reviewed; the new tests exercise dormant Audit cleanup and pending scanner cancellation, not every possible control-transition interleaving.
 
 No upstream publication, branch merge, deployment or production configuration change belongs to this increment. Remaining work includes remote/custom guard mutation, reasoning mutation, tools/snapshots/native protocols, separate email-token integration and recognizer accuracy.
+
+
+## S3 increment — Remote Buffered guards (SG-26) and Model Armor field correction (SG-27)
+
+Commits: [cffeed19](https://github.com/luxms/agentgateway/commit/cffeed19) (isolated CSAM parser fix), [1f49beab](https://github.com/luxms/agentgateway/commit/1f49beab) (remote runtime/tests), [f8f5a2ec](https://github.com/luxms/agentgateway/commit/f8f5a2ec) (UI).
+
+> [!IMPORTANT]
+> This is locally validated support for explicit YAML `streaming: Buffered` on translated client Chat Completions/messages. It does not certify incremental remote inspection, native protocols or live cloud interoperability. S2–S6 remain open for their broader capability gates.
+
+The four existing remote response kinds reuse the complete ordered guard loop. A small transport helper bounds request envelopes and replies, rejects duplicate/schema-invalid JSON and classifies concrete service failures for configured FailOpen. A private Buffered response adapter carries the original replay manifest; the shared function-pointer hook checks each applied mutation before Mask logging/metrics or another guard. Prospective aggregate text includes unchanged fields. Final replay retains its separate output limit and the entire operation shares the original absolute deadline.
+
+Webhook retains its content-only positional contract and cannot add missing fields or change roles/count. Bedrock retains scoped-block anonymization and its existing mismatch rejection. Model Armor/Azure preserve known positive findings despite valid partial/skipped peers, while indeterminate negative results fail inspection. Model Armor does not acquire sanitized-text mutation. Azure response `analyzeText`/request-only `detectJailbreak` validation already existed and is preserved, not claimed as a newly fixed admission bypass. See the [remote contract](streaming-safeguards-remote-buffered.md).
+
+SG-27 separately fixes the shared Model Armor schema: the documented `csamFilterFilterResult` field previously disappeared into an unrecognized field, losing a positive finding. Both the official spelling and legacy alias now preserve complete-response verdicts; the existing detail label stays unchanged. It is an existing-path fix, independently reviewable from the new Buffered support.
+
+### SG-26/27 validation
+
+| Gate | Result |
+| --- | --- |
+| Initial focused `buffered_remote` filter | **53 passed, 0 failed** before the four additional lifecycle/context tests |
+| Final default-member tests/benches/examples | **5,280 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration | **3,260 / 567 passed** |
+| New Rust coverage | **58 cases:** 41 provider-processing, eight HTTP, six helper, two admission, one separate SG-27 parser test |
+| All-target Clippy | Passed without warnings on final source |
+| Repository formatting / diff whitespace | Passed |
+| UI lint/typecheck/schema/Biome / unit | Passed / **53 tests** |
+| Selected streaming/Buffered browser cases | **42 passed** |
+| UI production build | Passed |
+
+Actual local services exercise all four remote kinds. Tests assert ordered local→remote→remote→local transformations, strict positional mappings, missing versus empty content, provider-specific positive/negative schemas, invalid remote replies under FailOpen, intermediate canonical bounds and per-hop headers/body timeout behavior. Added regressions prove cancellation during a later remote await retains only the validated prefix in owner logs and metrics, two calls consume one absolute HTTP deadline, noncontiguous choices retain original replay positions, and rejection CEL sees the original request header/model plus assembled response model and remote reason.
+
+The first full run passed 5,276 tests. Four acceptance gaps were then filled; the complete suite passed 5,280. Clippy identified a redundant Bytes conversion, a complex callback signature and the expanded Azure helper argument count. The conversion was removed, the stateless callback became a named function pointer and the existing private Azure helper received a narrow lint allowance. Full tests and Clippy were rerun on the resulting source. The architect independently reviewed the core and cleanup without a blocker; the test engineer audited coverage and remaining gaps.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast buffered_remote
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+# From ui/:
+pnpm lint
+CI=true pnpm test:e2e --grep 'streaming guardrail|streaming response guard|buffered inspection|buffered remote inspection|global Enabled masks|response guard editor permits masks'
+pnpm build
+```
+
+All 20 Rust/test file digests match the final full suite and Clippy, and both UI file digests match the completed UI gates. Rust 1.100.0 was selected explicitly. UI gates used Node 26.13.0/pnpm 12.18.0 rather than pins 26.15.0/12.29.0; no toolchain/lockfile edits were made. PostgreSQL/Keycloak dependencies were not enabled; internal skips can occur beyond ignored cases. Default members exclude `xtask` and fuzz packages; the manual Phone timing probe remains ignored. Browser configuration APIs are mocked. These are local checks, not GitHub CI evidence.
+
+Transport partitions, trailers and final replay expansion retain inherited collector tests; Bedrock mismatch/signed restrictions retain existing complete evaluator and collector tests rather than new remote HTTP combinations. The new service fixtures do not separately exercise Bedrock's no-intervention route or local-auth construction failure. Strict bounds and service-error classification also have direct helper/source evidence; no live cloud credentials, real access-log sink, RSS ceiling or hard CPU-preemption guarantee is claimed. Original owner/log lifetime is checked at the production body seam, not through an external log backend.
+
+Remaining work includes incremental custom/remote guards, reasoning mutation where unsupported, native protocols, tools/snapshots/Realtime, separate email-token restoration integration and recognizer accuracy. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.

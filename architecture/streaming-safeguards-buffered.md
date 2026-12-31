@@ -38,16 +38,32 @@ An explicit request timeout is required for the selected buffered streaming oper
 
 ## Supported operation
 
-The initial cell is **streaming Chat Completions returned to the client**, with local regex or built-in `reject`, `audit` and `mask` response guards in the `messages` scope. Each choice is kept separate, as are `content`, `refusal`, `reasoning` and `reasoning_content` fields. Guards use the existing complete-text recognizers and run in configuration order. A later guard sees changes made by an earlier mask.
+The initial cell is **streaming Chat Completions returned to the client**, with local regex/built-in rules and the remote guards below, in the `messages` scope. Each choice is kept separate, as are `content`, `refusal`, `reasoning` and `reasoning_content` fields. Guards use the existing complete-text recognizers and run in configuration order. A later guard sees changes made by an earlier mask.
 
 Collection and inspection finish before response headers or content are returned. A rejection can therefore use its configured HTTP status. On success, unchanged events retain their original wire representation. A changed complete field is placed once in its first original delta; later fragments of that field become empty. Metadata, choice indexes, finish reasons, usage, SSE controls and trailers are preserved where representable. Valid cumulative usage snapshots may change; the last non-null snapshot supplies the supported completed message/response-metadata context.
 
 > [!NOTE]
 > Buffered replay changes the timing and segmentation of masked text. It is not incremental token-by-token inspection. First-byte latency includes the entire provider response and guard evaluation.
 
+## Remote services
+
+> [!IMPORTANT]
+> The SG-26 remote extension is implemented on the feature branch. See the [remote contract](streaming-safeguards-remote-buffered.md) and the [local validation evidence](streaming-safeguards-implementation.md#s3-increment--remote-buffered-guards-sg-26-and-model-armor-field-correction-sg-27). This is not deployment or live-cloud evidence.
+
+| YAML response guard | Inspection and mutation coverage |
+| --- | --- |
+| `webhook` | Receives role/content choices in canonical order. Can replace existing content strings; refusal/reasoning are not sent. Returned roles and choice count must remain unchanged. |
+| `bedrockGuardrails` | Receives scoped text blocks. Existing anonymization requires one result per sent block; other interventions reject. |
+| `googleModelArmor` | Existing scoped-text evaluation returns Allow, Reject or Audit. Sanitized remote text is not applied by this adapter. |
+| `azureContentSafety` | Requires YAML `analyzeText` for response inspection. YAML `detectJailbreak` remains request-only. Supports Allow, Reject or Audit. |
+
+Guards remain ordered. A remote guard sees preceding validated mutations. An invalid mutation terminates before that guard is logged as Mask or a later service is called. JSON requests and replies are bounded; reply parsing rejects duplicate keys and invalid shapes. Incomplete remote results cannot establish Allow merely because typed fields have defaults. A recognized positive finding remains decisive where the provider permits partial results or blocklist short circuits.
+
+Configured YAML `failureMode: failOpen` applies only to classified service connection/status or per-hop body timeout failures. It cannot bypass malformed JSON, size/mapping errors, invalid configuration or the overall Buffered deadline. Missing and present-empty content are distinguished: an unchanged empty webhook view of an absent field stays absent; a service cannot create a new content location.
+
 ## Exclusions and failures
 
-Tool arguments remain outside this initial `messages` cell and pass unchanged. They are not assembled into its canonical guard context. Do not use this setting to claim tool-payload sanitization. Remote guard services are not admitted in Buffered mode yet.
+Tool arguments remain outside this initial `messages` cell and pass unchanged. They are not assembled into its canonical guard context. Do not use this setting to claim tool-payload sanitization. Remote support is scoped by the table above; it does not imply that every service inspects every canonical field.
 
 Protected native Responses, Anthropic, Gemini and Realtime streaming operations are rejected before provider dispatch. Realtime with request-only guards is also rejected under Buffered, because its request guard path is distinct from ordinary HTTP. Unrelated endpoints such as model discovery are not blanket-blocked.
 
@@ -60,6 +76,8 @@ A detector rejection uses its configured rejection response. Local parsing, repr
 The effective response buffer limit, `B`, bounds collected post-translation client-facing SSE wire, canonical/serialized representations and final replay. It does not impose a total original-provider transport budget or bound upstream frame allocations. Assembled text is bounded in aggregate. Masking checks each rule's predicted replacement size before allocating it, including intermediate expansions that a later rule might shrink. A final output-size check alone would not provide this guarantee.
 
 Retained JSON events and choices are each limited to `max(1, B / 64)`; field associations are limited to `max(1, B / 16)`. The terminal marker consumes wire bytes but does not consume a retained JSON-event slot. These are explicit logical-storage budgets, not a process-RSS promise: original bytes, parsed structures and bounded working copies coexist.
+
+Remote request envelopes are serialized within `B`, including JSON escaping and adapter overhead. Remote replies use the smaller of `B` and their backend response limit, including chunked replies. Prospective replacements include unchanged fields in aggregate text accounting; each applied mutation must pass bounded canonical and immutable-shape validation before another guard. Final replay retains its separate output bound.
 
 The operation uses the earliest admitted request/body deadline, without restarting it after upstream headers. It yields during collection/assembly and checks the deadline after synchronous evaluation and replay. Synchronous JSON parsing and regex matching cannot be interrupted mid-operation; a late result is refused rather than released.
 

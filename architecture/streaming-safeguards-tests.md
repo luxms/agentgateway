@@ -419,3 +419,18 @@ Use the [mixed-guard contract](streaming-safeguards-mixed-guards.md) and actual 
 - Preserve pure Mask/Reject paths, scope/native negatives, explicit Buffered admission and exact runtime action/boundary consistency after inheritance. UI permits built-in mixed guards while preserving custom-mask rejection.
 
 Executed counts, failures and source-only review limitations are recorded in the implementation plan, not inferred from this acceptance list.
+
+
+### Remote Buffered guard gate (SG-26)
+
+Follow the [remote contract](streaming-safeguards-remote-buffered.md). Exercise real local HTTP service calls for Webhook, Bedrock, Model Armor and Azure, preserving the ordinary complete evaluator and exact field coverage.
+
+- Compare ordered local/remote mutations, selected rejection and visited logs/metrics. Hold client headers until remote verdict; preserve unchanged wire/metadata/trailers and managed-owner lifetime.
+- Reject invalid count/role/new-field mappings and oversized intermediate canonical results before logging Mask or sending another service call. Preserve missing-versus-empty content.
+- Verify request envelopes including escaping, unknown-length replies, smaller backend limits, malformed/duplicate/schema-invalid JSON, and final output bounds. Local failures never inherit FailOpen.
+- Distinguish connection/status, remote headers/body/idle timeout and the enclosing absolute deadline. Test stalled bodies after headers, two calls sharing one deadline, explicit cancellation while the second guard awaits a verdict, bare-I/O and length-limit negative classifications.
+- Check noncontiguous choice indices against canonical positional remote choices, and rejection CEL against original request headers/model, assembled response model and remote reason. Cancellation must preserve only the validated prefix in owner logs and metrics.
+- Use official Model Armor CSAM field spelling; a positive result must survive valid skipped peers. Incomplete or aggregate-only ambiguous negatives cannot record Allow. Azure blocklist positives survive missing category output; Allow requires the configured category coverage.
+- Preserve existing response-kind validation: Azure requires YAML `analyzeText` and rejects YAML `detectJailbreak` on responses, including effective inherited attachments. Request-only `detectJailbreak` and ordinary/Disabled controls remain separate. UI identifies Webhook content-only coverage and preserves all remote configuration fields.
+
+Provider mocks validate gateway behavior against explicit contracts; they do not establish live cloud interoperability. Record exact executed cases and remaining gaps in the implementation plan.
