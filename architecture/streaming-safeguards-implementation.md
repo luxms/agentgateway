@@ -1014,3 +1014,42 @@ Final local gates:
 Rust 1.100.0 was selected explicitly. Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default-member tests exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, and internal early returns can exceed the reported ignored count. Native provider tests use local mocks; browser configuration APIs are mocked. These are local results, not GitHub CI, live-provider, RSS or hard CPU-preemption guarantees.
 
 Tools, transcript/continuation capabilities, Realtime, separate email-token restoration integration and recognizer accuracy remain open. S2–S6 are not complete. No upstream publication, main/dranik merge, deployment or production configuration change is part of this stage.
+
+## SG-37 — Explicit Buffered Chat tool arguments
+
+Delivered in [bbf10c00](https://github.com/luxms/agentgateway/commit/bbf10c000b055bb2d672ab7851d2236a00e9ee35) (runtime/tests) and [c22e2f8a](https://github.com/luxms/agentgateway/commit/c22e2f8a3fea8a86cec257b93be8b881a10914d8) (UI/schema). The [decoded argument contract](streaming-safeguards-chat-tools.md) defines this T1 cell. T2 incremental tool inspection remains required; it cannot use a parseable argument prefix as a completion boundary.
+
+Local Regex/built-in response guards can select YAML `scope: [toolInput]` or `[messages, toolInput]` under explicit YAML `streaming: Buffered` for client Chat Completions. The strict `(choice.index, tool.index)` ledger assembles one JSON value per function call, then exposes decoded string values to the existing ordered guard loop. Keys, nonstrings, function names and IDs are excluded. Messages-only remote guards can coexist without gaining ToolInput coverage. Other native streaming client formats, Enabled ToolInput and remote ToolInput reject explicitly; nonstreaming and Disabled behavior remains unchanged.
+
+Masking rewrites only changed string-value tokens in the original argument bytes, preserving numeric lexemes, keys and whitespace. This avoids whole-tree `Value` reserialization rounding a sibling number beyond u64 or a long decimal. Known signed calls remain immutable, including the existing Gemini signature encoding in converted Chat IDs; known signature aliases in unsupported metadata locations fail. Argument fields named `signature` are ordinary data. The complete stream must reach validated lifecycle completion and actual EOF before headers, guard success or replay.
+
+Tool-enabled canonical staging uses checked `2B` before replacing stale original arguments, then enforces final `B`; otherwise a prior tool shrink followed by message growth can spuriously fail. Messages-only staging/fast paths are unchanged. Bounds cover aggregate arguments/decoded text, nodes, identities, source token spans, escaping and replay; this is not a hard process-memory or CPU-preemption guarantee. Captured provider tool content is not claimed sanitized by the inspection sidecar.
+
+### Local validation — 2026-12-31
+
+- Focused `tool` gate: **360 passed, 0 failed** across the selected default-member harnesses, including all **42 added tests/cases**.
+- Final default-member Rust tests/benches/examples: **5,543 passed, 0 failed, 7 ignored**, 19 harnesses.
+- New coverage: eight direct ledger tests, four Buffered adapter tests, twelve runtime functions, fourteen HTTP cases and four policy/planner/model/signature-helper tests.
+- Warnings-denied Clippy with disallowed methods/fields, repository formatter and diff whitespace checks passed.
+- Schema generation, UI lint/typecheck/Biome, **53 UI unit tests, seven focused browser cases**, and production build passed. All **18 changed source/test/schema/UI hashes** match the final gate snapshot.
+
+The first full gate found two old configuration expectations: blanket Buffered ToolInput rejection and the old scope error text. They were corrected to assert local ToolInput admission, ToolOutput/remote ToolInput rejection, and unchanged Enabled restrictions. The complete gate was rerun; no production code was relaxed to satisfy those assertions.
+
+Commands used Rust 1.100.0 explicitly with the shared target directory:
+
+```sh
+cargo run --locked --profile ci -p xtask -- schema
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast tool
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+git diff --check
+# From ui/
+pnpm lint
+CI=1 pnpm test:e2e --grep 'buffered inspection|buffered Chat tool scope|global Enabled masks respect' --workers=2
+pnpm build
+```
+
+Node 26.13.0/pnpm 12.18.0 differ from repository pins; no toolchain/lockfile change. Default-member tests exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal early returns can exceed the reported ignored count. Native Chat and actual Messages-provider-to-Chat conversion are exercised with local providers. Signature-ID unit coverage is not a live Gemini tool-route claim. Browser configuration APIs are mocked. These are local results, not GitHub CI or deployment evidence.
+
+T2 incremental tools, other native tool protocols, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy remain open. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
