@@ -1,4 +1,4 @@
-//! Ordered original-wire commitments for the single built-in SSN/SIN Reject/Mask capabilities.
+//! Ordered original-wire commitments for the single finite built-in Reject/Mask capabilities.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -297,7 +297,7 @@ impl CommittedChatInspection {
 			// Charge both the scan context and a possible new retained tail, in addition
 			// to all existing channel tails, before allocating either copy.
 			let working_limit = self.limit.saturating_sub(self.pending_bytes) / 2;
-			if self.action == VerifiedAction::Mask {
+			if self.action == VerifiedAction::Mask || self.detector == StreamingBuiltin::CreditCard {
 				size =
 					size.min(working_limit.saturating_sub(self.channels[&field.key].text.retained_len()));
 			}
@@ -313,7 +313,11 @@ impl CommittedChatInspection {
 				.expect("registered channel");
 			let before = channel.text.retained_len();
 			let blocked = match self.action {
-				VerifiedAction::Reject => channel.text.append(&remaining[..size])?,
+				VerifiedAction::Reject => channel.text.append_reject(
+					&remaining[..size],
+					working_limit,
+					self.max_fields.saturating_sub(self.edits),
+				)?,
 				VerifiedAction::Mask => {
 					let edits = channel.text.append_mask(
 						&remaining[..size],
@@ -381,7 +385,10 @@ impl CommittedChatInspection {
 		let before = channel.text.retained_len();
 		match self.action {
 			VerifiedAction::Reject => {
-				if channel.text.finish() {
+				if channel.text.finish_reject(
+					self.limit.saturating_sub(self.pending_bytes) / 2,
+					self.max_fields.saturating_sub(self.edits),
+				)? {
 					return Ok(true);
 				}
 			},

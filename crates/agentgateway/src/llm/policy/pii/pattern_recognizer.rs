@@ -75,19 +75,48 @@ impl PatternRecognizer {
 				cursor = found.end();
 			}
 		}
-		spans.sort_unstable_by_key(|span| (span.start, span.end));
-		let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
-		for span in spans {
-			if let Some(previous) = merged.last_mut()
-				&& span.start < previous.end
-			{
-				previous.end = previous.end.max(span.end);
-			} else {
-				merged.push(span);
+		Ok(coalesce_spans(spans))
+	}
+
+	/// Card candidates preserve each pattern's raw nonoverlapping scan before validation.
+	/// Temporary-end matches remain present as scanner barriers, not settled findings.
+	pub(super) fn raw_spans_from(
+		&self,
+		text: &str,
+		start: usize,
+		limit: usize,
+	) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
+		let mut spans = Vec::new();
+		for pattern in &self.patterns {
+			let mut cursor = start;
+			while let Some(found) = pattern.regex.find_at(text, cursor) {
+				if spans.len() >= limit {
+					return Err("finite builtin candidate span limit exceeded");
+				}
+				spans.push(found.range());
+				cursor = found.end();
 			}
 		}
-		Ok(merged)
+		spans.sort_unstable_by_key(|span| (span.start, span.end));
+		Ok(spans)
 	}
+}
+
+pub(super) fn coalesce_spans(
+	mut spans: Vec<std::ops::Range<usize>>,
+) -> Vec<std::ops::Range<usize>> {
+	spans.sort_unstable_by_key(|span| (span.start, span.end));
+	let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+	for span in spans {
+		if let Some(previous) = merged.last_mut()
+			&& span.start < previous.end
+		{
+			previous.end = previous.end.max(span.end);
+		} else {
+			merged.push(span);
+		}
+	}
+	merged
 }
 
 impl Recognizer for PatternRecognizer {

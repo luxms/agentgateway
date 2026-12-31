@@ -198,36 +198,42 @@ fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion
 }
 
 #[test]
-fn sin_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
-	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
-	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
-	let sin = parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":"caSin"}]}}]}));
-	for (shared, model) in [(mode.clone(), sin.clone()), (sin.clone(), mode)] {
-		let merged = super::merge_prompt_guards(Some(shared), Some(model))
-			.unwrap()
-			.unwrap();
-		assert_eq!(
-			merged.verified_builtin().unwrap().detector,
-			llm::policy::StreamingBuiltin::CaSin
+fn finite_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
+	for (builtin, detector) in [
+		("caSin", llm::policy::StreamingBuiltin::CaSin),
+		("creditCard", llm::policy::StreamingBuiltin::CreditCard),
+	] {
+		let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+		let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+		let selected =
+			parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":builtin}]}}]}));
+		for (shared, model) in [(mode.clone(), selected.clone()), (selected.clone(), mode)] {
+			let merged = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(merged.verified_builtin().unwrap().detector, detector);
+		}
+		let ssn = parse(
+			serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}),
 		);
-	}
-	let ssn = parse(
-		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}),
-	);
-	for (shared, model) in [(sin.clone(), ssn.clone()), (ssn.clone(), sin.clone())] {
-		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
-	}
-	let mut buffered = sin;
-	buffered.streaming = llm::policy::PromptGuardStreamingMode::Buffered;
-	for (shared, model) in [(buffered.clone(), ssn.clone()), (ssn, buffered)] {
-		let merged = super::merge_prompt_guards(Some(shared), Some(model))
-			.unwrap()
-			.unwrap();
-		assert_eq!(
-			merged.streaming,
-			llm::policy::PromptGuardStreamingMode::Buffered
-		);
-		assert_eq!(merged.response.len(), 2);
+		for (shared, model) in [
+			(selected.clone(), ssn.clone()),
+			(ssn.clone(), selected.clone()),
+		] {
+			assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+		}
+		let mut buffered = selected;
+		buffered.streaming = llm::policy::PromptGuardStreamingMode::Buffered;
+		for (shared, model) in [(buffered.clone(), ssn.clone()), (ssn, buffered)] {
+			let merged = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(
+				merged.streaming,
+				llm::policy::PromptGuardStreamingMode::Buffered
+			);
+			assert_eq!(merged.response.len(), 2);
+		}
 	}
 }
 

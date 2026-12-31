@@ -5342,43 +5342,48 @@ fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
 }
 
 #[test]
-fn sin_capability_preserves_action_and_rejects_mixed_or_unreviewed_rules() {
-	for action in [None, Some("reject"), Some("mask"), Some("audit")] {
-		let mut regex = serde_json::json!({"rules":[{"builtin":"caSin"}]});
-		if let Some(action) = action {
-			regex["action"] = action.into();
-		}
-		let guard: PromptGuard = serde_json::from_value(
-			serde_json::json!({"streaming":"Enabled","response":[{"regex":regex}]}),
-		)
-		.unwrap();
-		guard.validate().unwrap();
-		let expected = match action {
-			Some("audit") => None,
-			Some("reject") => Some(VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::CaSin,
-				action: VerifiedAction::Reject,
-			}),
-			_ => Some(VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::CaSin,
-				action: VerifiedAction::Mask,
-			}),
-		};
-		assert_eq!(guard.verified_builtin(), expected);
-	}
-	for response in [
-		serde_json::json!([{"regex":{"rules":[{"builtin":"caSin"},{"builtin":"ssn"}]}}]),
-		serde_json::json!([{"regex":{"rules":[{"builtin":"caSin"},{"builtin":"caSin"}]}}]),
-		serde_json::json!([{"regex":{"rules":[{"builtin":"caSin"}]}},{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
-		serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":"caSin"}]}}]),
+fn finite_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() {
+	for (builtin, detector) in [
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
 	] {
-		let guard: PromptGuard =
-			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
-				.unwrap();
-		assert_eq!(guard.verified_builtin(), None);
-		assert!(guard.validate().is_err());
+		for action in [None, Some("reject"), Some("mask"), Some("audit")] {
+			let mut regex = serde_json::json!({"rules":[{"builtin":builtin}]});
+			if let Some(action) = action {
+				regex["action"] = action.into();
+			}
+			let guard: PromptGuard = serde_json::from_value(
+				serde_json::json!({"streaming":"Enabled","response":[{"regex":regex}]}),
+			)
+			.unwrap();
+			guard.validate().unwrap();
+			let expected = match action {
+				Some("audit") => None,
+				Some("reject") => Some(VerifiedBuiltinGuard {
+					detector,
+					action: VerifiedAction::Reject,
+				}),
+				_ => Some(VerifiedBuiltinGuard {
+					detector,
+					action: VerifiedAction::Mask,
+				}),
+			};
+			assert_eq!(guard.verified_builtin(), expected);
+		}
+		for response in [
+			serde_json::json!([{"regex":{"rules":[{"builtin":builtin},{"builtin":"ssn"}]}}]),
+			serde_json::json!([{"regex":{"rules":[{"builtin":builtin},{"builtin":builtin}]}}]),
+			serde_json::json!([{"regex":{"rules":[{"builtin":builtin}]}},{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
+			serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":builtin}]}}]),
+		] {
+			let guard: PromptGuard =
+				serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+					.unwrap();
+			assert_eq!(guard.verified_builtin(), None);
+			assert!(guard.validate().is_err());
+		}
 	}
-	for builtin in ["email", "phoneNumber", "creditCard"] {
+	for builtin in ["email", "phoneNumber"] {
 		let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":builtin}]}}]})).unwrap();
 		assert_eq!(guard.verified_builtin(), None);
 		assert!(guard.validate().is_err());

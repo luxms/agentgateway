@@ -10,10 +10,11 @@ use crate::llm::policy::{
 };
 use crate::telemetry::metrics::GuardrailLabels;
 
-fn guard(detector: StreamingBuiltin, action: VerifiedAction) -> ResponseGuard {
+pub(super) fn guard(detector: StreamingBuiltin, action: VerifiedAction) -> ResponseGuard {
 	let builtin = match detector {
 		StreamingBuiltin::Ssn => Builtin::Ssn,
 		StreamingBuiltin::CaSin => Builtin::CaSin,
+		StreamingBuiltin::CreditCard => Builtin::CreditCard,
 	};
 	let action = match action {
 		VerifiedAction::Reject => "reject",
@@ -21,26 +22,26 @@ fn guard(detector: StreamingBuiltin, action: VerifiedAction) -> ResponseGuard {
 	};
 	serde_json::from_value(json!({"regex":{"action":action,"rules":[{"builtin":builtin}]}})).unwrap()
 }
-fn event(choices: Value) -> Bytes {
+pub(super) fn event(choices: Value) -> Bytes {
 	Bytes::from(format!(
 		"data: {}\n\n",
 		json!({"choices":choices,"vendor":"preserved"})
 	))
 }
-fn delta(index: u64, field: &str, text: &str) -> Bytes {
+pub(super) fn delta(index: u64, field: &str, text: &str) -> Bytes {
 	let mut value = serde_json::Map::new();
 	value.insert(field.into(), json!(text));
 	event(json!([{"index":index,"delta":value}]))
 }
-fn done() -> Bytes {
+pub(super) fn done() -> Bytes {
 	Bytes::from_static(b"data: [DONE]\n\n")
 }
-fn input(chunks: Vec<Bytes>) -> agent_http::RawBody {
+pub(super) fn input(chunks: Vec<Bytes>) -> agent_http::RawBody {
 	agent_http::RawBody::from_stream(futures_util::stream::iter(
 		chunks.into_iter().map(Ok::<_, std::io::Error>),
 	))
 }
-fn wrap(
+pub(super) fn wrap(
 	inner: agent_http::RawBody,
 	detector: StreamingBuiltin,
 	action: VerifiedAction,
@@ -60,14 +61,14 @@ fn wrap(
 		None,
 	)
 }
-fn partitions(wire: &Bytes) -> Vec<Vec<Bytes>> {
+pub(super) fn partitions(wire: &Bytes) -> Vec<Vec<Bytes>> {
 	let mut all: Vec<_> = (0..=wire.len())
 		.map(|at| vec![wire.slice(..at), wire.slice(at..)])
 		.collect();
 	all.push((0..wire.len()).map(|at| wire.slice(at..at + 1)).collect());
 	all
 }
-fn events(wire: &Bytes) -> Vec<Value> {
+pub(super) fn events(wire: &Bytes) -> Vec<Value> {
 	let mut decoder = SseDecoder::new(wire.len().max(1));
 	let mut bytes = bytes::BytesMut::from(wire.as_ref());
 	let mut events = Vec::new();
@@ -80,7 +81,7 @@ fn events(wire: &Bytes) -> Vec<Value> {
 	}
 	events
 }
-fn fields(wire: &Bytes) -> BTreeMap<(u64, String), String> {
+pub(super) fn fields(wire: &Bytes) -> BTreeMap<(u64, String), String> {
 	let mut result = BTreeMap::new();
 	for value in events(wire) {
 		if let Some(choices) = value["choices"].as_array() {
@@ -98,7 +99,7 @@ fn fields(wire: &Bytes) -> BTreeMap<(u64, String), String> {
 	}
 	result
 }
-async fn oracle(
+pub(super) async fn oracle(
 	wire: Bytes,
 	detector: StreamingBuiltin,
 	action: VerifiedAction,
@@ -124,7 +125,7 @@ async fn oracle(
 	};
 	(result, output)
 }
-fn checks(client: &PolicyClient, action: GuardrailAction) -> u64 {
+pub(super) fn checks(client: &PolicyClient, action: GuardrailAction) -> u64 {
 	client
 		.inputs
 		.metrics

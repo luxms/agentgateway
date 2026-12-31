@@ -23,8 +23,22 @@ pub static EMAIL: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 pub static PHONE: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 	Lazy::new(|| Box::new(PhoneRecognizer::new()));
 
-pub static CC: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
-	Lazy::new(|| Box::new(credit_card_recognizer::CreditCardRecognizer::new()));
+pub static CC: Lazy<credit_card_recognizer::CreditCardRecognizer> =
+	Lazy::new(credit_card_recognizer::CreditCardRecognizer::new);
+
+/// Raw candidates constrain scanner commitment even when Luhn rejects them.
+pub(super) struct CardSpans {
+	pub raw: Vec<std::ops::Range<usize>>,
+	pub accepted: Vec<std::ops::Range<usize>>,
+}
+
+pub(super) fn card_spans(
+	text: &str,
+	start: usize,
+	limit: usize,
+) -> Result<CardSpans, &'static str> {
+	CC.streaming_spans(text, start, limit)
+}
 
 pub static SSN: Lazy<us_ssn_recognizer::UsSsnRecognizer> =
 	Lazy::new(us_ssn_recognizer::UsSsnRecognizer::new);
@@ -38,6 +52,7 @@ pub(super) fn finite_has_final_match(
 	match detector {
 		StreamingBuiltin::Ssn => SSN.has_final_match_from(text, start, terminal),
 		StreamingBuiltin::CaSin => CA_SIN.has_final_match_from(text, start, terminal),
+		StreamingBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
 	}
 }
 
@@ -51,6 +66,7 @@ pub(super) fn finite_final_spans(
 	match detector {
 		StreamingBuiltin::Ssn => SSN.final_spans_from(text, start, terminal, limit),
 		StreamingBuiltin::CaSin => CA_SIN.final_spans_from(text, start, terminal, limit),
+		StreamingBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
 	}
 }
 

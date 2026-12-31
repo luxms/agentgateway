@@ -14,6 +14,7 @@ mod identity_chaining;
 mod llm;
 mod llm_buffered;
 mod llm_providers;
+mod llm_streaming_card;
 mod llm_streaming_json;
 mod llm_streaming_sin;
 mod llm_streaming_ssn;

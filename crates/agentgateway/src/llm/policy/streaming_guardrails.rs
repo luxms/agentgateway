@@ -1198,6 +1198,9 @@ fn take_text_delta(
 mod sin_tests;
 
 #[cfg(test)]
+mod card_tests;
+
+#[cfg(test)]
 mod mask_tests;
 
 #[cfg(test)]

@@ -1,15 +1,16 @@
-//! Finite commitment frontier for the reviewed SSN and Canadian SIN recognizers, not arbitrary regexes.
+//! Finite commitment frontier for the reviewed SSN, Canadian SIN and credit-card recognizers, not arbitrary regexes.
 
 use std::ops::Range;
 
 use super::pii;
 
 pub(super) const SEMANTIC_QUANTUM: usize = 4096;
-/// The closed set whose ASCII width and Unicode boundary behavior have been reviewed.
+/// The closed set whose raw match width, scanner and boundary behavior have been reviewed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingBuiltin {
 	Ssn,
 	CaSin,
+	CreditCard,
 }
 
 impl StreamingBuiltin {
@@ -17,15 +18,22 @@ impl StreamingBuiltin {
 		match self {
 			Self::Ssn => "<SSN>",
 			Self::CaSin => "<CA_SIN>",
+			Self::CreditCard => "<CREDIT_CARD>",
 		}
 	}
 
 	fn reviewed_max_bytes(self) -> usize {
-		// Both original recognizers use only ASCII digit bodies and separators.
+		// SSN/SIN bodies are ASCII. Cards match Unicode decimal digits before ASCII Luhn validation.
 		match self {
 			Self::Ssn | Self::CaSin => 11,
+			Self::CreditCard => 68,
 		}
 	}
+}
+
+struct ScanProgress {
+	edits: Vec<Range<u64>>,
+	rejected: bool,
 }
 
 pub(super) struct FiniteCommitState {
@@ -59,8 +67,23 @@ impl FiniteCommitState {
 		self.tail.len() + self.previous.map_or(0, char::len_utf8)
 	}
 
-	/// True means a match has its real right boundary and must be rejected.
-	pub(super) fn append(&mut self, mut text: &str) -> Result<bool, crate::http::Error> {
+	/// Card rejection needs one settled accepted match; it need not close the entire overlap chain.
+	/// SSN/SIN retain their proven fixed-width early rejection behavior.
+	pub(super) fn append_reject(
+		&mut self,
+		text: &str,
+		working_limit: usize,
+		max_candidates: usize,
+	) -> Result<bool, crate::http::Error> {
+		if self.detector == StreamingBuiltin::CreditCard {
+			return self
+				.append_progress(text, working_limit, max_candidates, true)
+				.map(|progress| progress.rejected);
+		}
+		self.append_fixed(text)
+	}
+
+	fn append_fixed(&mut self, mut text: &str) -> Result<bool, crate::http::Error> {
 		while !text.is_empty() {
 			let mut size = text.len().min(SEMANTIC_QUANTUM);
 			while !text.is_char_boundary(size) {
@@ -119,10 +142,22 @@ impl FiniteCommitState {
 	/// Emit only complete edits before a cut that no finalized overlap crosses.
 	pub(super) fn append_mask(
 		&mut self,
-		mut text: &str,
+		text: &str,
 		working_limit: usize,
 		max_edits: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
+		self
+			.append_progress(text, working_limit, max_edits, false)
+			.map(|progress| progress.edits)
+	}
+
+	fn append_progress(
+		&mut self,
+		mut text: &str,
+		working_limit: usize,
+		max_edits: usize,
+		reject_on_match: bool,
+	) -> Result<ScanProgress, crate::http::Error> {
 		let mut edits = Vec::new();
 		while !text.is_empty() {
 			let mut size = text
@@ -136,15 +171,23 @@ impl FiniteCommitState {
 				return Err(failure("finite builtin candidate text budget exceeded"));
 			}
 			let (part, rest) = text.split_at(size);
-			edits.extend(self.mask_step(
+			let progress = self.scan_step(
 				part,
 				false,
 				working_limit,
 				max_edits.saturating_sub(edits.len()),
-			)?);
+				reject_on_match,
+			)?;
+			if progress.rejected {
+				return Ok(progress);
+			}
+			edits.extend(progress.edits);
 			text = rest;
 		}
-		Ok(edits)
+		Ok(ScanProgress {
+			edits,
+			rejected: false,
+		})
 	}
 
 	pub(super) fn finish_mask(
@@ -152,24 +195,36 @@ impl FiniteCommitState {
 		working_limit: usize,
 		max_edits: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
-		self.mask_step("", true, working_limit, max_edits)
+		self
+			.scan_step("", true, working_limit, max_edits, false)
+			.map(|progress| progress.edits)
 	}
 
-	fn mask_step(
+	fn scan_step(
 		&mut self,
 		part: &str,
 		terminal: bool,
 		working_limit: usize,
 		max_edits: usize,
-	) -> Result<Vec<Range<u64>>, crate::http::Error> {
+		reject_on_match: bool,
+	) -> Result<ScanProgress, crate::http::Error> {
 		let (context, start) = self.context(part, working_limit)?;
 		let base = self.committed;
 		self.observed = self
 			.observed
 			.checked_add(part.len() as u64)
 			.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
-		let spans = pii::finite_final_spans(self.detector, &context, start, terminal, max_edits)
-			.map_err(failure)?;
+		let (raw_barriers, spans) = if self.detector == StreamingBuiltin::CreditCard {
+			let pii::CardSpans { raw, accepted } =
+				pii::card_spans(&context, start, max_edits).map_err(failure)?;
+			(Some(raw), accepted)
+		} else {
+			(
+				None,
+				pii::finite_final_spans(self.detector, &context, start, terminal, max_edits)
+					.map_err(failure)?,
+			)
+		};
 		let mut keep = if terminal {
 			context.len()
 		} else {
@@ -181,8 +236,19 @@ impl FiniteCommitState {
 		while !context.is_char_boundary(keep) {
 			keep -= 1;
 		}
-		// Spans are sorted and coalesced; walk backwards so a retreat can never split an edit.
-		for span in spans.iter().rev() {
+		// For Reject, a selected accepted match starting before the original cut is
+		// immutable: its maximum raw width and real right context are already known.
+		// A later overlapping accepted match can enlarge a mask, but cannot undo this finding.
+		if reject_on_match && spans.iter().any(|span| terminal || span.start < keep) {
+			return Ok(ScanProgress {
+				edits: Vec::new(),
+				rejected: true,
+			});
+		}
+		// Card raw matches include invalid-Luhn/Unicode candidates. Cutting through one
+		// would restart captures_iter inside a span the complete recognizer already skipped.
+		// Sorted reverse traversal also closes chains of overlapping barriers.
+		for span in raw_barriers.as_ref().unwrap_or(&spans).iter().rev() {
 			if span.start < keep && keep < span.end {
 				keep = span.start;
 			}
@@ -196,11 +262,27 @@ impl FiniteCommitState {
 		if terminal {
 			self.previous = None;
 		}
-		Ok(edits)
+		Ok(ScanProgress {
+			edits,
+			rejected: false,
+		})
 	}
 
 	/// Only genuine choice completion or DONE may supply the final right boundary.
-	pub(super) fn finish(&mut self) -> bool {
+	pub(super) fn finish_reject(
+		&mut self,
+		working_limit: usize,
+		max_candidates: usize,
+	) -> Result<bool, crate::http::Error> {
+		if self.detector == StreamingBuiltin::CreditCard {
+			return self
+				.scan_step("", true, working_limit, max_candidates, true)
+				.map(|progress| progress.rejected);
+		}
+		Ok(self.finish_fixed())
+	}
+
+	fn finish_fixed(&mut self) -> bool {
 		let mut context = String::with_capacity(self.retained_len());
 		if let Some(previous) = self.previous {
 			context.push(previous);
@@ -215,6 +297,18 @@ impl FiniteCommitState {
 		self.committed = self.observed;
 		false
 	}
+	// Keep existing fixed-detector test fixtures concise; production always supplies budgets.
+	#[cfg(test)]
+	pub(super) fn append(&mut self, text: &str) -> Result<bool, crate::http::Error> {
+		self.append_reject(text, usize::MAX, usize::MAX)
+	}
+
+	#[cfg(test)]
+	pub(super) fn finish(&mut self) -> bool {
+		self
+			.finish_reject(usize::MAX, usize::MAX)
+			.expect("test frontier completion")
+	}
 }
 
 fn failure(reason: &'static str) -> crate::http::Error {
@@ -226,3 +320,6 @@ mod ssn_tests;
 
 #[cfg(test)]
 mod sin_tests;
+
+#[cfg(test)]
+mod card_tests;

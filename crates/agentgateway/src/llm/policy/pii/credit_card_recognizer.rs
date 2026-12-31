@@ -6,6 +6,25 @@ pub struct CreditCardRecognizer {
 }
 
 impl CreditCardRecognizer {
+	pub(super) fn streaming_spans(
+		&self,
+		text: &str,
+		start: usize,
+		limit: usize,
+	) -> Result<super::CardSpans, &'static str> {
+		// Do not discard invalid candidates before advancing the raw pattern iterator.
+		let raw = self.recognizer.raw_spans_from(text, start, limit)?;
+		let accepted = raw
+			.iter()
+			.filter(|span| luhn_checksum_is_valid(&text[(*span).clone()]))
+			.cloned()
+			.collect();
+		Ok(super::CardSpans {
+			raw,
+			accepted: super::pattern_recognizer::coalesce_spans(accepted),
+		})
+	}
+
 	pub fn new() -> Self {
 		let mut recognizer = PatternRecognizer::new(
 			"CREDIT_CARD",

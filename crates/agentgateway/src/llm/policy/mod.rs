@@ -377,7 +377,7 @@ impl PromptGuard {
 					})
 				) {
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN or Canadian SIN Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN or credit-card Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -2094,7 +2094,7 @@ impl Policy {
 				RegexRule::Builtin { builtin } => {
 					let rec: &dyn pii::Recognizer = match builtin {
 						Builtin::Ssn => &*pii::SSN,
-						Builtin::CreditCard => &**pii::CC,
+						Builtin::CreditCard => &*pii::CC,
 						Builtin::PhoneNumber => &**pii::PHONE,
 						Builtin::Email => &**pii::EMAIL,
 						Builtin::CaSin => &*pii::CA_SIN,
@@ -3000,6 +3000,7 @@ impl ResponseGuard {
 		let detector = match builtin {
 			Builtin::Ssn => StreamingBuiltin::Ssn,
 			Builtin::CaSin => StreamingBuiltin::CaSin,
+			Builtin::CreditCard => StreamingBuiltin::CreditCard,
 			_ => return None,
 		};
 		let action = match action {
