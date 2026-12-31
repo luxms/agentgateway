@@ -409,11 +409,14 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 				!['regex', 'webhook', 'bedrockGuardrails', 'googleModelArmor', 'azureContentSafety'].some(
 					key => valueRecord(guard)[key]
 				) ||
-				(Array.isArray(scope) && scope.some(item => item !== 'messages'))
+				(Array.isArray(scope) &&
+					scope.some(
+						item => item !== 'messages' && !(valueRecord(guard).regex && item === 'toolInput')
+					))
 			);
 		});
 		if (index >= 0)
-			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope.`;
+			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope; local Chat rules also support toolInput.`;
 		const azureIndex = (policy.response ?? []).findIndex(
 			guard => 'azureContentSafety' in guard && !valueRecord(guard.azureContentSafety).analyzeText
 		);
@@ -430,6 +433,12 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	}
 
 	const responses = policy.response ?? [];
+	const scopedIndex = responses.findIndex(guard => {
+		const scope = valueRecord(guard).scope;
+		return Array.isArray(scope) && scope.some(item => item !== 'messages');
+	});
+	if (scopedIndex >= 0)
+		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Use Buffered for local Chat toolInput rules; other streaming guards support messages only.`;
 	const builtinsOnly =
 		responses.length > 0 &&
 		responses.every(guard => {
@@ -548,11 +557,19 @@ function StreamingGuardDrawer(props: {
 						<p>
 							Supports local rules and Bedrock guards over message text, refusal and supported
 							reasoning. Webhooks inspect content only; they cannot inspect refusal or reasoning.
-							Google Model Armor and Azure Content Safety can reject or audit. Tool arguments are
-							excluded. Chat reasoning details, audio, content arrays and snapshots are unsupported.
-							Chat and Responses token log probabilities are unsupported. Signed or encrypted
-							reasoning cannot be masked. Remote replies and mutations must fit the response buffer.
-							Malformed or unrepresentable remote results fail even with FailOpen.
+							Google Model Armor and Azure Content Safety can reject or audit. Message guards
+							exclude tool arguments. Chat reasoning details, audio, content arrays and snapshots
+							are unsupported. Chat and Responses token log probabilities are unsupported. Signed or
+							encrypted reasoning cannot be masked. Remote replies and mutations must fit the
+							response buffer. Malformed or unrepresentable remote results fail even with FailOpen.
+						</p>
+						<p>
+							Local Chat Completions guards with toolInput scope inspect decoded JSON string values
+							in function arguments and preserve valid JSON when masking. Object keys, numbers and
+							other non-string values remain unchanged. ToolInput is configured through the guard's
+							scope setting; remote tool guards and other client APIs are unsupported in this mode.
+							Signed tool arguments can be inspected but cannot be changed. Ordinary nonstreaming
+							Chat guards keep their existing encoded-argument behavior.
 						</p>
 						<p>
 							Responses inspection covers text, refusal and reasoning parts, including supported

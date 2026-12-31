@@ -2924,7 +2924,7 @@ test('buffered inspection allows existing local masks and explains admission req
 	await page.getByRole('option', { name: 'Buffered', exact: true }).click();
 	await expect(page.getByText('Buffered inspection requirements', { exact: true })).toBeVisible();
 	await expect(page.getByText(/Configure an explicit finite route request timeout/)).toBeVisible();
-	await expect(page.getByText(/Tool arguments are excluded/)).toBeVisible();
+	await expect(page.getByText(/Message guards exclude tool arguments/)).toBeVisible();
 	await expect(
 		page.getByText(
 			/Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies wait/
@@ -2954,8 +2954,15 @@ test('buffered inspection allows existing local masks and explains admission req
 
 for (const [name, guard] of [
 	[
-		'tool scope',
-		{ scope: ['toolInput'], regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
+		'tool output scope',
+		{ scope: ['toolOutput'], regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
+	],
+	[
+		'remote tool input scope',
+		{
+			scope: ['toolInput'],
+			bedrockGuardrails: { guardrailIdentifier: 'g', guardrailVersion: '1', region: 'us-east-1' }
+		}
 	]
 ] as const) {
 	test(`buffered inspection rejects an existing ${name} response guard`, async ({ page }) => {
@@ -2971,6 +2978,36 @@ for (const [name, guard] of [
 		).toBeVisible();
 		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
 		expect(gateway.postedConfigs).toHaveLength(0);
+	});
+}
+
+for (const scope of [['toolInput'], ['messages', 'toolInput']]) {
+	test(`buffered Chat tool scope is preserved on save (${scope.join(',')})`, async ({ page }) => {
+		const config = emptyConfig();
+		const original = {
+			response: [{ scope, regex: { action: 'audit', rules: [{ builtin: 'email' }] } }]
+		};
+		(config.llm as Record<string, unknown>).policies = { guardrails: original };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		await expect(page.getByText(/uses a scope unsupported by Enabled inspection/)).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Buffered', exact: true }).click();
+		await expect(
+			page.getByText(
+				/Local Chat Completions guards with toolInput scope inspect decoded JSON string values/
+			)
+		).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { ...original, streaming: 'Buffered' }
+		});
 	});
 }
 

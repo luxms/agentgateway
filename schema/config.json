@@ -6196,7 +6196,7 @@
           "const": "Enabled"
         },
         {
-          "description": "Inspect complete Chat Completions message fields before sending any response bytes.\nRequires an explicit request timeout and supports local regex and built-in guards.",
+          "description": "Inspect complete supported streamed responses before sending headers or content.\nRequires an explicit request timeout. Chat local toolInput guards inspect decoded\nfunction-argument string values; supported remote guards inspect messages only.",
           "type": "string",
           "const": "Buffered"
         }
@@ -6363,7 +6363,7 @@
           "const": "toolOutput"
         },
         {
-          "description": "Tool call arguments.\n\nIn APIs that send tool arguments as opaque JSON, such as Completions, the arguments are masked as a single string,\nmeaning a prompt guard has the potential to rewrite the arguments into invalid JSON.",
+          "description": "Tool call arguments.\n\nOrdinary Completions guards inspect opaque encoded arguments as one string,\nso a mask may produce invalid JSON. Explicit Buffered streaming Chat guards\ninstead inspect decoded JSON string values and re-encode changed arguments;\nobject keys and non-string values are not inspected.",
           "type": "string",
           "const": "toolInput"
         }
