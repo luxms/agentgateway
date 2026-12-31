@@ -2920,11 +2920,17 @@ test('buffered inspection allows existing local masks and explains admission req
 	await expect(page.getByText(/Configure an explicit finite route request timeout/)).toBeVisible();
 	await expect(page.getByText(/Tool arguments are excluded/)).toBeVisible();
 	await expect(
-		page.getByText(/Guarded Chat Completions, Responses and Messages replies wait/)
+		page.getByText(
+			/Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies wait/
+		)
 	).toBeVisible();
 	await expect(
 		page.getByText(/Messages inspection covers text and visible thinking/)
 	).toBeVisible();
+	await expect(
+		page.getByText(/Gemini GenerateContent inspection covers visible text/)
+	).toBeVisible();
+	await expect(page.getByText(/Protected streaming native Gemini/)).toHaveCount(0);
 	await expect(page.getByText(/Valid incomplete responses retain their/)).toBeVisible();
 	await expect(page.getByText(/one existing output-text part per changed message/)).toBeVisible();
 	await expect(page.getByText(/Protected streaming Responses,/)).toHaveCount(0);

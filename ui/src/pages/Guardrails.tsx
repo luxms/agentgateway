@@ -302,7 +302,7 @@ export function GuardrailsPage() {
 										>
 											<p>
 												{policy.streaming === 'Buffered'
-													? 'Guarded Chat Completions, Responses and Messages replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
+													? 'Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
 														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions, Responses and Messages. Chat Mask covers content/refusal; Responses checks supported reasoning and repeated copies; Messages checks text and visible thinking. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
@@ -539,20 +539,20 @@ function StreamingGuardDrawer(props: {
 				{mode === 'Buffered' ? (
 					<StatusBanner state="info" title="Buffered inspection requirements">
 						<p>
-							Guarded Chat Completions, Responses and Messages replies wait for the entire response
-							and guard verdict before sending headers or content. Configure an explicit finite
-							route request timeout. Original replies, assembled content and sanitized output must
-							fit the response buffer budgets. Exceeding a limit fails the request; it does not
-							switch modes.
+							Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies wait
+							for the entire response and guard verdict before sending headers or content. Configure
+							an explicit finite route request timeout. Original replies, assembled content and
+							sanitized output must fit the response buffer budgets. Exceeding a limit fails the
+							request; it does not switch modes.
 						</p>
 						<p>
 							Supports local rules and Bedrock guards over message text, refusal and supported
 							reasoning. Webhooks inspect content only; they cannot inspect refusal or reasoning.
 							Google Model Armor and Azure Content Safety can reject or audit. Tool arguments are
 							excluded. Chat reasoning details, audio, content arrays and snapshots are unsupported.
-							Token log probabilities are unsupported. Signed or encrypted reasoning cannot be
-							masked. Remote replies and mutations must fit the response buffer. Malformed or
-							unrepresentable remote results fail even with FailOpen.
+							Chat and Responses token log probabilities are unsupported. Signed or encrypted
+							reasoning cannot be masked. Remote replies and mutations must fit the response buffer.
+							Malformed or unrepresentable remote results fail even with FailOpen.
 						</p>
 						<p>
 							Responses inspection covers text, refusal and reasoning parts, including supported
@@ -569,10 +569,17 @@ function StreamingGuardDrawer(props: {
 							block streams are unsupported. Webhooks may replace only existing mutable text blocks.
 						</p>
 						<p>
-							Protected streaming native Gemini and Realtime operations are rejected before provider
-							dispatch. This includes Realtime with request-only guards. Unrelated APIs, ordinary
-							HTTP request guards and nonstreaming response guards retain their existing behavior.
-							Ordinary HTTP replies without response guards do not need buffering.
+							Gemini GenerateContent inspection covers visible text and thought text per candidate,
+							including Vertex Gemini, for SSE and JSON-array replies. Signed or attributed text
+							cannot be masked. Tool and media payloads are preserved without inspection; streamed
+							audio transcripts and continuation protocols are unsupported. Webhook replacement
+							requires one existing mutable visible text run per changed candidate.
+						</p>
+						<p>
+							Protected Realtime operations are rejected before provider dispatch. This includes
+							Realtime with request-only guards. Unrelated APIs, ordinary HTTP request guards and
+							nonstreaming response guards retain their existing behavior. Ordinary HTTP replies
+							without response guards do not need buffering.
 						</p>
 					</StatusBanner>
 				) : (
