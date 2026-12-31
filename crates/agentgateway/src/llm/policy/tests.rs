@@ -5312,7 +5312,7 @@ fn streaming_response_mask_validation() {
 }
 
 #[test]
-fn incremental_mask_requires_complete_builtin_mask_policy() {
+fn incremental_mask_requires_complete_builtin_sequence_policy() {
 	let ssn = serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}});
 	for action in [None, Some("mask")] {
 		let mut rule = ssn.clone();
@@ -5327,8 +5327,8 @@ fn incremental_mask_requires_complete_builtin_mask_policy() {
 		guard.validate().unwrap();
 	}
 	for response in [
-		serde_json::json!([ssn.clone(), {"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
-		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
+		serde_json::json!([ssn.clone(), {"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}]),
+		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
 		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
 		serde_json::json!([{"scope":["toolInput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
 	] {
@@ -5373,15 +5373,15 @@ fn verified_singleton_capabilities_keep_mask_and_scope_restrictions() {
 			};
 			assert_eq!(guard.verified_builtin(), expected);
 		}
-		for response in [
+		for (index,response) in [
 			serde_json::json!([{"regex":{"rules":[{"builtin":builtin}]}},{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
 			serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":builtin}]}}]),
-		] {
+		].into_iter().enumerate() {
 			let guard: PromptGuard =
 				serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
 					.unwrap();
 			assert_eq!(guard.verified_builtin(), None);
-			assert!(guard.validate().is_err());
+			if index == 0 { guard.validate().unwrap(); } else { assert!(guard.validate().is_err()); }
 		}
 	}
 	let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"pattern":"secret"}]}}]})).unwrap();
@@ -5758,21 +5758,29 @@ fn mask_guard_capability_preserves_raw_order_duplicates_and_boundaries() {
 #[test]
 fn mask_guard_capability_never_promotes_mixed_custom_empty_or_other_scopes() {
 	let first = serde_json::json!({"regex":{"rules":[{"builtin":"email"}]}});
-	for second in [
+	for (index, second) in [
 		serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
 		serde_json::json!({"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}),
 		serde_json::json!({"regex":{"rules":[{"pattern":"secret"}]}}),
 		serde_json::json!({"regex":{"rules":[]}}),
 		serde_json::json!({"scope":["toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
 		serde_json::json!({"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
-	] {
+	]
+	.into_iter()
+	.enumerate()
+	{
 		let guard: PromptGuard =
 			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[first,second]}))
 				.unwrap();
 		assert!(VerifiedBuiltinMaskGuards::from_guards(&guard.response).is_none());
-		assert!(
-			guard.validate().is_err(),
-			"unsupported masks must not fall back to windows"
-		);
+		if index < 2 {
+			guard.validate().unwrap();
+			assert!(VerifiedBuiltinSequence::from_guards(&guard.response).is_some());
+		} else {
+			assert!(
+				guard.validate().is_err(),
+				"unsupported masks must not fall back to windows"
+			);
+		}
 	}
 }

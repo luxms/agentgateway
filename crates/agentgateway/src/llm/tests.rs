@@ -5892,3 +5892,5 @@ mod buffered_tests;
 mod multi_reject_plan_tests;
 
 mod mask_guard_plan_tests;
+
+mod mixed_guard_plan_tests;

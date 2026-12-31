@@ -365,14 +365,8 @@ impl PromptGuard {
 
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		self.validate_fragment()?;
-		let verified_mask = self.streaming.is_enabled()
-			&& (matches!(
-				self.verified_builtin(),
-				Some(VerifiedBuiltinGuard {
-					action: VerifiedAction::Mask,
-					..
-				})
-			) || VerifiedBuiltinMaskGuards::from_guards(&self.response).is_some());
+		let verified_mask =
+			self.streaming.is_enabled() && VerifiedBuiltinSequence::from_guards(&self.response).is_some();
 		for (index, guard) in self.response.iter().enumerate() {
 			if !self.streaming.is_disabled()
 				&& guard
@@ -387,7 +381,7 @@ impl PromptGuard {
 				&& !verified_mask
 			{
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use messages guards containing only ordered SSN, Canadian SIN, credit-card, email or phone Mask rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use messages guards containing built-in SSN, Canadian SIN, credit-card, email or phone rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -527,6 +521,65 @@ impl VerifiedBuiltinMaskGuards {
 	}
 }
 
+/// The action of a reviewed stage, separate from singleton execution modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinGuardAction {
+	Mask,
+	Reject,
+	Audit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedGuardStage {
+	pub(crate) detector: StreamingBuiltin,
+	pub(crate) guard: usize,
+	pub(crate) action: BuiltinGuardAction,
+}
+
+/// A raw ordered built-in sequence. Specialized pure Mask/Reject capabilities
+/// retain precedence at admission; this also covers singleton and pure Audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinSequence {
+	pub(crate) stages: Arc<[VerifiedGuardStage]>,
+	pub(crate) actions: Arc<[BuiltinGuardAction]>,
+	pub(crate) has_mask: bool,
+}
+
+impl VerifiedBuiltinSequence {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		if guards.is_empty() {
+			return None;
+		}
+		let mut stages = Vec::new();
+		let mut actions = Vec::with_capacity(guards.len());
+		let mut has_mask = false;
+		for (guard, configured) in guards.iter().enumerate() {
+			let rules = configured.messages_regex()?;
+			let action = match rules.action {
+				Action::Mask => {
+					has_mask = true;
+					BuiltinGuardAction::Mask
+				},
+				Action::Reject => BuiltinGuardAction::Reject,
+				Action::Audit => BuiltinGuardAction::Audit,
+			};
+			actions.push(action);
+			for rule in rules.rules.iter() {
+				stages.push(VerifiedGuardStage {
+					detector: rule.streaming_builtin()?,
+					guard,
+					action,
+				});
+			}
+		}
+		Some(Self {
+			stages: stages.into(),
+			actions: actions.into(),
+			has_mask,
+		})
+	}
+}
+
 /// A request-specific plan, admitted before the provider is called.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum StreamingResponseGuardPlan {
@@ -539,6 +592,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltinRejects(VerifiedBuiltinRejectGuards),
 	/// Multiple built-in Mask guards in configuration order, with per-guard outcomes.
 	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
+	/// Ordered mixed built-in guards, including Audit, on streamed Chat Completions.
+	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
@@ -2609,6 +2664,21 @@ pub enum RegexRule {
 	},
 }
 
+impl RegexRule {
+	fn streaming_builtin(&self) -> Option<StreamingBuiltin> {
+		let Self::Builtin { builtin } = self else {
+			return None;
+		};
+		Some(match builtin {
+			Builtin::Ssn => StreamingBuiltin::Ssn,
+			Builtin::CaSin => StreamingBuiltin::CaSin,
+			Builtin::CreditCard => StreamingBuiltin::CreditCard,
+			Builtin::Email => StreamingBuiltin::Email,
+			Builtin::PhoneNumber => StreamingBuiltin::Phone,
+		})
+	}
+}
+
 impl RequestRejection {
 	fn validate(&self) -> Result<(), String> {
 		if self.body_expression.is_some() && self.body != default_body() {
@@ -3078,9 +3148,7 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
-	/// Reject deduplicates built-in detectors; Mask preserves raw order and duplicates.
-	/// Arbitrary regexes and Audit remain outside; multiple Reject guards compile separately.
-	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
+	fn messages_regex(&self) -> Option<&RegexRules> {
 		if self.scope.is_empty()
 			|| self
 				.scope
@@ -3089,28 +3157,26 @@ impl ResponseGuard {
 		{
 			return None;
 		}
-		let ResponseGuardKind::Regex(RegexRules { action, rules }) = &self.kind else {
+		let ResponseGuardKind::Regex(rules) = &self.kind else {
 			return None;
 		};
+		(!rules.rules.is_empty()).then_some(rules)
+	}
+
+	/// Specialized singleton capability: Reject deduplicates; Mask keeps raw order.
+	/// Audit uses the ordered sequence capability instead.
+	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
+		let RegexRules { action, rules } = self.messages_regex()?;
 		let action = match action {
-			Action::Reject if !rules.is_empty() => VerifiedAction::Reject,
-			Action::Mask if !rules.is_empty() => VerifiedAction::Mask,
-			_ => return None,
+			Action::Reject => VerifiedAction::Reject,
+			Action::Mask => VerifiedAction::Mask,
+			Action::Audit => return None,
 		};
 		let mut detectors = StreamingBuiltins::empty();
 		let mut ordered_mask =
 			(action == VerifiedAction::Mask && rules.len() > 1).then(|| Vec::with_capacity(rules.len()));
 		for rule in rules.iter() {
-			let RegexRule::Builtin { builtin } = rule else {
-				return None;
-			};
-			let detector = match builtin {
-				Builtin::Ssn => StreamingBuiltin::Ssn,
-				Builtin::CaSin => StreamingBuiltin::CaSin,
-				Builtin::CreditCard => StreamingBuiltin::CreditCard,
-				Builtin::Email => StreamingBuiltin::Email,
-				Builtin::PhoneNumber => StreamingBuiltin::Phone,
-			};
+			let detector = rule.streaming_builtin()?;
 			detectors.insert(detector);
 			if let Some(order) = &mut ordered_mask {
 				order.push(detector);
@@ -3462,3 +3528,6 @@ fn test_apply_prompt_guard_regex_reject(#[case] rules: Vec<RegexRule>, #[case] i
 	);
 	assert!(matches!(result, Some(RegexResult::Reject)));
 }
+
+#[cfg(test)]
+mod mixed_guard_policy_tests;

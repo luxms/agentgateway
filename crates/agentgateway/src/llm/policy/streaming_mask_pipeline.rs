@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::VerifiedMaskStage;
 use super::streaming_channel::{ChannelState, PendingProgress, StreamingBuiltin};
 use super::streaming_finite::extend_component;
 use super::streaming_projection::{ProjectionFragment, visit_projected};
+use super::{BuiltinGuardAction, VerifiedGuardStage, VerifiedMaskStage};
 
 fn failure(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -27,6 +27,7 @@ enum Item {
 }
 struct Stage {
 	guard: usize,
+	action: BuiltinGuardAction,
 	detector: StreamingBuiltin,
 	scanner: ChannelState,
 	items: VecDeque<Item>,
@@ -48,7 +49,7 @@ struct Pending {
 }
 
 /// One stage operation can affect several owners, but only one configured guard.
-pub(super) struct MaskEffect {
+pub(super) struct GuardEffect {
 	pub(super) guard: usize,
 	pub(super) event: Option<u64>,
 }
@@ -68,7 +69,10 @@ pub(super) struct MaskPipeline {
 	edits: usize,
 	record_limit: usize,
 	edit_limit: usize,
-	effect: Option<MaskEffect>,
+	effect: Option<GuardEffect>,
+	discarding: bool,
+	control_revision: u64,
+	control_cursor: usize,
 	#[cfg(test)]
 	allocation_context: (usize, usize),
 }
@@ -78,24 +82,103 @@ impl MaskPipeline {
 		limit: usize,
 		detectors: Arc<[StreamingBuiltin]>,
 	) -> Result<Self, crate::http::Error> {
+		if detectors.len() < 2 {
+			return Err(failure("ordered Mask stage metadata budget exceeded"));
+		}
 		Self::build(
 			limit,
-			detectors
-				.iter()
-				.map(|&detector| VerifiedMaskStage { detector, guard: 0 }),
+			detectors.iter().map(|&detector| VerifiedGuardStage {
+				detector,
+				guard: 0,
+				action: BuiltinGuardAction::Mask,
+			}),
 		)
 	}
 	pub(super) fn new_guarded(
 		limit: usize,
 		stages: &[VerifiedMaskStage],
 	) -> Result<Self, crate::http::Error> {
+		if stages.len() < 2 {
+			return Err(failure("ordered Mask stage metadata budget exceeded"));
+		}
+		Self::build(
+			limit,
+			stages.iter().map(|stage| VerifiedGuardStage {
+				detector: stage.detector,
+				guard: stage.guard,
+				action: BuiltinGuardAction::Mask,
+			}),
+		)
+	}
+	pub(super) fn new_sequence(
+		limit: usize,
+		stages: &[VerifiedGuardStage],
+	) -> Result<Self, crate::http::Error> {
 		Self::build(limit, stages.iter().copied())
 	}
+	/// Reconcile one bounded stage or output-owner record. The inspector completes this
+	/// pass across all channels before permitting new semantic work or provider input.
+	pub(super) fn reconcile_step(
+		&mut self,
+		revision: u64,
+		cutoff: Option<usize>,
+		audit_hit: impl Fn(usize) -> bool,
+	) -> bool {
+		if self.control_revision != revision {
+			self.control_revision = revision;
+			self.control_cursor = 0;
+		}
+		self.discarding |= cutoff.is_some();
+		if let Some(stage) = self
+			.stages
+			.pop_if(|stage| cutoff.is_some_and(|guard| stage.guard >= guard))
+		{
+			let index = self.stages.len();
+			if self.pending.is_some_and(|pending| pending.stage == index) {
+				self.pending = None;
+			}
+			self.scanner_bytes -= stage.scanner.retained_len();
+			self.edits -= stage.edits.len();
+			self.records -= stage.items.len();
+			self.queued_bytes -= stage
+				.items
+				.iter()
+				.map(|item| match item {
+					Item::Text(piece) => piece.bytes.len(),
+					Item::Barrier { .. } => 0,
+				})
+				.sum::<usize>();
+			return false;
+		}
+		if self.discarding
+			&& let Some((_, field)) = self.fields.pop_first()
+		{
+			self.records -= 1 + field.fragments.len();
+			self.output_bytes -= field.fragments.iter().map(Bytes::len).sum::<usize>();
+			return false;
+		}
+		if self.control_cursor < self.stages.len() {
+			let index = self.control_cursor;
+			self.control_cursor += 1;
+			let stage = &mut self.stages[index];
+			if stage.action == BuiltinGuardAction::Audit && audit_hit(stage.guard) {
+				if self.pending.is_some_and(|pending| pending.stage == index) {
+					self.pending = None;
+				}
+				self.scanner_bytes -= stage.scanner.retained_len();
+				stage.scanner.deactivate(stage.queued_end);
+				stage.feed_index = stage.items.len();
+			}
+			return false;
+		}
+		true
+	}
+
 	fn build(
 		limit: usize,
-		stages: impl ExactSizeIterator<Item = VerifiedMaskStage>,
+		stages: impl ExactSizeIterator<Item = VerifiedGuardStage>,
 	) -> Result<Self, crate::http::Error> {
-		if stages.len() < 2
+		if stages.len() == 0
 			|| stages
 				.len()
 				.checked_mul(96)
@@ -106,6 +189,7 @@ impl MaskPipeline {
 		let stages = stages
 			.map(|stage| Stage {
 				guard: stage.guard,
+				action: stage.action,
 				detector: stage.detector,
 				scanner: ChannelState::new(stage.detector),
 				items: VecDeque::new(),
@@ -132,11 +216,14 @@ impl MaskPipeline {
 			record_limit: (limit / 64).max(1),
 			edit_limit: (limit / 64).max(1),
 			effect: None,
+			discarding: false,
+			control_revision: 0,
+			control_cursor: 0,
 			#[cfg(test)]
 			allocation_context: (0, limit),
 		})
 	}
-	pub(super) fn take_mask_effect(&mut self) -> Option<MaskEffect> {
+	pub(super) fn take_guard_effect(&mut self) -> Option<GuardEffect> {
 		self.effect.take()
 	}
 
@@ -212,6 +299,10 @@ impl MaskPipeline {
 		if self.input_field.is_some() || end <= self.observed || self.finish_requested {
 			return Err(failure("ordered Mask field sequence invalid"));
 		}
+		if self.discarding {
+			self.input_field = Some(end);
+			return Ok(());
+		}
 		self.check_records(self.records.checked_add(1))?;
 		self.fields.insert(
 			end,
@@ -228,6 +319,17 @@ impl MaskPipeline {
 	pub(super) fn input_len(&self, text: &str, budget: usize) -> Result<usize, crate::http::Error> {
 		let free = budget.saturating_sub(self.retained_len());
 		let stage = &self.stages[0];
+		if matches!(stage.scanner, ChannelState::Inactive { .. }) {
+			let mut amount = text.len().min(4096).min(free);
+			while !text.is_char_boundary(amount) {
+				amount -= 1;
+			}
+			return if amount > 0 {
+				Ok(amount)
+			} else {
+				Err(failure("ordered guard input budget exceeded"))
+			};
+		}
 		let mut amount = match stage.detector {
 			StreamingBuiltin::Email | StreamingBuiltin::Phone => free / 2,
 			_ => free.saturating_sub(stage.scanner.retained_len().saturating_mul(2)) / 3,
@@ -363,11 +465,22 @@ impl MaskPipeline {
 			let allowance = self.scanner_budget(pending.stage, budget);
 			#[cfg(test)]
 			self.allocation_scope(pending.stage, allowance, pending.finishing, true);
+			let probe = self.stages[pending.stage].action != BuiltinGuardAction::Mask;
 			let progress = self.stages[pending.stage]
 				.scanner
-				.resume_pending(false, allowance, candidates)?;
+				.resume_pending(probe, allowance, candidates)?;
+			if probe && progress.rejected {
+				let stage = &mut self.stages[pending.stage];
+				stage.scanner.deactivate(stage.scanner.observed());
+				self.effect = Some(GuardEffect {
+					guard: stage.guard,
+					event: None,
+				});
+			}
 			self.account_scanner(pending.stage, before)?;
-			self.insert_edits(pending.stage, progress.edits)?;
+			if !probe {
+				self.insert_edits(pending.stage, progress.edits)?;
+			}
 			if !self.stages[pending.stage].scanner.has_pending_work() {
 				self.stages[pending.stage].ended |= pending.finishing;
 				self.pending = None;
@@ -375,7 +488,7 @@ impl MaskPipeline {
 			self.retire_edits(pending.stage);
 			return Ok(PendingProgress {
 				edits: Vec::new(),
-				rejected: progress.rejected,
+				rejected: false,
 				evaluated_row: progress.evaluated_row,
 			});
 		}
@@ -398,11 +511,26 @@ impl MaskPipeline {
 				let allowance = self.scanner_budget(index, budget);
 				#[cfg(test)]
 				self.allocation_scope(index, allowance, true, false);
-				let edits = self.stages[index]
-					.scanner
-					.finish_mask(allowance, candidates)?;
-				self.account_scanner(index, before)?;
-				self.insert_edits(index, edits)?;
+				if self.stages[index].action == BuiltinGuardAction::Mask {
+					let edits = self.stages[index]
+						.scanner
+						.finish_mask(allowance, candidates)?;
+					self.account_scanner(index, before)?;
+					self.insert_edits(index, edits)?;
+				} else {
+					let found = self.stages[index]
+						.scanner
+						.finish_reject(allowance, candidates)?;
+					if found {
+						let stage = &mut self.stages[index];
+						stage.scanner.deactivate(stage.scanner.observed());
+						self.effect = Some(GuardEffect {
+							guard: stage.guard,
+							event: None,
+						});
+					}
+					self.account_scanner(index, before)?;
+				}
 				if self.stages[index].scanner.has_pending_work() {
 					self.pending = Some(Pending {
 						stage: index,
@@ -459,10 +587,12 @@ impl MaskPipeline {
 			.map_err(|_| failure("ordered Mask text invalid"))?;
 		let before = stage.scanner.retained_len();
 		let mut amount = text.len().min(stage.scanner.scan_quantum(candidates));
-		if let Some(capacity) = stage.scanner.phone_input_capacity(allowance) {
-			amount = amount.min(capacity);
-		} else if stage.detector != StreamingBuiltin::Email {
-			amount = amount.min(allowance.saturating_sub(before));
+		if !matches!(stage.scanner, ChannelState::Inactive { .. }) {
+			if let Some(capacity) = stage.scanner.phone_input_capacity(allowance) {
+				amount = amount.min(capacity);
+			} else if stage.detector != StreamingBuiltin::Email {
+				amount = amount.min(allowance.saturating_sub(before));
+			}
 		}
 		while !text.is_char_boundary(amount) {
 			amount -= 1;
@@ -470,15 +600,39 @@ impl MaskPipeline {
 		if amount == 0 {
 			return Err(failure("ordered Mask scan copy budget exceeded"));
 		}
-		let edits = stage
-			.scanner
-			.append_mask(&text[..amount], allowance, candidates)?;
+		let mask = stage.action == BuiltinGuardAction::Mask;
+		let edits = if mask {
+			stage
+				.scanner
+				.append_mask(&text[..amount], allowance, candidates)?
+		} else {
+			let target = stage
+				.scanner
+				.observed()
+				.checked_add(amount as u64)
+				.ok_or_else(|| failure("ordered guard source offset overflow"))?;
+			if stage
+				.scanner
+				.append_reject(&text[..amount], allowance, candidates)?
+			{
+				// Email may find a match before consuming this whole bounded input slice.
+				// This read-only guard is now final, so its identity frontier covers the slice.
+				stage.scanner.deactivate(target);
+				self.effect = Some(GuardEffect {
+					guard: stage.guard,
+					event: None,
+				});
+			}
+			Vec::new()
+		};
 		if stage.scanner.observed() == piece.source.end {
 			stage.feed_index += 1;
 		}
 		let pending = stage.scanner.has_pending_work();
 		self.account_scanner(index, before)?;
-		self.insert_edits(index, edits)?;
+		if mask {
+			self.insert_edits(index, edits)?;
+		}
 		if pending {
 			self.pending = Some(Pending {
 				stage: index,
@@ -509,7 +663,7 @@ impl MaskPipeline {
 		}
 		self.retire_edits(index);
 		if matched {
-			self.effect = Some(MaskEffect {
+			self.effect = Some(GuardEffect {
 				guard: self.stages[index].guard,
 				event: None,
 			});
@@ -578,7 +732,7 @@ impl MaskPipeline {
 							Ok(())
 						},
 					)?;
-					if changed {
+					if changed && !self.discarding {
 						let event = self
 							.fields
 							.get(&piece.owner)
@@ -610,9 +764,17 @@ impl MaskPipeline {
 		tail_reserve: usize,
 	) -> Result<bool, crate::http::Error> {
 		let final_stage = index + 1 == self.stages.len();
+		let sink = final_stage && self.discarding;
+		let mut last_owner = None;
 		let mut produced = 0usize;
 		let mut added = 0usize;
-		let (consumed, removed, through, effect_event) = self.visit_ready(index, |_, bytes| {
+		let (consumed, removed, through, effect_event) = self.visit_ready(index, |owner, bytes| {
+			if sink {
+				if bytes.is_none() {
+					last_owner = Some(owner);
+				}
+				return Ok(());
+			}
 			if let Some(bytes) = bytes {
 				produced = produced
 					.checked_add(bytes.len())
@@ -652,11 +814,14 @@ impl MaskPipeline {
 		}
 		// The descriptor plan is bounded by the same global piece cap, and contains only slices of
 		// <=4096-byte admitted slabs or static markers, never a new transformed String.
-		let mut transfer = Vec::with_capacity(added + usize::from(final_stage) * removed);
-		self.visit_ready(index, |owner, bytes| {
-			transfer.push((owner, bytes));
-			Ok(())
-		})?;
+		let mut transfer = Vec::new();
+		if !sink {
+			transfer.reserve(added + usize::from(final_stage) * removed);
+			self.visit_ready(index, |owner, bytes| {
+				transfer.push((owner, bytes));
+				Ok(())
+			})?;
+		}
 		let stage = &mut self.stages[index];
 		for _ in 0..removed {
 			stage.items.pop_front();
@@ -673,6 +838,9 @@ impl MaskPipeline {
 		stage.projected = through;
 		self.queued_bytes -= consumed;
 		self.records = self.records - removed + added;
+		if let Some(owner) = last_owner {
+			self.committed = owner;
+		}
 		for (owner, bytes) in transfer {
 			if final_stage {
 				let field = self
@@ -707,7 +875,7 @@ impl MaskPipeline {
 		}
 		self.retire_edits(index);
 		if let Some(event) = effect_event {
-			self.effect = Some(MaskEffect {
+			self.effect = Some(GuardEffect {
 				guard: self.stages[index].guard,
 				event: Some(event),
 			});

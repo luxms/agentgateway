@@ -19,7 +19,10 @@ use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins
 use super::streaming_finite::extend_component;
 use super::streaming_mask_pipeline::MaskPipeline;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
-use super::{VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards};
+use super::{
+	BuiltinGuardAction, VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards,
+	VerifiedBuiltinSequence,
+};
 
 type Key = (u64, &'static str);
 
@@ -190,6 +193,63 @@ struct MaskGuardLedger {
 	prepared_through: Option<u64>,
 }
 
+struct SequenceGuardLedger {
+	capability: VerifiedBuiltinSequence,
+	evidence: Vec<MaskEvidence>,
+	prepared_through: Option<u64>,
+	candidate: Option<usize>,
+	first_reject: Option<usize>,
+	drain_pending: bool,
+	drain_after: Option<Key>,
+	drain_current: Option<Key>,
+	revision: u64,
+	cleanup_pending: bool,
+	cleanup_after: Option<Key>,
+	cleanup_current: Option<Key>,
+}
+impl SequenceGuardLedger {
+	fn observe(&mut self, guard: usize, event: Option<u64>) -> Result<(), crate::http::Error> {
+		let evidence = self
+			.evidence
+			.get_mut(guard)
+			.ok_or_else(|| error("verified Chat guard effect invalid"))?;
+		let first = !evidence.hit;
+		evidence.hit = true;
+		if let Some(event) = event {
+			evidence.first_effect_event = Some(
+				evidence
+					.first_effect_event
+					.map_or(event, |old| old.min(event)),
+			);
+		}
+		let changed = match self.capability.actions[guard] {
+			BuiltinGuardAction::Mask => false,
+			BuiltinGuardAction::Audit => first,
+			BuiltinGuardAction::Reject => {
+				let earlier = self.candidate.is_none_or(|old| guard < old);
+				self.candidate = Some(self.candidate.map_or(guard, |old| old.min(guard)));
+				earlier
+			},
+		};
+		if changed {
+			self.revision = self
+				.revision
+				.checked_add(1)
+				.ok_or_else(|| error("verified Chat guard revision overflow"))?;
+			self.cleanup_pending = true;
+			self.cleanup_after = None;
+			self.cleanup_current = None;
+			self.drain_pending = false;
+			self.drain_after = None;
+			self.drain_current = None;
+		}
+		Ok(())
+	}
+	fn audit_hit(&self, guard: usize) -> bool {
+		self.capability.actions[guard] == BuiltinGuardAction::Audit && self.evidence[guard].hit
+	}
+}
+
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
@@ -197,6 +257,7 @@ pub(super) struct CommittedChatInspection {
 	ordered_mask: Option<Arc<[StreamingBuiltin]>>,
 	reject_guards: Option<RejectGuardOrder>,
 	mask_guards: Option<MaskGuardLedger>,
+	sequence: Option<SequenceGuardLedger>,
 	pipeline_records: usize,
 	limit: usize,
 	wire_limit: usize,
@@ -234,6 +295,7 @@ impl CommittedChatInspection {
 			ordered_mask: None,
 			reject_guards: None,
 			mask_guards: None,
+			sequence: None,
 			pipeline_records: 0,
 			limit,
 			wire_limit: limit
@@ -316,10 +378,203 @@ impl CommittedChatInspection {
 		});
 		Ok(inspection)
 	}
+	pub(super) fn new_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+	) -> Result<Self, crate::http::Error> {
+		let ledger = capability
+			.actions
+			.len()
+			.checked_mul(96)
+			.ok_or_else(|| error("verified Chat sequence metadata budget exceeded"))?;
+		let channel = capability
+			.stages
+			.len()
+			.checked_mul(96)
+			.filter(|charge| *charge > 0)
+			.ok_or_else(|| error("verified Chat sequence metadata budget exceeded"))?;
+		if capability.actions.is_empty()
+			|| capability.stages.len() < capability.actions.len()
+			|| capability
+				.stages
+				.iter()
+				.any(|stage| stage.guard >= capability.actions.len())
+			|| ledger
+				.checked_add(channel)
+				.is_none_or(|charge| charge > limit)
+		{
+			return Err(error("verified Chat sequence metadata budget exceeded"));
+		}
+		let mut inspection = Self::new(
+			limit,
+			capability.stages[0].detector.into(),
+			VerifiedAction::Mask,
+		);
+		inspection.max_channels = (limit - ledger) / channel;
+		inspection.sequence = Some(SequenceGuardLedger {
+			evidence: (0..capability.actions.len())
+				.map(|_| MaskEvidence::default())
+				.collect(),
+			first_reject: capability
+				.actions
+				.iter()
+				.position(|action| *action == BuiltinGuardAction::Reject),
+			capability,
+			prepared_through: None,
+			candidate: None,
+			revision: 0,
+			drain_pending: false,
+			drain_after: None,
+			drain_current: None,
+			cleanup_pending: false,
+			cleanup_after: None,
+			cleanup_current: None,
+		});
+		Ok(inspection)
+	}
+	pub(super) fn sequence_outcome(
+		&self,
+		index: usize,
+		completed: bool,
+	) -> Option<crate::telemetry::metrics::GuardrailAction> {
+		use crate::telemetry::metrics::GuardrailAction;
+		let ledger = self.sequence.as_ref().expect("sequence ledger");
+		if ledger.candidate.is_some_and(|candidate| index > candidate) {
+			return None;
+		}
+		let evidence = &ledger.evidence[index];
+		let action = ledger.capability.actions[index];
+		if completed {
+			return Some(if !evidence.hit {
+				GuardrailAction::Allow
+			} else {
+				match action {
+					BuiltinGuardAction::Mask => GuardrailAction::Mask,
+					BuiltinGuardAction::Audit => GuardrailAction::Audit,
+					BuiltinGuardAction::Reject => GuardrailAction::Reject,
+				}
+			});
+		}
+		if ledger.first_reject.is_some_and(|first| index >= first) {
+			return None;
+		}
+		match action {
+			BuiltinGuardAction::Audit if evidence.hit => Some(GuardrailAction::Audit),
+			BuiltinGuardAction::Mask
+				if evidence.first_effect_event.is_some_and(|event| {
+					ledger
+						.prepared_through
+						.is_some_and(|through| event <= through)
+				}) =>
+			{
+				Some(GuardrailAction::Mask)
+			},
+			_ => None,
+		}
+	}
+	fn cleanup_sequence_channel(&mut self) -> Result<bool, crate::http::Error> {
+		let Some(ledger) = self
+			.sequence
+			.as_mut()
+			.filter(|ledger| ledger.cleanup_pending)
+		else {
+			return Ok(false);
+		};
+		let key = if let Some(key) = ledger.cleanup_current {
+			key
+		} else {
+			let next = match ledger.cleanup_after {
+				Some(key) => self.channels.range((Excluded(key), Unbounded)).next(),
+				None => self.channels.first_key_value(),
+			}
+			.map(|(key, _)| *key);
+			let Some(key) = next else {
+				ledger.cleanup_pending = false;
+				ledger.drain_pending = true;
+				ledger.drain_after = None;
+				// Control changes occur after the matching probe drops its workspace.
+				// Reconcile globally before admitting work on any retained channel.
+				ledger.drain_current = None;
+				return Ok(true);
+			};
+			ledger.cleanup_current = Some(key);
+			key
+		};
+		let channel = self
+			.channels
+			.get_mut(&key)
+			.expect("sequence cleanup channel");
+		let before = channel.text.retained_len();
+		if ledger.candidate.is_some() {
+			self.associations -= channel.waiters.len();
+			channel.waiters.clear();
+		}
+		let done = channel
+			.text
+			.ordered_mask_mut()
+			.expect("sequence pipeline")
+			.reconcile_step(ledger.revision, ledger.candidate, |guard| {
+				ledger.audit_hit(guard)
+			});
+		if done {
+			ledger.cleanup_after = Some(key);
+			ledger.cleanup_current = None;
+		}
+		self.account_channel(key, before)?;
+		Ok(true)
+	}
+
+	fn drain_sequence_channel(&mut self) -> Result<Option<Advance>, crate::http::Error> {
+		let Some(ledger) = self.sequence.as_mut().filter(|ledger| ledger.drain_pending) else {
+			return Ok(None);
+		};
+		let key = if let Some(key) = ledger.drain_current {
+			key
+		} else {
+			let next = match ledger.drain_after {
+				Some(key) => self.channels.range((Excluded(key), Unbounded)).next(),
+				None => self.channels.first_key_value(),
+			}
+			.map(|(key, _)| *key);
+			let Some(key) = next else {
+				ledger.drain_pending = false;
+				return Ok(None);
+			};
+			ledger.drain_current = Some(key);
+			key
+		};
+		if !self.channels[&key].text.has_pending_work() {
+			ledger.drain_after = Some(key);
+			ledger.drain_current = None;
+			return Ok(Some(Advance::Continue));
+		}
+		let before = self.channels[&key].text.retained_len();
+		let budget = self.channel_budget(before)?;
+		self.set_pipeline_limits(key);
+		let progress = self
+			.channels
+			.get_mut(&key)
+			.expect("sequence drain channel")
+			.text
+			.ordered_mask_mut()
+			.expect("sequence pipeline")
+			.step(budget, self.max_fields)?;
+		self.account_channel(key, before)?;
+		self.resolve(key);
+		Ok(Some(if progress.evaluated_row {
+			Advance::WorkYield
+		} else {
+			Advance::Continue
+		}))
+	}
+
 	fn uses_mask_pipeline(&self) -> bool {
-		self.ordered_mask.is_some() || self.mask_guards.is_some()
+		self.ordered_mask.is_some() || self.mask_guards.is_some() || self.sequence.is_some()
 	}
 	pub(super) fn mark_prepared(&mut self, event: u64) {
+		if let Some(ledger) = &mut self.sequence {
+			ledger.prepared_through = Some(ledger.prepared_through.map_or(event, |old| old.max(event)));
+		}
 		if let Some(ledger) = &mut self.mask_guards {
 			ledger.prepared_through = Some(ledger.prepared_through.map_or(event, |old| old.max(event)));
 		}
@@ -366,14 +621,30 @@ impl CommittedChatInspection {
 			.reject_guards
 			.as_ref()
 			.is_some_and(|order| order.tentative.is_some())
+			|| self
+				.sequence
+				.as_ref()
+				.is_some_and(|ledger| ledger.candidate.is_some())
 	}
 	pub(super) fn rejection_winner(&self) -> Option<usize> {
+		if let Some(ledger) = &self.sequence {
+			let candidate = ledger.candidate?;
+			let completed = self.eof_validated && !self.has_active();
+			return ledger.capability.actions[..candidate]
+				.iter()
+				.enumerate()
+				.all(|(index, action)| {
+					completed || (*action != BuiltinGuardAction::Reject && ledger.evidence[index].hit)
+				})
+				.then_some(candidate);
+		}
 		self
 			.reject_guards
 			.as_ref()
 			.and_then(|order| order.tentative)
 			.filter(|index| *index == 0 || (self.eof_validated && !self.has_active()))
 	}
+
 	fn note_rejection(&mut self, detector: StreamingBuiltin) -> bool {
 		let Some(order) = &mut self.reject_guards else {
 			return true;
@@ -432,7 +703,7 @@ impl CommittedChatInspection {
 	}
 
 	pub(super) fn is_complete(&self) -> bool {
-		self.eof_validated && self.events.is_empty() && self.active.is_none()
+		self.eof_validated && self.events.is_empty() && !self.has_active()
 	}
 
 	pub(super) fn inspected_text(&self) -> bool {
@@ -440,7 +711,11 @@ impl CommittedChatInspection {
 	}
 
 	pub(super) fn has_active(&self) -> bool {
-		self.active.is_some()
+		self.sequence.as_ref().is_some_and(|ledger| {
+			ledger.cleanup_pending
+				|| ledger.drain_pending
+				|| (ledger.candidate.is_some() && !self.events.is_empty())
+		}) || self.active.is_some()
 			|| self.reject_guards.as_ref().is_some_and(|order| {
 				order.cleanup_pending || (order.tentative.is_some() && !self.events.is_empty())
 			})
@@ -482,7 +757,7 @@ impl CommittedChatInspection {
 				terminal = true;
 			},
 			Some(SseFrame::Event(data)) => {
-				if self.action == VerifiedAction::Mask {
+				if self.action == VerifiedAction::Mask && !self.suppressing() {
 					self.json_bytes = self
 						.json_bytes
 						.checked_add(data.len())
@@ -496,13 +771,20 @@ impl CommittedChatInspection {
 				}
 				let parsed = super::streaming_json::from_slice(&data)
 					.map_err(|_| error("invalid verified Chat event JSON"))?;
+				let suppressed = self.suppressing();
+				let mask_fields_only = self
+					.sequence
+					.as_ref()
+					.map_or(self.action == VerifiedAction::Mask, |ledger| {
+						ledger.capability.has_mask
+					});
 				finished = self
 					.protocol
 					.observe_json(&parsed, self.max_choices, |text| {
 						if text.text.is_empty() {
 							return Ok(());
 						}
-						if self.action == VerifiedAction::Mask && !matches!(text.field, "content" | "refusal") {
+						if mask_fields_only && !matches!(text.field, "content" | "refusal") {
 							return Err(error(
 								"incremental built-in masking does not support nonempty reasoning fields; use content and refusal",
 							));
@@ -523,8 +805,12 @@ impl CommittedChatInspection {
 										if !order.needed(detector) { channel.text.member_mut(index).deactivate(0); }
 									}
 								}
-								if let Some(ledger) = &self.mask_guards {
-									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new_guarded(
+								if let Some(ledger) = &self.sequence {
+                                    let mut pipeline = MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
+                                    while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| ledger.audit_hit(guard)) {}
+                                    channel.text = ChannelState::OrderedMask(Box::new(pipeline));
+                                } else if let Some(ledger) = &self.mask_guards {
+                                    channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new_guarded(
 										self.limit, &ledger.capability.stages)?));
 								} else if let Some(order) = &self.ordered_mask {
 									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(self.limit, order.clone())?));
@@ -555,7 +841,7 @@ impl CommittedChatInspection {
 								source: channel.text.observed()..end,
 							});
 						}
-						if self.reject_guards.as_ref().is_none_or(|order| order.tentative.is_none()) {
+						if !suppressed {
 							channel.waiters.push_back((end, id));
 							self.associations += 1;
 						}
@@ -708,20 +994,22 @@ impl CommittedChatInspection {
 	fn account_channel(&mut self, key: Key, before: usize) -> Result<(), crate::http::Error> {
 		let channel = self.channels.get_mut(&key).expect("registered channel");
 		if let Some(pipeline) = channel.text.ordered_mask_mut() {
-			if let Some(effect) = pipeline.take_mask_effect()
-				&& let Some(ledger) = &mut self.mask_guards
-			{
-				let evidence = ledger
-					.evidence
-					.get_mut(effect.guard)
-					.ok_or_else(|| error("verified Chat Mask effect guard invalid"))?;
-				evidence.hit = true;
-				if let Some(event) = effect.event {
-					evidence.first_effect_event = Some(
-						evidence
-							.first_effect_event
-							.map_or(event, |old| old.min(event)),
-					);
+			if let Some(effect) = pipeline.take_guard_effect() {
+				if let Some(ledger) = &mut self.sequence {
+					ledger.observe(effect.guard, effect.event)?;
+				} else if let Some(ledger) = &mut self.mask_guards {
+					let evidence = ledger
+						.evidence
+						.get_mut(effect.guard)
+						.ok_or_else(|| error("verified Chat Mask effect guard invalid"))?;
+					evidence.hit = true;
+					if let Some(event) = effect.event {
+						evidence.first_effect_event = Some(
+							evidence
+								.first_effect_event
+								.map_or(event, |old| old.min(event)),
+						);
+					}
 				}
 			}
 			self.pipeline_records =
@@ -757,8 +1045,19 @@ impl CommittedChatInspection {
 				.first_key_value()
 				.is_some_and(|(id, _)| self.active.as_ref().is_none_or(|active| active.id != *id))
 		{
-			self.events.pop_first();
+			if let Some((_, event)) = self.events.pop_first()
+				&& let Some(mask) = event.mask
+			{
+				self.json_bytes -= mask.json_charge;
+				self.retained_fields -= mask.fields.len();
+			}
 			return Ok(Advance::Continue);
+		}
+		if self.cleanup_sequence_channel()? {
+			return Ok(Advance::Continue);
+		}
+		if let Some(outcome) = self.drain_sequence_channel()? {
+			return Ok(outcome);
 		}
 		if self.cleanup_reject_channel()? {
 			return Ok(Advance::Continue);

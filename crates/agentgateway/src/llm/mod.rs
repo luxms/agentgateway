@@ -3609,13 +3609,15 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_) => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
 		let verified_builtin = match &response_policies.streaming_prompt_guard {
 			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)) => {
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)) => {
 				let matches_policy = match plan {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
@@ -3627,6 +3629,10 @@ impl AIProvider {
 					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
 						policy::VerifiedBuiltinMaskGuards::from_guards(&response_policies.prompt_guard).as_ref()
+							== Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability) => {
+						policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
 					_ => unreachable!(),
@@ -3748,6 +3754,19 @@ impl AIProvider {
 					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
 						GuardedSseBody::verified_builtin_masks(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability) => {
+						GuardedSseBody::verified_builtin_sequence(
 							body,
 							guards,
 							capability,

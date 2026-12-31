@@ -47,7 +47,7 @@ use super::streaming_chat::{self, ChatTextField};
 use super::streaming_committed_chat::{Advance, CommittedChatInspection, PreparedRelease};
 use super::{
 	FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinGuard,
-	VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards,
+	VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards, VerifiedBuiltinSequence,
 };
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -485,6 +485,11 @@ enum VerifiedGuardRecords {
 		client: PolicyClient,
 		recorded: bool,
 	},
+	Sequence {
+		guards: Vec<ResponseGuard>,
+		client: PolicyClient,
+		recorded: bool,
+	},
 }
 
 struct VerifiedChat {
@@ -514,8 +519,8 @@ impl VerifiedChat {
 				debug_assert_eq!(action, GuardrailAction::Allow);
 				self.settle_reject_guards(None);
 			},
-			// Multiple Mask outcomes wait for valid completion or factual prepared effects.
-			VerifiedGuardRecords::Masks { .. } => {},
+			// Grouped outcomes wait for settlement or known partial effects.
+			VerifiedGuardRecords::Masks { .. } | VerifiedGuardRecords::Sequence { .. } => {},
 		}
 	}
 	fn settle_reject_guards(&mut self, winner: Option<usize>) {
@@ -551,28 +556,39 @@ impl VerifiedChat {
 		}
 		*recorded = true;
 	}
-	fn flush_mask_guards(&mut self, completed: bool) {
-		let VerifiedGuardRecords::Masks {
-			guards,
-			client,
-			recorded,
-		} = &mut self.records
-		else {
-			return;
+	fn flush_guard_outcomes(&mut self, completed: bool) {
+		let (guards, client, recorded, sequence) = match &mut self.records {
+			VerifiedGuardRecords::Masks {
+				guards,
+				client,
+				recorded,
+			} => (guards, client, recorded, false),
+			VerifiedGuardRecords::Sequence {
+				guards,
+				client,
+				recorded,
+			} => (guards, client, recorded, true),
+			_ => return,
 		};
 		if *recorded {
 			return;
 		}
 		for (index, guard) in guards.iter().enumerate() {
-			let action = if completed {
-				if self.inspection.mask_guard_has_match(index) {
+			let action = if sequence {
+				self.inspection.sequence_outcome(index, completed)
+			} else if completed {
+				Some(if self.inspection.mask_guard_has_match(index) {
 					GuardrailAction::Mask
 				} else {
 					GuardrailAction::Allow
-				}
-			} else if self.inspection.mask_guard_was_prepared(index) {
-				GuardrailAction::Mask
+				})
 			} else {
+				self
+					.inspection
+					.mask_guard_was_prepared(index)
+					.then_some(GuardrailAction::Mask)
+			};
+			let Some(action) = action else {
 				continue;
 			};
 			super::record_guardrail(
@@ -594,12 +610,15 @@ impl VerifiedChat {
 		let winner = self.inspection.rejection_winner();
 		if matches!(self.records, VerifiedGuardRecords::Rejects { .. }) {
 			self.settle_reject_guards(Some(winner.expect("settled ordered rejection")));
+		} else if matches!(self.records, VerifiedGuardRecords::Sequence { .. }) {
+			self.flush_guard_outcomes(true);
 		} else {
 			self.record(GuardrailAction::Reject);
 		}
 		let guard = match &self.records {
 			VerifiedGuardRecords::Single { guard, .. } => guard.as_ref(),
-			VerifiedGuardRecords::Rejects { guards, .. } => {
+			VerifiedGuardRecords::Rejects { guards, .. }
+			| VerifiedGuardRecords::Sequence { guards, .. } => {
 				&guards[winner.expect("settled ordered rejection")]
 			},
 			VerifiedGuardRecords::Masks { .. } => unreachable!("pure Mask engine cannot reject"),
@@ -630,9 +649,9 @@ impl InspectionEngine {
 		}
 	}
 
-	fn flush_aborted_masks(&mut self) {
+	fn flush_aborted_guards(&mut self) {
 		if let Self::Chat(chat) = self {
-			chat.flush_mask_guards(false);
+			chat.flush_guard_outcomes(false);
 		}
 	}
 
@@ -669,9 +688,9 @@ pin_project! {
 	}
 	impl PinnedDrop for GuardedSseBody {
 		fn drop(this: Pin<&mut Self>) {
-			// Publish factual prepared effects before the upstream body and logging owners
+			// Publish known partial outcomes before the upstream body and logging owners
 			// are dropped, including cancellation without a final poll.
-			this.project().engine.flush_aborted_masks();
+			this.project().engine.flush_aborted_guards();
 		}
 	}
 }
@@ -930,6 +949,70 @@ impl GuardedSseBody {
 		body
 	}
 
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_builtin_sequence(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinSequence,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		agent_http::RawBody::new(Self::configured_verified_builtin_sequence(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+		))
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn configured_verified_builtin_sequence(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinSequence,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
+		if guards.len() != capability.actions.len() {
+			body.state = GuardedBodyState::Failed(inspection_error(
+				"verified Chat sequence guard count invalid",
+			));
+			return body;
+		}
+		let inspection = match CommittedChatInspection::new_sequence(buffer_limit, capability) {
+			Ok(inspection) => inspection,
+			Err(error) => {
+				body.state = GuardedBodyState::Failed(error);
+				return body;
+			},
+		};
+		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
+			inspection,
+			records: VerifiedGuardRecords::Sequence {
+				guards,
+				client,
+				recorded: false,
+			},
+			guardrail_log,
+			original,
+			llm,
+		}));
+		body
+	}
+
 	fn with_options(
 		inner: agent_http::RawBody,
 		evaluators: Vec<Box<dyn StreamingEvaluator>>,
@@ -1110,7 +1193,7 @@ impl http_body::Body for GuardedSseBody {
 						GuardedBodyState::Done => None,
 						_ => unreachable!(),
 					};
-					this.engine.flush_aborted_masks();
+					this.engine.flush_aborted_guards();
 					this.inner.set(None);
 					this.held_wire.clear();
 					*this.consumed_bytes = 0;
@@ -1210,7 +1293,7 @@ impl http_body::Body for GuardedSseBody {
 								None => VecDeque::new(),
 							};
 							if complete {
-								chat.flush_mask_guards(true);
+								chat.flush_guard_outcomes(true);
 							}
 							*this.state = GuardedBodyState::Flushing {
 								queue,
@@ -2867,3 +2950,6 @@ mod multiguard_tests;
 
 #[cfg(test)]
 mod mask_guard_tests;
+
+#[cfg(test)]
+mod mixed_guard_tests;

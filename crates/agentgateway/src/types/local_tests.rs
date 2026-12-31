@@ -175,6 +175,22 @@ fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion
 		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]}),
 	);
 	for (shared, model) in [(mask.clone(), another.clone()), (another, mask.clone())] {
+		let mut expected = shared.response.clone();
+		expected.extend(model.response.clone());
+		let expected = llm::policy::VerifiedBuiltinSequence::from_guards(&expected).unwrap();
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert!(merged.streaming.is_enabled());
+		assert_eq!(
+			llm::policy::VerifiedBuiltinSequence::from_guards(&merged.response),
+			Some(expected)
+		);
+	}
+	let custom = parse(
+		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]}),
+	);
+	for (shared, model) in [(mask.clone(), custom.clone()), (custom, mask.clone())] {
 		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
 	}
 	let buffered = parse(
@@ -236,12 +252,12 @@ fn verified_guard_inheritance_validates_complete_policy_and_explicit_buffered_pr
 			let compiled = llm::policy::VerifiedBuiltinMaskGuards::from_guards(&merged.response).unwrap();
 			assert_eq!(compiled.guard_count, 2);
 			assert_eq!(compiled.stages.len(), 2);
-			// A mixed-action attachment is still unsupported without explicit Buffered.
+			// Custom probes alongside Mask still need explicit Buffered execution.
 			let mut mixed = model;
-			let llm::policy::ResponseGuardKind::Regex(rules) = &mut mixed.response[0].kind else {
-				unreachable!()
-			};
-			rules.action = llm::policy::Action::Reject;
+			mixed.response[0] = serde_json::from_value(
+				serde_json::json!({"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}),
+			)
+			.unwrap();
 			assert!(super::merge_prompt_guards(Some(shared), Some(mixed)).is_err());
 		}
 		let mut buffered = selected;
@@ -3634,6 +3650,45 @@ fn mask_guard_inherited_guards_preserve_order_and_separate_outcomes() {
 				detector: StreamingBuiltin::Email,
 				guard: 1
 			},
+		]
+	);
+}
+
+#[test]
+fn mixed_guard_inheritance_keeps_actions_and_transformed_view_order() {
+	use llm::policy::{BuiltinGuardAction, PromptGuard, StreamingBuiltin, VerifiedBuiltinSequence};
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response})).unwrap()
+	};
+	let global =
+		parse(serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]));
+	let model = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"ssn"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}
+	]));
+	let merged = super::merge_prompt_guards(Some(global), Some(model))
+		.unwrap()
+		.unwrap();
+	merged.validate().unwrap();
+	let compiled = VerifiedBuiltinSequence::from_guards(&merged.response).unwrap();
+	assert_eq!(
+		compiled.actions.as_ref(),
+		&[
+			BuiltinGuardAction::Audit,
+			BuiltinGuardAction::Mask,
+			BuiltinGuardAction::Reject
+		]
+	);
+	assert_eq!(
+		compiled
+			.stages
+			.iter()
+			.map(|s| (s.guard, s.detector))
+			.collect::<Vec<_>>(),
+		vec![
+			(0, StreamingBuiltin::Email),
+			(1, StreamingBuiltin::Ssn),
+			(2, StreamingBuiltin::Email)
 		]
 	);
 }
