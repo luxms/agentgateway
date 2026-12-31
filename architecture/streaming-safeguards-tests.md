@@ -434,3 +434,20 @@ Follow the [remote contract](streaming-safeguards-remote-buffered.md). Exercise 
 - Preserve existing response-kind validation: Azure requires YAML `analyzeText` and rejects YAML `detectJailbreak` on responses, including effective inherited attachments. Request-only `detectJailbreak` and ordinary/Disabled controls remain separate. UI identifies Webhook content-only coverage and preserves all remote configuration fields.
 
 Provider mocks validate gateway behavior against explicit contracts; they do not establish live cloud interoperability. Record exact executed cases and remaining gaps in the implementation plan.
+
+
+### Native Responses Buffered gate (SG-28) and real EOF (SG-29)
+
+Follow the [native Responses contract](streaming-safeguards-responses.md). These gates establish the complete native reference for later incremental work; they do not admit native Responses to the verified Enabled cells.
+
+- Compare all five built-ins and ordered actions against the existing native complete-response evaluator. Independently inspect every original delta, scalar done, part, item and terminal copy; an oracle alone cannot prove wire sanitization.
+- Cover output text, refusal, reasoning text and summary text, interleaved item/part identities, prefix snapshots, final-only suffixes and valid completed/incomplete terminals. Preserve incomplete reasons and nested in-progress items without fabricating completion.
+- Vary HTTP byte partitions separately from semantic delta cuts, including Unicode, BOM, LF/CR/CRLF, multiline data and generic or typed SSE event headers. An unchanged stream must be byte exact.
+- Reject unknown/contradictory identities and lifecycles, sparse terminal coverage, duplicate JSON keys, inconsistent event headers, nonempty log probabilities, failed/error terminals and premature EOF. No inspection failure may fabricate an Allow or expose held originals.
+- Inspect annotated or encrypted/signed visible text without losing metadata; refuse mutations to those fields. An immutable reasoning item must not prevent a valid ordinary message mutation. Annotation payloads and opaque tool data are explicit exclusions.
+- Exercise native Webhook mapping with local HTTP: unchanged multipart content is a no-op, changed multipart content is ambiguous, and a single mutable output-text field can change while refusal and other fields remain intact. Cloud transport behavior inherits SG-26 tests; native live-cloud interoperability is not claimed.
+- Check total wire and canonical/replay budgets, aggregate unchanged fields, and repeated-snapshot expansion before allocating rewritten copies. Do not describe source-order checks as allocator/RSS measurements.
+- Real HTTP must withhold headers until the native terminal/verdict, preserve completed/incomplete status, reject malformed or deadline-exhausted streams, and accept the actual Chat-to-Responses writer output.
+- SG-29 tests the shared collector independently and both protocol runtime owners: one trailers frame is not EOF. Poll the tail, fail later body errors/data/duplicate trailers, and preserve valid trailers only after actual EOF. Check no Allow/Mask metrics and exactly-once owner cleanup on the late failures.
+
+Executed counts and any corrected test assumptions belong in the implementation evidence. R2 incremental Responses, native tool-scope handling, other protocols and separate reversible-email integration remain open.

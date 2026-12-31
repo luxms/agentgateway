@@ -835,3 +835,43 @@ All 20 Rust/test file digests match the final full suite and Clippy, and both UI
 Transport partitions, trailers and final replay expansion retain inherited collector tests; Bedrock mismatch/signed restrictions retain existing complete evaluator and collector tests rather than new remote HTTP combinations. The new service fixtures do not separately exercise Bedrock's no-intervention route or local-auth construction failure. Strict bounds and service-error classification also have direct helper/source evidence; no live cloud credentials, real access-log sink, RSS ceiling or hard CPU-preemption guarantee is claimed. Original owner/log lifetime is checked at the production body seam, not through an external log backend.
 
 Remaining work includes incremental custom/remote guards, reasoning mutation where unsupported, native protocols, tools/snapshots/Realtime, separate email-token restoration integration and recognizer accuracy. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.
+
+
+## S5 increment — Native Responses Buffered reference (SG-28) and real EOF (SG-29)
+
+Isolated commits: [f8c75ec2](https://github.com/luxms/agentgateway/commit/f8c75ec2) (SG-29 collection/replay), [132938a5](https://github.com/luxms/agentgateway/commit/132938a5) (SSE metadata), [dfecb7a3](https://github.com/luxms/agentgateway/commit/dfecb7a3) (SG-28 runtime/tests), [e07d7c5f](https://github.com/luxms/agentgateway/commit/e07d7c5f) (UI).
+
+> [!IMPORTANT]
+> This delivers R1 of the [native Responses contract](streaming-safeguards-responses.md): complete native inspection under explicit YAML `streaming: Buffered`. Verified incremental native Responses (R2) remains required. No default, automatic fallback, Enabled admission or production configuration changes are included.
+
+SG-29 separately corrects a defect in the optional Buffered collector introduced on this feature branch: a trailers frame was treated as EOF, hiding a possible later body error. The shared bounded collection/replay helper now retains valid trailers, waits for actual EOF, and rejects late errors, data or duplicate trailers before evaluation. It preserves the managed owner through the verdict. This is not an original upstream-base bug.
+
+SG-28 uses an explicit client-format facade with concrete Chat and Responses adapters. It reuses the shared evaluator, remote transports, one absolute deadline and SSE framing. A native ledger binds original item/part identities, distinguishes fresh text from repeated snapshots, and checks every output-text/refusal/reasoning/summary copy. Valid completed and incomplete responses keep their original status; failed, contradictory or truncated streams never fabricate Allow. Changed fields rewrite all original copies, with one emission owner and empty later append deltas. Annotation/encryption restrictions are checked before ordinary native visitors can discard metadata. Webhook mutation must map to one existing mutable output-text part; unchanged multipart views remain no-ops.
+
+Exact prospective Webhook aggregate accounting moved into each adapter because native joined separators are not semantic text. Replacement bytes across repeated snapshots are checked before cloning expanded strings; final escaped replay retains its own bound. Per-item/part BTreeMap ranges avoid repeated unrelated-channel scans. These are component bounds and source-order checks, not process-RSS or CPU-preemption measurements.
+
+### SG-28/29 validation
+
+| Gate | Final local result |
+| --- | --- |
+| Full default-member tests/benches/examples | **5,323 passed, 0 failed, 7 ignored**, 19 harnesses |
+| Gateway unit / integration | **3,291 / 576 passed** |
+| Added cases | 25 native runtime, eight native HTTP, four shared collector, two Chat owner, three SSE decoder, one additional unsupported-operation admission case |
+| Formatting | Passed |
+| All-target Clippy | Passed with warnings treated as errors |
+| UI lint/typecheck/schema/Biome and unit tests | Passed; **53 unit tests** |
+| Selected streaming/Buffered browser cases | **42 passed** |
+| Production UI build | Passed |
+
+The final 17 Rust and two UI source digests match the files used by the completed gates. The full suite was rerun after the tool lifecycle correction and regression additions, then again after narrow Clippy cleanup: boxed protocol enum payloads, grouped part coordinates and removal of a redundant test clone. Existing decoder/conversion golden tests also passed; opt-in header capture does not change default decoder wire behavior.
+
+The focused initial run passed 199 cases after correcting a test-helper slice/Vec mismatch. The first full run passed 5,319 tests, with no failures and seven ignored. Final source review then found opaque tool lifecycle gaps: snapshot name/call identity changes and disappearance of an established item ID were accepted, while a progress snapshot containing a completed item was rejected. The correction keeps tool text outside message inspection, binds metadata under the existing budget and distinguishes semantic closure from the one explicit done event. Both admitted tool kinds gain preservation and invalid-lifecycle regressions. The final full run above includes those corrections.
+
+Native runtime matrices compare all five built-ins and ordered actions against the actual complete native evaluator, with independent checks of every original wire copy. They cover four text kinds, completed/incomplete results, added/final-only/prefix snapshots, interleaved identities, Unicode and HTTP cuts, annotated/encrypted text, local Webhook mapping, exact wire limits and repeated-copy expansion. Eight actual HTTP cases verify pre-header withholding, Mask/Reject, incomplete reasons, missing terminal/deadline failure and the real Chat-to-Responses writer. Shared decoder tests cover metadata capture under BOM, line endings, multiline data, byte partitions and oversize recovery. SG-29 checks tail polling and owner/log/metric cleanup at both protocol runtime seams.
+
+> [!NOTE]
+> Native Bedrock/Model Armor/Azure request ordering, remote-await cancellation, multiple-remote deadlines and CEL context use inherited SG-26/shared-path evidence and source review; no new native cloud fixtures or live-cloud results are claimed. Exact native manifest/item/channel/copy cardinality edges, cross-slot ID reuse and all empty-ID combinations are not independently enumerated. Standalone annotation-added runtime behavior is source-reviewed; snapshot annotations are tested. No incremental native fairness or masking guarantee follows from this complete-response reference.
+
+Rust 1.100.0 is explicitly selected. Node 26.13.0/pnpm 12.18.0 differ from repository pins; no lockfile/toolchain edits. PostgreSQL/Keycloak dependencies were not enabled; internal skips can occur beyond ignored cases. Default members exclude xtask/fuzz packages; browser configuration APIs are mocked. Current-head CI status is recorded separately on GitHub. No upstream publication, merge, deployment or production configuration changes were performed.
+
+Remaining work: verified incremental native Responses reusing the ledger and shared detector infrastructure; wider protocol/tool/annotation/signed-field contracts; separate email-token restoration integration and detector accuracy. S2–S6 remain open for their broader gates.

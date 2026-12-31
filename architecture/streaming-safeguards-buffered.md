@@ -1,7 +1,7 @@
 # Buffered streaming response guards
 
 > [!IMPORTANT]
-> This describes the initial Chat Completions implementation on `feat/streaming-safeguards`. It does not certify every `Enabled` configuration or add protection to every LLM API. The separate [incremental guide](streaming-safeguards-incremental.md) describes the reviewed built-in streaming capabilities. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
+> This describes Chat Completions and the SG-28 native Responses implementation on `feat/streaming-safeguards`. SG-28 and the SG-29 true-EOF correction passed the local gates recorded in the implementation evidence; this does not establish CI, live-cloud or deployment validation. It does not certify every `Enabled` configuration or add protection to every LLM API. The separate [incremental guide](streaming-safeguards-incremental.md) describes the reviewed built-in streaming capabilities. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
 
 ## Why retain Buffered
 
@@ -38,9 +38,15 @@ An explicit request timeout is required for the selected buffered streaming oper
 
 ## Supported operation
 
-The initial cell is **streaming Chat Completions returned to the client**, with local regex/built-in rules and the remote guards below, in the `messages` scope. Each choice is kept separate, as are `content`, `refusal`, `reasoning` and `reasoning_content` fields. Guards use the existing complete-text recognizers and run in configuration order. A later guard sees changes made by an earlier mask.
+The original cell is **streaming Chat Completions returned to the client**, with local regex/built-in rules and the remote guards below, in the `messages` scope. Each choice is kept separate, as are `content`, `refusal`, `reasoning` and `reasoning_content` fields. Guards use the existing complete-text recognizers and run in configuration order. A later guard sees changes made by an earlier mask.
 
 Collection and inspection finish before response headers or content are returned. A rejection can therefore use its configured HTTP status. On success, unchanged events retain their original wire representation. A changed complete field is placed once in its first original delta; later fragments of that field become empty. Metadata, choice indexes, finish reasons, usage, SSE controls and trailers are preserved where representable. Valid cumulative usage snapshots may change; the last non-null snapshot supplies the supported completed message/response-metadata context.
+
+SG-28 adds **streaming native Responses returned to the client**, using the same ordered guard loop and messages scope. Separate channels cover output text, refusal, reasoning text and reasoning summaries. The native ledger checks item/part identities and reconciles delta, done, part, item and terminal copies. Prefix-compatible snapshot-only text is inspected; contradictory or omitted copies fail. A valid `response.completed` or documented `response.incomplete` terminal is required, with the original status and incomplete reason preserved. Guard Allow means inspection succeeded, not that generation completed.
+
+Native mutation rewrites every existing copy. Its earliest original nonempty occurrence owns the full transformed text; later append deltas become empty, while done/part/item/terminal snapshots repeat the transformed value. Empty initial placeholders remain empty; a changed originally empty field uses its first final snapshot. No-op replay stays byte exact. See the [native Responses contract](streaming-safeguards-responses.md) for identity, metadata and mapping restrictions. Verified incremental Responses remains a separate delivery.
+
+SG-29 requires actual body EOF for both protocols. The collector retains one trailers frame and continues polling; a later body error, data or second trailers frame fails before any guard is evaluated. A valid trailers frame is replayed after sanitized data. Retaining the managed owner through EOF and evaluation remains unchanged.
 
 > [!NOTE]
 > Buffered replay changes the timing and segmentation of masked text. It is not incremental token-by-token inspection. First-byte latency includes the entire provider response and guard evaluation.
@@ -48,11 +54,11 @@ Collection and inspection finish before response headers or content are returned
 ## Remote services
 
 > [!IMPORTANT]
-> The SG-26 remote extension is implemented on the feature branch. See the [remote contract](streaming-safeguards-remote-buffered.md) and the [local validation evidence](streaming-safeguards-implementation.md#s3-increment--remote-buffered-guards-sg-26-and-model-armor-field-correction-sg-27). This is not deployment or live-cloud evidence.
+> The SG-26 remote extension is implemented on the feature branch. See the [remote contract](streaming-safeguards-remote-buffered.md) and the [local validation evidence](streaming-safeguards-implementation.md#s3-increment--remote-buffered-guards-sg-26-and-model-armor-field-correction-sg-27). Those SG-26 results cover the original Chat path, not new native Responses cloud fixtures. SG-28 native mapping and SG-29 lifecycle validation have separate local evidence in the implementation plan. This is not deployment or live-cloud evidence.
 
 | YAML response guard | Inspection and mutation coverage |
 | --- | --- |
-| `webhook` | Receives role/content choices in canonical order. Can replace existing content strings; refusal/reasoning are not sent. Returned roles and choice count must remain unchanged. |
+| `webhook` | Receives role/content choices in canonical order. Can replace existing content strings; refusal/reasoning are not sent. Native Responses permits changed content only in one existing output-text part; an unchanged joined multipart view remains a no-op. Returned roles and choice count must remain unchanged. |
 | `bedrockGuardrails` | Receives scoped text blocks. Existing anonymization requires one result per sent block; other interventions reject. |
 | `googleModelArmor` | Existing scoped-text evaluation returns Allow, Reject or Audit. Sanitized remote text is not applied by this adapter. |
 | `azureContentSafety` | Requires YAML `analyzeText` for response inspection. YAML `detectJailbreak` remains request-only. Supports Allow, Reject or Audit. |
@@ -63,19 +69,21 @@ Configured YAML `failureMode: failOpen` applies only to classified service conne
 
 ## Exclusions and failures
 
-Tool arguments remain outside this initial `messages` cell and pass unchanged. They are not assembled into its canonical guard context. Do not use this setting to claim tool-payload sanitization. Remote support is scoped by the table above; it does not imply that every service inspects every canonical field.
+Tool arguments remain outside `messages` inspection. Chat tool arguments pass unchanged and are not assembled into its canonical guard context. Native Responses admits known function/custom-tool input lifecycles with identity/text-copy checks and preserves them unchanged; inclusion in its native canonical value does not make them protected message text. Do not use this setting to claim tool-payload sanitization. Remote support is scoped by the table above; it does not imply that every service inspects every canonical field.
 
-Protected native Responses, Anthropic, Gemini and Realtime streaming operations are rejected before provider dispatch. Realtime with request-only guards is also rejected under Buffered, because its request guard path is distinct from ordinary HTTP. Unrelated endpoints such as model discovery are not blanket-blocked.
+Protected Anthropic, Gemini and Realtime streaming operations are rejected before provider dispatch. Realtime with request-only guards is also rejected under Buffered, because its request guard path is distinct from ordinary HTTP. Unrelated endpoints such as model discovery are not blanket-blocked.
 
 Within Chat Completions, unsupported protected representations fail inspection: content arrays, audio transcripts, reasoning-detail items, message snapshots and non-null token log probabilities. The last can duplicate the original text outside the masked field. Signed reasoning cannot be mutated; signatures in unsupported locations are rejected. Duplicate JSON object keys (including escaped equivalent keys), invalid indexes, conflicting stable metadata, content after completion, malformed/truncated events and upstream body errors cannot produce a successful replay. Ambiguous JSON cannot be inspected using one value and then replayed with another content copy.
+
+Within native Responses, unknown event/item/part families, nonempty log probabilities, contradictory snapshots and missing terminal coverage fail inspection. Annotation events and snapshot annotations mark their text immutable; annotation payloads themselves are outside the text view. Any observed encrypted/signed reasoning makes that item’s visible content and summary immutable for Mask, while unrelated plain message fields can still change. Known opaque tool payloads, hosted-tool families and additional native protocols do not acquire sanitization from this mode.
 
 A detector rejection uses its configured rejection response. Local parsing, representation and resource failures fail the protected response; they are not remote-service failures eligible for `FailOpen`. Absolute deadline exhaustion uses the existing HTTP 504 timeout classification. An idle timeout or other upstream read error retains its existing classification.
 
 ## Resource and lifecycle limits
 
-The effective response buffer limit, `B`, bounds collected post-translation client-facing SSE wire, canonical/serialized representations and final replay. It does not impose a total original-provider transport budget or bound upstream frame allocations. Assembled text is bounded in aggregate. Masking checks each rule's predicted replacement size before allocating it, including intermediate expansions that a later rule might shrink. A final output-size check alone would not provide this guarantee.
+The effective response buffer limit, `B`, bounds collected post-translation client-facing SSE wire, canonical/serialized representations and final replay. It does not impose a total original-provider transport budget or bound upstream frame allocations. Assembled text is bounded in aggregate. Masking checks each rule's predicted replacement size before allocating it, including intermediate expansions that a later rule might shrink. A final output-size check alone would not provide this guarantee. Native Responses additionally reserves the aggregate replacement bytes across all rewritten snapshot copies before cloning them, preventing canonical expansion from multiplying unchecked across repeated events.
 
-Retained JSON events and choices are each limited to `max(1, B / 64)`; field associations are limited to `max(1, B / 16)`. The terminal marker consumes wire bytes but does not consume a retained JSON-event slot. These are explicit logical-storage budgets, not a process-RSS promise: original bytes, parsed structures and bounded working copies coexist.
+For Chat, retained JSON events and choices are each limited to `max(1, B / 64)`; field associations are limited to `max(1, B / 16)`. The terminal marker consumes wire bytes but does not consume a retained JSON-event slot. Native Responses uses the same `max(1, B / 64)` bound for retained events, items and semantic fields, and `max(1, B / 16)` for text-copy positions; identity bytes and assembled semantic text are separately bounded by `B`. These are explicit logical-storage budgets, not a process-RSS promise: original bytes, parsed structures and bounded working copies coexist.
 
 Remote request envelopes are serialized within `B`, including JSON escaping and adapter overhead. Remote replies use the smaller of `B` and their backend response limit, including chunked replies. Prospective replacements include unchanged fields in aggregate text accounting; each applied mutation must pass bounded canonical and immutable-shape validation before another guard. Final replay retains its separate output bound.
 
@@ -85,4 +93,6 @@ The managed upstream body remains owned through the verdict. Existing provider-u
 
 ## Verification
 
-The test suite covers transport partitions and provider delta segmentation, separate choices/fields, exact unchanged wire, changed-field replay and escaping, bounded intermediate masks, sequential guard semantics, metadata and terminal validation, and body errors. Actual HTTP tests exercise delayed headers, masked/rejected split emails, selected-operation admission, absolute deadlines and local cancellation. Runtime tests inspect body ownership, guard logging/metrics and typed expired deadlines. See the [test plan](streaming-safeguards-tests.md) for commands, evidence and unverified environments.
+The established Chat test suite covers transport partitions and provider delta segmentation, separate choices/fields, exact unchanged wire, changed-field replay and escaping, bounded intermediate masks, sequential guard semantics, metadata and terminal validation, and body errors. Actual HTTP tests exercise delayed headers, masked/rejected split emails, selected-operation admission, absolute deadlines and local cancellation. Runtime tests inspect body ownership, guard logging/metrics and typed expired deadlines. See the [test plan](streaming-safeguards-tests.md) for commands, evidence and unverified environments.
+
+SG-28 adds native fixtures against the complete Responses evaluator and all-copy wire assertions; SG-29 adds late post-trailer error/data/duplicate-trailer cases for shared collection and both runtime paths. Final execution evidence for these additions is pending and must be recorded separately from earlier Chat results.
