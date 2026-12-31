@@ -2684,6 +2684,13 @@ for (const builtin of ['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber']) {
 			await expect(
 				page.getByText(/Mask supports content and refusal; nonempty reasoning is rejected/)
 			).toBeVisible();
+			await expect(
+				page.getByText(/Responses inspection covers output text, refusal/)
+			).toBeVisible();
+			await expect(
+				page.getByText(/Safe sanitized text can arrive before completion/)
+			).toBeVisible();
+			await expect(page.getByText(/Responses retains bounded text history/)).toBeVisible();
 			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 			await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 			expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({

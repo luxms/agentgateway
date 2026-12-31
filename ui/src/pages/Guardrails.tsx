@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions and Responses replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions. Multiple Reject guards keep configuration-order precedence. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
+														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions and Responses. Chat Mask covers content/refusal; Responses also checks supported reasoning and repeated copies. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -572,14 +572,23 @@ function StreamingGuardDrawer(props: {
 				) : (
 					<StatusBanner state="warn" title="Streaming inspection limitations">
 						<p>
-							Enabled inspects Chat Completions incrementally when the effective response policy
-							contains only messages guards using built-in SSN, Canadian SIN, credit-card, email or
-							phone rules. Mask, Reject and Audit can be combined in configured order across guards.
-							Mask applies built-in rules in their configured order; each later rule or guard
-							inspects the preceding transformed text. Safe text is released while unresolved
-							candidates remain held. Reject and Audit without Mask also cover simple reasoning
-							fields. Mask supports content and refusal; nonempty reasoning is rejected. Tools and
-							copied output fields are not covered.
+							Enabled inspects Chat Completions and Responses incrementally when the effective
+							response policy contains only messages guards using built-in SSN, Canadian SIN,
+							credit-card, email or phone rules. Mask, Reject and Audit can be combined in
+							configured order across guards. Mask applies built-in rules in their configured order;
+							each later rule or guard inspects the preceding transformed text. Safe text is
+							released while unresolved candidates remain held. Reject and Audit without Mask also
+							cover simple reasoning fields. In Chat Completions, Mask supports content and refusal;
+							nonempty reasoning is rejected. Tools and copied Chat output fields are not covered.
+						</p>
+						<p>
+							Responses inspection covers output text, refusal and supported reasoning/summary
+							fields, including repeated snapshots. Safe sanitized text can arrive before
+							completion. Annotated or encrypted text cannot be changed; incompatible metadata
+							discovered later stops the stream with an error, without retracting earlier safe
+							output. Tool payloads are excluded. Responses retains bounded text history for
+							snapshot checks, so long replies can exceed the response buffer limit even after
+							earlier text was delivered.
 						</p>
 						<p>
 							Guards keep configuration-order precedence. If a later Reject matches first, output
