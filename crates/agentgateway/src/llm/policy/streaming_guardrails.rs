@@ -2562,3 +2562,6 @@ mod phone_tests;
 
 #[cfg(test)]
 mod reject_set_tests;
+
+#[cfg(test)]
+mod finite_budget_tests;

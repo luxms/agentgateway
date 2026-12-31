@@ -5,6 +5,14 @@ use std::ops::Range;
 use super::pii;
 
 pub(super) const SEMANTIC_QUANTUM: usize = 4096;
+#[cfg(test)]
+use allocation_observer::record_allocation;
+#[cfg(test)]
+pub(super) use allocation_observer::{
+	FiniteAllocation, FiniteAllocationScope, set_allocation_scope, start_allocation_observation,
+	take_allocation_observations,
+};
+
 /// The closed set whose raw match width, scanner and boundary behavior have been reviewed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FiniteBuiltin {
@@ -84,18 +92,28 @@ impl FiniteCommitState {
 				.append_progress(text, working_limit, max_candidates, true)
 				.map(|progress| progress.rejected);
 		}
-		self.append_fixed(text)
+		self.append_fixed(text, working_limit)
 	}
 
-	fn append_fixed(&mut self, mut text: &str) -> Result<bool, crate::http::Error> {
+	fn append_fixed(
+		&mut self,
+		mut text: &str,
+		working_limit: usize,
+	) -> Result<bool, crate::http::Error> {
 		while !text.is_empty() {
-			let mut size = text.len().min(SEMANTIC_QUANTUM);
+			let mut size = text
+				.len()
+				.min(SEMANTIC_QUANTUM)
+				.min(working_limit.saturating_sub(self.retained_len()));
 			while !text.is_char_boundary(size) {
 				size -= 1;
 			}
+			if size == 0 {
+				return Err(failure("finite builtin candidate text budget exceeded"));
+			}
 			let (part, rest) = text.split_at(size);
 			text = rest;
-			let (context, start) = self.context(part, usize::MAX)?;
+			let (context, start) = self.context(part, working_limit)?;
 			self.observed = self
 				.observed
 				.checked_add(part.len() as u64)
@@ -133,10 +151,23 @@ impl FiniteCommitState {
 		let start = context.len();
 		context.push_str(&self.tail);
 		context.push_str(part);
+		#[cfg(test)]
+		record_allocation(context.len(), 0, self.retained_len(), Some(limit));
 		Ok((context, start))
 	}
 
 	fn commit(&mut self, context: &str, keep: usize) {
+		#[cfg(test)]
+		record_allocation(
+			context.len(),
+			context.len() - keep
+				+ context[..keep]
+					.chars()
+					.next_back()
+					.map_or(0, char::len_utf8),
+			self.retained_len(),
+			None,
+		);
 		self.previous = context[..keep].chars().next_back();
 		self.tail.clear();
 		self.tail.push_str(&context[keep..]);
@@ -308,23 +339,18 @@ impl FiniteCommitState {
 				.scan_step("", true, working_limit, max_candidates, true)
 				.map(|progress| progress.rejected);
 		}
-		Ok(self.finish_fixed())
+		self.finish_fixed(working_limit)
 	}
 
-	fn finish_fixed(&mut self) -> bool {
-		let mut context = String::with_capacity(self.retained_len());
-		if let Some(previous) = self.previous {
-			context.push(previous);
-		}
-		let start = context.len();
-		context.push_str(&self.tail);
+	fn finish_fixed(&mut self, working_limit: usize) -> Result<bool, crate::http::Error> {
+		let (context, start) = self.context("", working_limit)?;
 		if pii::finite_has_final_match(self.detector, &context, start, true) {
-			return true;
+			return Ok(true);
 		}
 		self.tail.clear();
 		self.previous = None;
 		self.committed = self.observed;
-		false
+		Ok(false)
 	}
 	// Keep existing fixed-detector test fixtures concise; production always supplies budgets.
 	#[cfg(test)]
@@ -369,3 +395,70 @@ mod sin_tests;
 
 #[cfg(test)]
 mod card_tests;
+
+/// Test-only logical-byte observations at the actual copy sites. These include
+/// retained source, live context and replacement tail; they do not measure spare
+/// String capacity, allocator bookkeeping or process RSS.
+#[cfg(test)]
+mod allocation_observer {
+	#[derive(Clone, Copy, Debug)]
+	pub(in crate::llm::policy) struct FiniteAllocationScope {
+		pub(in crate::llm::policy) aggregate_retained: usize,
+		pub(in crate::llm::policy) budget: usize,
+		pub(in crate::llm::policy) working_limit: usize,
+		pub(in crate::llm::policy) finishing: bool,
+	}
+	#[derive(Clone, Copy, Debug)]
+	pub(in crate::llm::policy) struct FiniteAllocation {
+		pub(in crate::llm::policy) scope: Option<FiniteAllocationScope>,
+		pub(in crate::llm::policy) context_bytes: usize,
+		pub(in crate::llm::policy) replacement_bytes: usize,
+		pub(in crate::llm::policy) retained_bytes: usize,
+		pub(in crate::llm::policy) allocation_limit: usize,
+	}
+	thread_local! {
+		static ALLOCATION_OBSERVER: std::cell::RefCell<Option<(Option<FiniteAllocationScope>, Vec<FiniteAllocation>)>> = const { std::cell::RefCell::new(None) };
+	}
+	pub(in crate::llm::policy) fn start_allocation_observation() {
+		ALLOCATION_OBSERVER.with(|observer| *observer.borrow_mut() = Some((None, Vec::new())));
+	}
+	pub(in crate::llm::policy) fn take_allocation_observations() -> Vec<FiniteAllocation> {
+		ALLOCATION_OBSERVER.with(|observer| {
+			observer
+				.borrow_mut()
+				.take()
+				.map_or_else(Vec::new, |(_, records)| records)
+		})
+	}
+	pub(in crate::llm::policy) fn set_allocation_scope(scope: FiniteAllocationScope) {
+		ALLOCATION_OBSERVER.with(|observer| {
+			if let Some((current, _)) = observer.borrow_mut().as_mut() {
+				*current = Some(scope);
+			}
+		});
+	}
+	pub(super) fn record_allocation(
+		context_bytes: usize,
+		replacement_bytes: usize,
+		retained_bytes: usize,
+		allocation_limit: Option<usize>,
+	) {
+		ALLOCATION_OBSERVER.with(|observer| {
+			if let Some((scope, records)) = observer.borrow_mut().as_mut() {
+				let allocation_limit = allocation_limit.unwrap_or_else(|| {
+					records
+						.last()
+						.expect("context observed before commit")
+						.allocation_limit
+				});
+				records.push(FiniteAllocation {
+					scope: *scope,
+					context_bytes,
+					replacement_bytes,
+					retained_bytes,
+					allocation_limit,
+				});
+			}
+		});
+	}
+}

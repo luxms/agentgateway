@@ -476,9 +476,7 @@ impl CommittedChatInspection {
 					let mut size = remaining.len().min(state.scan_quantum(candidate_limit));
 					if let Some(capacity) = state.phone_input_capacity(working_limit) {
 						size = size.min(capacity);
-					} else if detector != StreamingBuiltin::Email
-						&& (self.action == VerifiedAction::Mask || detector == StreamingBuiltin::CreditCard)
-					{
+					} else if detector != StreamingBuiltin::Email {
 						size = size.min(working_limit.saturating_sub(before));
 					}
 					while !remaining.is_char_boundary(size) {
@@ -510,6 +508,15 @@ impl CommittedChatInspection {
 				.channels
 				.get_mut(&field.key)
 				.expect("registered channel");
+			#[cfg(test)]
+			super::streaming_finite::set_allocation_scope(
+				super::streaming_finite::FiniteAllocationScope {
+					aggregate_retained: self.pending_bytes,
+					budget: self.limit,
+					working_limit,
+					finishing: false,
+				},
+			);
 			let blocked = match self.action {
 				VerifiedAction::Reject => channel
 					.text
@@ -608,6 +615,15 @@ impl CommittedChatInspection {
 				return Err(error("built-in candidate text budget exceeded"));
 			}
 			let channel = self.channels.get_mut(&key).expect("registered channel");
+			#[cfg(test)]
+			super::streaming_finite::set_allocation_scope(
+				super::streaming_finite::FiniteAllocationScope {
+					aggregate_retained: self.pending_bytes,
+					budget: self.limit,
+					working_limit: budget,
+					finishing: true,
+				},
+			);
 			match self.action {
 				VerifiedAction::Reject => {
 					if channel
