@@ -3,6 +3,9 @@
 > [!IMPORTANT]
 > R1 is implemented as SG-28 on the feature branch and locally validated; see the [stage evidence](streaming-safeguards-implementation.md#s5-increment--native-responses-buffered-reference-sg-28-and-real-eof-sg-29). R2 verified incremental `Enabled` support is implemented as SG-31 and locally validated; see the SG-30/31 results in the implementation evidence. This document distinguishes that implementation from the remaining S5 extensions. Explicit YAML `streaming: Buffered` remains supported, as requested, and provides the native behavioral reference. There is no automatic switch to Buffered, and legacy Responses windows do not gain a verified protection claim.
 
+> [!NOTE]
+> SG-40 separately adds [explicit Buffered native function/custom ToolInput](streaming-safeguards-responses-tools.md). This document describes the messages cell; its tool exclusions do not override that opt-in extension. Incremental Responses ToolInput remains a separate gate.
+
 ## Source baseline and reuse
 
 Before SG-28, the planner in [`proxy/httpproxy.rs`](../crates/agentgateway/src/proxy/httpproxy.rs) admitted Buffered only for streamed Chat Completions. [`AIProvider::process_streaming`](../crates/agentgateway/src/llm/mod.rs) applies guards after provider-to-client format translation. SG-28 extends that format dispatch explicitly; a JSON object that happens to contain a `response` property is not protocol detection.

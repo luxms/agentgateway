@@ -25,7 +25,7 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | S2 | Small protocol/channel/release helpers | Shared bounded SSE scheduling/replay, Chat, Responses, Messages and GenerateContent identities, SSN/SIN/card/email/phone commitments, ordered pipelines and semantic-error reporting implemented; other protocol/helper integration remains open |
 | S3 | Explicit Buffered execution | Local and remote messages-scope guards implemented for Chat Completions, native Responses, native Messages and native GenerateContent and locally validated below; other representations remain open |
 | S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for Chat, native Responses, native Messages and native GenerateContent; Chat reasoning mutation, remote/custom and other protocol cells remain open |
-| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages Buffered and incremental](streaming-safeguards-messages.md) delivered (SG-32/33); [GenerateContent Buffered and incremental](streaming-safeguards-generate-content.md) delivered (SG-34/36); structured tools, Realtime and separate token-restoration integration remain open |
+| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages Buffered and incremental](streaming-safeguards-messages.md) delivered (SG-32/33); [GenerateContent Buffered and incremental](streaming-safeguards-generate-content.md) delivered (SG-34/36); Chat ToolInput Buffered/Enabled delivered (SG-37–39); native Responses Buffered function/custom input added in SG-40; incremental native tools, Realtime and separate token-restoration integration remain open |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
 Implement stages in small independently reviewable commits. A stage may be split further; tests and truthful capability declarations ship with the behavior they describe.
@@ -1133,3 +1133,40 @@ The initial full gate found one older admission assertion still rejecting mixed 
 Rust 1.100.0 selected explicitly; Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default members exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal skips can exceed ignored cases. Providers and browser configuration APIs are mocked. Actual Messages-provider-to-Chat conversion and H1/H2 delivery are exercised; other tool routes/live provider compatibility are not inferred. Component bounds are not total RSS or hard CPU limits. These are local results, not GitHub CI or deployment evidence.
 
 Other native tools, relevant request/ToolOutput paths, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy remain open. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
+
+
+## SG-40 — Buffered native Responses tool input
+
+Delivered in [3bfa5202](https://github.com/luxms/agentgateway/commit/3bfa5202f04884edecbf2712637e0c32f324ea0f) (runtime/tests) and [d3a1c86b](https://github.com/luxms/agentgateway/commit/d3a1c86bc4790adcac3cb0372183fcaf1e6ad753) (UI/schema). This N1 stage is an additional optional Buffered capability, not a claim that the upstream base previously promised decoded native ToolInput. The [native tool contract](streaming-safeguards-responses-tools.md) records exact fields, signature association, component limits and N2 requirements.
+
+Explicit YAML `streaming: Buffered` admits local Regex/built-in response guards with YAML `scope: [toolInput]` or `[messages, toolInput]` for native Responses function and custom calls. Function arguments expose independent decoded JSON string values; custom input remains one plain string. The shared `tool_arguments` extraction preserves Chat behavior, original keys, numeric lexemes, whitespace and untouched string tokens. The existing native lifecycle/copy ledger and complete ordered evaluator remain authoritative. Messages-only remote guards may coexist; remote ToolInput, hosted tools and incremental Responses tools are not admitted.
+
+Every changed added/delta/done/item/progress/terminal representation is sanitized through the existing copy manifest. Exact no-op wire, incomplete status, identity and metadata remain intact. Function sidecars share one preparation path for adapter serialization and final replay, preventing mutations from disappearing or later guards from seeing stale leaves. Decoded aggregate, encoded arguments, canonical staging, repeated replacement copies and escaped replay have separate checked component bounds; this is not a total-RSS guarantee.
+
+Separate signature carriers bind using actual terminal replay order. Empty reasoning may disappear, a reasoning carrier can expand into multiple Thinking/Redacted blocks, and duplicate call IDs require adjacency followed by FIFO association. Direct immutability remains separate from carrier assignment. Recognized nested carriers use existing decoders; carrier payloads and descriptors are bounded. A final protected call is immutable before any guard executes. Earlier reasoning layouts may evolve, but their carrier payload identity/order cannot conflict or disappear. The independent converter oracle verifies the final target rather than reproducing the new binding implementation.
+
+### Local validation — 2026-12-31
+
+- Final default-member Rust tests/benches/examples: **5,652 passed, 0 failed, 7 ignored**, 19 harnesses. **45 new tests/cases**, with one obsolete native-Responses rejection case removed: net **44** over SG-39.
+- Fifteen runtime functions, fifteen HTTP cases, twelve native ledger tests and three shared-decoder tests. A runtime matrix covers 90 detector/family/action/placement combinations. Exhaustive logical cuts apply to the escaped-email/Unicode/numeric fixture; other built-ins use three logical placements plus bytewise transport, not every combinatorial partition.
+- Warnings-denied Clippy, repository formatting/whitespace, schema generation, UI lint/typecheck/Biome, **53 UI unit tests, fourteen focused browser cases**, and production build passed. Final source/test/schema/UI hashes match the gate snapshot.
+
+Function results use independently authored structured complete-leaf oracles; custom input uses the native complete plaintext visitor. Tests check every replay copy, mixed scope order, immutable match/nonmatch behavior, terminal-only suffixes, strict JSON roots, exact large numeric tokens, repeated-copy budgets and message growth after function shrinkage. Messages-only Webhook-after-local-tool behavior is exercised here; reverse/cloud ordering remains earlier shared-path evidence. Native function/custom Mask/Reject H1/H2, function Audit/incomplete, pre-header deadlines/CEL and actual Chat-to-Responses conversion have HTTP evidence. Nested signature association uses actual Responses-to-Gemini request conversion, not a live cloud provider.
+
+The first full run had **5,651 passed and one failed**: the new converted HTTP fixture assumed a function at output index zero and a preserved Chat call ID. The existing converter emits an empty assistant message first and generates a native call ID. The corrected fixture verifies that message and the generated identity across every tool copy. No production behavior was relaxed. Formatting/import order and two Clippy test cleanups were applied before the final full run.
+
+```sh
+cargo run --locked --profile ci -p xtask -- schema
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+git diff --check
+# From ui/
+pnpm lint
+CI=1 pnpm test:e2e --grep 'buffered inspection|buffered Chat tool scope|Enabled Chat tool-only|Enabled Chat mixed scopes|global Enabled masks respect' --workers=2
+pnpm build
+```
+
+Rust 1.100.0 selected explicitly. Node 26.13.0/pnpm 12.18.0 differ from repository pins; no toolchain/lockfile change. Default members exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal skips can exceed ignored cases. HTTP providers and browser configuration APIs are mocked. Cancellation evidence covers awaiting terminal/EOF, not CPU preemption inside complete regex. Provider-captured tool content is not claimed sanitized. These are local results, not GitHub CI or deployment evidence.
+
+N2 incremental native tool scopes, other tool protocols/request/ToolOutput, hosted tools, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy remain open. Changed N2 calls require a terminal signature fence before release; callable input must not be modified provisionally and justified with a later error. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.

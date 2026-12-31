@@ -1,0 +1,63 @@
+# Buffered native Responses tool input
+
+> [!IMPORTANT]
+> N1 is implemented, independently source-reviewed and locally validated as SG-40. See the [execution evidence](streaming-safeguards-implementation.md#sg-40--buffered-native-responses-tool-input). This extends explicit Buffered inspection to native Responses function arguments and custom tool input; it does not enable incremental Responses ToolInput. Buffered remains a deliberate choice, with no automatic fallback. N2 and the broader tools, ToolOutput/request, Realtime, token-restoration and accuracy work remain open.
+
+## Admitted operation and semantic view
+
+The client operation is streamed Responses with `streaming: Buffered`. A response guard selecting `toolInput` must use local Regex rules, including built-ins, with the existing Mask, Reject or Audit action. Messages and ToolInput may share a guard or occur in separate configured guards. Existing messages-only remote guards may appear before or after them. Scoped remote ToolInput, hosted tool families, and ToolOutput are not promoted by this change.
+
+Function calls inspect decoded JSON **string values** in `arguments`. Any strict JSON root is accepted within the existing serde numeric/depth and aggregate limits. Keys, numbers, booleans, null and structural syntax are not detector input. A JSON-looking string leaf is not recursively parsed. Separate leaves and calls never form a synthetic detector string. This matches the new streamed Chat decoded-value contract; ordinary complete and request visitors still treat encoded function arguments as an opaque string.
+
+Custom calls inspect `input` as one plain string. JSON-looking custom input is not decoded into leaves. Function names, item IDs and call IDs are identity metadata, not inspection text. The existing native typed visitor order is preserved: one function-arguments callback expands to its decoded leaves at that position, while the original positional manifest advances exactly once. Custom input and messages remain in their native positions, including message signedness and annotation handling.
+
+`tool_arguments.rs` is the immediately shared decoded-argument implementation used by Chat and Responses. It preserves original numeric lexemes, object keys, whitespace and punctuation by replacing only changed string tokens at checked RawValue-derived source spans. Exact escaped replacement length is preflighted before allocation; the entire argument tree is not reserialized. Strict outer SSE JSON and inner function JSON reject duplicate decoded keys. The extraction does not change Chat's semantics or add a second JSON lexer.
+
+## Protocol identity and every-copy replay
+
+`responses_events.rs` remains the single lifecycle and copy classifier. Concrete tool identity is output index plus bound item identity; call ID alone is not unique identity. Name and call ID must be present and nonempty at the accepted terminal response when tool inspection is selected. Existing supplied identity consistency, status transitions, event-name/JSON-type agreement, sequence checks and terminal coverage remain in force.
+
+The ledger reconciles argument/input prefixes in added items, scalar delta/done events, item-done events, progress snapshots and completed/incomplete terminal snapshots. Deltas append; snapshots extend the observed prefix or equal a finalized value. Repeated full copies are not appended twice. Contradictory copies, reopened fields, omitted observed terminal fields, provider failure/error or truncated transport fail inspection.
+
+A valid incomplete terminal retains its status and reason. A truncated function argument that is not complete strict JSON cannot satisfy this decoded-value cell and fails before guard execution. Empty custom text is valid; an empty function argument string is not JSON. JSON `null`, numbers and empty arrays/objects are valid no-string controls.
+
+No-op replay returns original wire exactly. For a changed field, the existing copy manifest chooses its first eligible emission location; later append fragments become empty, and subsequent full done/item/progress/terminal copies all receive the sanitized complete string. Earlier empty placeholders remain as permitted by that manifest. Unrelated metadata, call identity, raw carrier payloads, event/control records and trailers remain unchanged. Replay checks aggregate replacement copies and escaped output before releasing bytes. Buffered collection continues through actual EOF, including trailer/error validation.
+
+## Signature association and immutable input
+
+Tool-enabled collection resolves signature metadata before the shared guard loop. Supported direct aliases, known `extra_content.google` aliases and existing converted ID encodings mark the concrete tool immutable. Known aliases in unsupported nested tool metadata are rejected explicitly. Function arguments and custom input are excluded from this metadata walk: user data named `signature` is still data.
+
+Converted Responses may carry a call's signature in a separate reasoning item's `encrypted_content`. The implementation reuses the existing `ToolCallSignatureCarrier` and `ReasoningCarrier` decoders. It binds using the terminal response's replay-visible item ordering and the repository's replay association: first an immediately following unsigned call with the same call ID, then remaining unsigned targets in FIFO order. Duplicate call IDs are therefore allowed when their concrete output identities are distinct.
+
+Adjacency uses replay-visible items, not raw output slots. The existing request conversion omits reasoning with no replay content; summary-only reasoning and decoded empty ReasoningCarrier lists do not form barriers. A reasoning content part containing an empty string still forms a barrier. Decoded thinking/redacted blocks are flattened individually: a Thinking signature containing a recognized call carrier contributes a carrier; other Thinking and RedactedThinking blocks contribute barriers. One raw reasoning item can therefore contribute several independently ordered entries. This distinction prevents a carrier from protecting an earlier duplicate-ID call while leaving its actual replay target mutable. Carrier payload identity and order remain consistent across snapshots; conflicting or disappearing carriers, malformed carriers and unassigned/excess carriers fail explicitly. Ordinary barrier layout may evolve, and terminal layout determines final association. Previously recorded direct tool immutability does not remove a target from carrier assignment: the replay parser initially treats that call as unsigned, so only prior carrier assignments consume targets. Empty signature strings produced by the existing writer are accepted and conservatively keep the association immutable.
+
+Direct and nested recognized carriers use the same bounded flattened association pass. Unknown opaque encryption is preserved without guessing a tool association. Message-only collection keeps its previous behavior. Signature contents are never detector text, rewritten or synthesized.
+
+Actual Mask on immutable input becomes the configured Reject at the same guard ordinal. A nonmatching immutable call does not prevent mutation of a separate mutable call. The entire Buffered response remains withheld until the guard sequence and replay succeed.
+
+## Shared evaluation, canonical state and budgets
+
+One existing ordered `apply_response_prompt_guard` loop evaluates messages, decoded function leaves and custom text. Later guards see prior mutations; original guard ordinals and first configured rejection precedence remain unchanged. The function sidecar preserves original typed argument strings and tracks only decoded mutations. Custom input remains a native mutable string.
+
+`prepare_mutation` is shared by adapter serialization and final replay. It verifies that typed function strings were not modified outside the decoded view, installs reconstructed sidecar strings at known keys, checks immutable changes and the restored metadata/structure manifest, and validates final canonical size. Thus a sidecar mutation cannot disappear when replay serializes the typed response. Each successful mutation is validated before its guard outcome is recorded.
+
+The messages webhook view remains messages-only. Its setter keeps existing count/role/single-part mutation constraints, stages all replacements before assignment, and counts the adapter's actual current message/custom/decoded-function view. It neither exposes tools as synthetic choices nor permits deleting or manufacturing them. Complete evaluation context comes from the validated original typed response. This stage makes no claim that provider-captured tool content logs contain sanitized arguments; guard outcomes and captured content have separate ownership.
+
+Bounds remain explicit logical components, not a total-RSS claim:
+
+- Existing Buffered raw wire, events, original native semantic text, canonical response and replay output limits remain.
+- A shared DecodeBudget spans all function calls; decoded nodes, keys, leaves and strings are bounded. Existing message/custom text contributes to aggregate text admission.
+- Sidecar original argument copies add a separately bounded aggregate owner. Original/current decoded strings and token descriptors use the shared Chat limits.
+- Mutation preparation checks aggregate current decoded keys plus text, and aggregate encoded function arguments. Per-call reconstruction preflights exact output before allocation.
+- Tool-enabled typed canonical staging permits checked `2B` because stale original function arguments can coexist with messages that grew after tool shrinkage. After sidecar substitution, canonical output must fit `B`. Messages-only staging is unchanged.
+- Repeated snapshot replacements are aggregate-bounded before cloning, and escaped replay still must fit its existing output limit. Carrier strings share the existing metadata-byte bound. Per-reasoning replay descriptors have an aggregate count limit, checked together with replacement metadata charges before installation; the final flattened pass adds at most the already-bounded item count.
+
+The caller retains the upstream owner/logger through true EOF, guard evaluation and replay. Existing absolute Buffered deadline, cancellation, remote failure classification and pre-header rejection behavior remain. Synchronous bounded parsing/reconstruction is not claimed to have a hard wall-clock bound.
+
+## Acceptance gates and remaining incremental work
+
+Required execution gates include all five built-ins/actions and custom regex; authored decoded-leaf and custom-plaintext ordered oracles; mixed scopes and messages-only remote ordering; every released copy rather than only terminal output; fragmented escapes and transport partitions; interleaved visitor positions; numeric/no-op preservation; final-only suffixes and incomplete terminals; identity/schema/size failures; signature carriers before/after calls, duplicate IDs, replay-invisible reasoning, and immutable nonmatch controls. Deadline, cancellation, error/trailer and no-false-outcome cases must exercise the actual Buffered runtime. Exact results belong in the implementation evidence after execution.
+
+N2 must reuse this ledger and decoded-argument module in the existing committed inspector. It needs complete per-call jobs, scope-filtered stages retaining original guard indices, atomic event overlays/dependencies, late-immutable precedence and bounded original/transformed tool histories for later snapshots. Item/argument completion does not prove final unsignedness: later direct or nested carriers can still target that call. A changed tool call must therefore retain a terminal-association fence; emitting a late error after releasing modified callable input is insufficient. Preserve its earliest semantic Mask guard so final immutability can produce the correctly ordered Reject before any changed copy releases. Unchanged calls and Reject/Audit inspections may progress after item closure, while earlier unresolved ordered dependencies still hold later wire. The repository Responses writer currently closes translated items at reply end. These are N2 requirements, not implemented incremental ToolInput guarantees.
+
+Hosted MCP/computer/shell/search/code and other tool families require their own concrete input/output field and copy contracts. They are not admitted by guessing that any field named `arguments` is equivalent. Other client tool protocols, request and ToolOutput coverage, Realtime, reversible token restoration and recognizer accuracy remain part of the original objective.
