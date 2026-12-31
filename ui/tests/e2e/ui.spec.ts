@@ -2993,8 +2993,12 @@ for (const scope of [['toolInput'], ['messages', 'toolInput']]) {
 		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
-		await expect(page.getByText(/uses a scope unsupported by Enabled inspection/)).toBeVisible();
-		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+		if (scope.length === 1) {
+			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+		} else {
+			await expect(page.getByText(/uses a scope unsupported by Enabled inspection/)).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+		}
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Buffered', exact: true }).click();
 		await expect(
@@ -3362,3 +3366,43 @@ test('buffered remote inspection rejects request-only Azure detector', async ({ 
 	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
+
+for (const action of ['mask', 'reject', 'audit']) {
+	test(`Enabled Chat tool-only built-ins preserve scope and action (${action})`, async ({
+		page
+	}) => {
+		const config = emptyConfig();
+		const original = {
+			response: [
+				{
+					scope: ['toolInput'],
+					regex: {
+						action,
+						rules: [
+							{ builtin: 'email' },
+							{ builtin: 'phoneNumber' },
+							{ builtin: 'creditCard' },
+							{ builtin: 'ssn' },
+							{ builtin: 'caSin' }
+						]
+					}
+				}
+			]
+		};
+		(config.llm as Record<string, unknown>).policies = { guardrails: original };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		await expect(
+			page.getByText(/Chat ToolInput-only built-in guards inspect decoded string values/)
+		).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { ...original, streaming: 'Enabled' }
+		});
+	});
+}
