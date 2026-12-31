@@ -1093,4 +1093,43 @@ pnpm build
 
 Rust 1.100.0 selected explicitly; Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default members exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal skips can exceed ignored cases. HTTP providers and browser configuration APIs are mocked. Native Chat and actual Messages-provider-to-Chat conversion are exercised; other provider tool routes and live cloud compatibility are not inferred. These are local results, not GitHub CI or deployment evidence.
 
-Required next work remains T2b mixed-scope composition on this engine, other native tools, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
+At the SG-38 checkpoint, remaining work included T2b mixed-scope composition, other native tools, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy. SG-39 below delivers T2b; the broader work remains open. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
+
+## SG-39 — Combined Chat message and tool guard scopes
+
+Delivered in [8be402d5](https://github.com/luxms/agentgateway/commit/8be402d5f57ba533b8a4bba98a2160a35f99616f) (runtime/tests) and [2dd7d9fd](https://github.com/luxms/agentgateway/commit/2dd7d9fd484da6a10d00da8a2620ef7e94581697) (UI/schema). This T2b stage extends SG-38's previously admitted ToolInput-only cell; it is not an upstream-base vulnerability claim. The [scoped tool contract](streaming-safeguards-chat-tools.md#t2b-mixed-messages-and-toolinput-scopes) defines the capability and remaining protocol work.
+
+Explicit YAML `streaming: Enabled` now admits local built-in Chat response guards selecting `scope: [messages]`, `[toolInput]`, or `[messages, toolInput]` in one effective list. A scoped route requires at least one ToolInput attachment; messages-only routes retain their existing specialization. All five reviewed detectors, Mask/Reject/Audit, duplicate raw rules and original configured guard ordinals remain meaningful. Duplicate scope entries are membership, not duplicate executions. Custom regex and remote ToolInput retain their previous boundaries; Buffered stays explicit without fallback.
+
+Two bounded cached stage selections feed the existing pipeline and one central outcome ledger. No second evaluator or transport scheduler is introduced. Scope membership participates in capability equality, so a plan for different scopes cannot authorize runtime execution. Missing category stages pass that category unchanged without inventing an Allow. Reasoning admission depends on message-scoped Mask, not a ToolInput Mask elsewhere in the list; existing unsupported reasoning/signature shapes remain rejected.
+
+Rejection can prune every stage in one category while an earlier guard in another category is unresolved. The shared pipeline now has an explicit discard-only empty state after cutoff: bounded UTF-8 input advances checked original offsets without source/output/effect allocation. Initial empty lists remain invalid. Pending Card/Phone work and owner records retire through existing cleanup. Configured priority remains response-wide, including a later signed tool promoting an earlier Mask to Reject.
+
+Message and tool dependencies share each original event. Closed-choice message channels finish cooperatively before tool leaf work; no hidden second scheduler is added. Coalescing tool arguments before message projection can temporarily retain the original message beside final tool values. Only events with pending message fields receive checked 2B intermediate canonical staging; tool-only events and final projected events retain B, aggregate retained JSON and prepared-wire bounds are unchanged. This avoids rejecting a response whose two final projections fit. Descriptor caches are charged by checked descriptor/scope sizes plus bounded Arc headers, separately from full scanner stages; the prior all-five-rule tool-only B1024 configuration remains accepted.
+
+### Local validation — 2026-12-31
+
+- Final default-member Rust tests/benches/examples: **5,608 passed, 0 failed, 7 ignored**, 19 harnesses; **27 added tests/cases** relative to SG-38.
+- Twelve new runtime functions, one actual pending-work body function, eight HTTP cases, and six direct cutoff tests. Existing policy/planner controls now distinguish supported mixed built-ins from unsupported custom/remote scopes.
+- Authored complete-response oracles plus actual Buffered comparisons cover order and mutation visibility. Whole/bytewise transport, sparse interleaved choices, multiple calls sharing an event, opposite finish order, signed later-tool precedence, out-of-scope controls, reasoning and cancellation are exercised.
+- The combined-overlay case explicitly measures original events below B, stale intermediate above B and final combined projection below B. The finish-order fixture proves success/partition equivalence, not a separately executed old-scheduler failure. Actual Card/Phone pending-work tests cover cancellation/resumption, workspace accounting and configured winner selection; private pipeline tests separately exercise pruning an executing scanner. The serial HTTP scheduler does not claim that cross-event cutoff interrupts a currently executing scanner.
+- Warnings-denied Clippy, formatting/whitespace checks, schema generation, UI lint/typecheck/Biome, **53 UI unit tests, fourteen focused browser cases**, and production build passed. Final source/test/schema/UI hashes match the gate snapshot.
+
+```sh
+cargo check --locked --profile ci -p agentgateway --lib
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo run --locked --profile ci -p xtask -- schema
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+git diff --check
+# From ui/
+pnpm lint
+CI=1 pnpm test:e2e --grep 'buffered inspection|buffered Chat tool scope|Enabled Chat tool-only|Enabled Chat mixed scopes|global Enabled masks respect' --workers=2
+pnpm build
+```
+
+The initial full gate found one older admission assertion still rejecting mixed message/tool built-ins. It now verifies the scoped capability while retaining custom/empty/unsupported-scope rejection controls; the full gate was rerun.
+
+Rust 1.100.0 selected explicitly; Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default members exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal skips can exceed ignored cases. Providers and browser configuration APIs are mocked. Actual Messages-provider-to-Chat conversion and H1/H2 delivery are exercised; other tool routes/live provider compatibility are not inferred. Component bounds are not total RSS or hard CPU limits. These are local results, not GitHub CI or deployment evidence.
+
+Other native tools, relevant request/ToolOutput paths, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy remain open. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
