@@ -100,7 +100,9 @@ Realtime has its own response-ID lifecycle. RT1 keeps a block in force through t
 
 The base revision for this work has no email-tokenization implementation. This branch does not import or rewrite that feature as an incidental dependency. Its source and successful marker-boundary behavior remain preserved on their owning feature branch. Resolve helper adoption in a separate integration checkout and branch; do not import the whole feature into this main-targeted change or update a branch backing an existing upstream PR as a side effect.
 
-During helper integration, retain the feature's established relative ordering:
+The [isolated compatibility branch](https://github.com/luxms/agentgateway/blob/4114d196/architecture/streaming-safeguards-token-integration.md) now verifies shared replay-helper adoption and combined Enabled/Buffered behavior, with final local Rust/UI gates passed. It is published separately; this branch still does not contain tokenization. Inherited restoration limitations are documented there.
+
+The integration retains the feature's established relative ordering:
 
 `request guards → tokenization → provider → response guards → restoration → client`
 
