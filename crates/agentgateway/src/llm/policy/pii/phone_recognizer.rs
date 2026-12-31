@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::ops::Range;
 
 use once_cell::sync::Lazy;
 use phonenumber::{country, parse};
@@ -28,6 +30,12 @@ impl PhoneRecognizer {
 	/// establish that its greedy endpoint is final. This is the same whole-run DP
 	/// and regional selection used by complete-response recognition.
 	pub(super) fn evaluate_candidate(&self, run: regex::Match<'_>) -> Vec<RecognizerResult> {
+		let mut evaluation = PhoneCandidateEvaluation::new(Cow::Borrowed(run.as_str()), run.start());
+		while !evaluation.resume_row(self) {}
+		evaluation.finish().expect("all candidate rows evaluated")
+	}
+
+	fn best_match(&self, span: &str, start: usize) -> Option<RecognizerResult> {
 		// Map region strings once.
 		fn to_country(code: &str) -> Option<country::Id> {
 			match code {
@@ -42,49 +50,45 @@ impl PhoneRecognizer {
 			}
 		}
 
-		let best_match = |span: &str, start: usize| -> Option<RecognizerResult> {
-			let candidate = span.trim_end_matches(|c: char| !c.is_ascii_digit());
-			let mut best: Option<RecognizerResult> = None;
+		let candidate = span.trim_end_matches(|c: char| !c.is_ascii_digit());
+		let mut best: Option<RecognizerResult> = None;
 
-			for &region in &self.regions {
-				let Some(country) = to_country(region) else {
+		for &region in &self.regions {
+			let Some(country) = to_country(region) else {
+				continue;
+			};
+			if let Ok(num) = parse(Some(country), candidate) {
+				if !num.is_valid() {
 					continue;
-				};
-				if let Ok(num) = parse(Some(country), candidate) {
-					if !num.is_valid() {
-						continue;
-					}
-
-					// prefer longer matches
-					let digit_count = candidate.chars().filter(|c| c.is_ascii_digit()).count();
-					let score = 0.6_f32 + (digit_count.min(15) as f32) / 100.0;
-
-					let res = RecognizerResult {
-						entity_type: "PHONE_NUMBER".to_string(),
-						matched: candidate.to_string(),
-						start,
-						end: start + candidate.len(),
-						score,
-					};
-
-					best = match best {
-						Some(prev) => {
-							let prev_digits = prev.matched.chars().filter(|c| c.is_ascii_digit()).count();
-							if digit_count > prev_digits || (digit_count == prev_digits && score > prev.score) {
-								Some(res)
-							} else {
-								Some(prev)
-							}
-						},
-						None => Some(res),
-					};
 				}
+
+				// prefer longer matches
+				let digit_count = candidate.chars().filter(|c| c.is_ascii_digit()).count();
+				let score = 0.6_f32 + (digit_count.min(15) as f32) / 100.0;
+
+				let res = RecognizerResult {
+					entity_type: "PHONE_NUMBER".to_string(),
+					matched: candidate.to_string(),
+					start,
+					end: start + candidate.len(),
+					score,
+				};
+
+				best = match best {
+					Some(prev) => {
+						let prev_digits = prev.matched.chars().filter(|c| c.is_ascii_digit()).count();
+						if digit_count > prev_digits || (digit_count == prev_digits && score > prev.score) {
+							Some(res)
+						} else {
+							Some(prev)
+						}
+					},
+					None => Some(res),
+				};
 			}
+		}
 
-			best
-		};
-
-		split_numbers(run, best_match)
+		best
 	}
 }
 
@@ -106,22 +110,51 @@ impl Recognizer for PhoneRecognizer {
 	}
 }
 
-fn split_numbers(
-	run: regex::Match,
-	parse_span: impl Fn(&str, usize) -> Option<RecognizerResult>,
-) -> Vec<RecognizerResult> {
-	static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S+").unwrap());
-	const MAX_NUMBER_LEN: usize = 32;
-	const MAX_NUMBER_WORDS: usize = 6;
+/// Shared whole-candidate DP. One resume evaluates one original reverse word row;
+/// no candidate result is available until every row has been evaluated.
+pub(super) struct PhoneCandidateEvaluation<'a> {
+	candidate: Cow<'a, str>,
+	source_base: usize,
+	words: Vec<Range<usize>>,
+	score_from: Vec<(usize, Reverse<usize>)>,
+	first_number_from: Vec<Option<(usize, RecognizerResult)>>,
+	remaining_rows: usize,
+}
 
-	let words: Vec<_> = WORD_RE.find_iter(run.as_str()).collect();
-	// maximize digits covered, prefer fewer matches (implying each match is longer)
-	let mut score_from = vec![(0, Reverse(0)); words.len() + 1];
-	let mut first_number_from: Vec<Option<(usize, RecognizerResult)>> = vec![None; words.len() + 1];
-	for first in (0..words.len()).rev() {
-		score_from[first] = score_from[first + 1];
-		for last in first..words.len().min(first + MAX_NUMBER_WORDS) {
-			let span = &run.as_str()[words[first].start()..words[last].end()];
+impl<'a> PhoneCandidateEvaluation<'a> {
+	pub(super) fn new(candidate: Cow<'a, str>, source_base: usize) -> Self {
+		static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S+").unwrap());
+		let words: Vec<_> = WORD_RE
+			.find_iter(&candidate)
+			.map(|word| word.range())
+			.collect();
+		let remaining_rows = words.len();
+		Self {
+			candidate,
+			source_base,
+			score_from: vec![(0, Reverse(0)); remaining_rows + 1],
+			first_number_from: vec![None; remaining_rows + 1],
+			words,
+			remaining_rows,
+		}
+	}
+
+	pub(super) fn is_complete(&self) -> bool {
+		self.remaining_rows == 0
+	}
+
+	/// At most six proposed spans, each using the unchanged regional parser loop.
+	/// One parser invocation (including cold metadata initialization) is not preempted.
+	pub(super) fn resume_row(&mut self, recognizer: &PhoneRecognizer) -> bool {
+		const MAX_NUMBER_LEN: usize = 32;
+		const MAX_NUMBER_WORDS: usize = 6;
+		let Some(first) = self.remaining_rows.checked_sub(1) else {
+			return true;
+		};
+		// Maximize digits covered, prefer fewer matches (implying longer matches).
+		self.score_from[first] = self.score_from[first + 1];
+		for last in first..self.words.len().min(first + MAX_NUMBER_WORDS) {
+			let span = &self.candidate.as_ref()[self.words[first].start..self.words[last].end];
 			if span.len() > MAX_NUMBER_LEN {
 				break;
 			}
@@ -133,35 +166,43 @@ fn split_numbers(
 			if span_digits < 7 {
 				continue;
 			}
-			let Some(number) = parse_span(span, run.start() + words[first].start()) else {
+			let Some(number) = recognizer.best_match(span, self.source_base + self.words[first].start)
+			else {
 				continue;
 			};
-			let (rest_digits, Reverse(rest_count)) = score_from[last + 1];
+			let (rest_digits, Reverse(rest_count)) = self.score_from[last + 1];
 			let digits = number
 				.matched
 				.chars()
 				.filter(|c| c.is_ascii_digit())
 				.count();
 			let score = (rest_digits + digits, Reverse(rest_count + 1));
-			if score > score_from[first] {
-				score_from[first] = score;
-				first_number_from[first] = Some((last + 1, number));
+			if score > self.score_from[first] {
+				self.score_from[first] = score;
+				self.first_number_from[first] = Some((last + 1, number));
 			}
 		}
+		self.remaining_rows = first;
+		self.is_complete()
 	}
 
-	let mut numbers = Vec::new();
-	let mut i = 0;
-	while i < words.len() {
-		match first_number_from[i].take() {
-			Some((next, number)) => {
-				numbers.push(number);
-				i = next;
-			},
-			None => i += 1,
+	pub(super) fn finish(mut self) -> Option<Vec<RecognizerResult>> {
+		if !self.is_complete() {
+			return None;
 		}
+		let mut numbers = Vec::new();
+		let mut i = 0;
+		while i < self.words.len() {
+			match self.first_number_from[i].take() {
+				Some((next, number)) => {
+					numbers.push(number);
+					i = next;
+				},
+				None => i += 1,
+			}
+		}
+		Some(numbers)
 	}
-	numbers
 }
 
 #[cfg(test)]
@@ -169,3 +210,6 @@ mod cost_tests;
 
 #[cfg(test)]
 mod oracle_tests;
+
+#[cfg(test)]
+mod resume_tests;

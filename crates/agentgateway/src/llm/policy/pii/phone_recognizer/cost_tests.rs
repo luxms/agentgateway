@@ -71,5 +71,33 @@ fn phone_candidate_evaluation_cost_probe() {
 			p95.as_micros(),
 			samples.last().unwrap().as_micros(),
 		);
+
+		// Record every actual row invocation, not whole-candidate time divided by rows.
+		// These samples follow all whole-candidate samples, so metadata is already warm.
+		let mut rows = Vec::new();
+		for _ in 0..SAMPLES {
+			let mut evaluation = PhoneCandidateEvaluation::new(Cow::Borrowed(run.as_str()), run.start());
+			while !evaluation.is_complete() {
+				let started = Instant::now();
+				black_box(evaluation.resume_row(black_box(&recognizer)));
+				rows.push(started.elapsed());
+			}
+			assert_eq!(evaluation.finish().unwrap().len(), expected_results);
+		}
+		assert_eq!(
+			rows.len(),
+			SAMPLES * run.as_str().split_whitespace().count()
+		);
+		rows.sort_unstable();
+		let row_p50 = rows[(rows.len() * 50).div_ceil(100) - 1];
+		let row_p95 = rows[(rows.len() * 95).div_ceil(100) - 1];
+		println!(
+			"{name}: row_candidates={} measured_row_calls={} warm_row_p50_us={} warm_row_p95_us={} warm_row_max_us={} (excludes candidate setup and final reconstruction; no cold-row bound)",
+			SAMPLES,
+			rows.len(),
+			row_p50.as_micros(),
+			row_p95.as_micros(),
+			rows.last().unwrap().as_micros(),
+		);
 	}
 }
