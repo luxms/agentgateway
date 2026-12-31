@@ -496,3 +496,18 @@ pnpm build
 ```
 
 Final Rust result: **5,434 passed, 0 failed, 7 ignored** across 19 harnesses; UI unit/browser results: **53 / 2 passed**. Full results cover the final source snapshot. No upstream publication, release merge or deployment is part of this gate.
+
+## SG-34 native GenerateContent Buffered gate
+
+Follow the [GenerateContent contract](streaming-safeguards-generate-content.md). This is G1: explicit YAML `streaming: Buffered`, not incremental Gemini admission. The [implementation evidence](streaming-safeguards-implementation.md) records executed results separately.
+
+- Author assembled visible/thought runs independently of the collector; compare all five built-in detectors and Mask/Reject/Audit with the complete evaluator at every semantic split and representative exhaustive UTF-8 transport partitions. Preserve configured order and changed-text visibility.
+- Treat candidate indices as identity, including omitted/null proto-default zero, sparse/interleaved/reordered candidates and duplicate resolved indices. Preserve raw part positions and metadata; adjacent same-kind fragments concatenate without an invented separator.
+- A signature must not become a detector delimiter. Test signed/unsigned fragments, empty signed fragments with omitted or opposite thought flags, late candidate attribution, exact unchanged signed wire and immutable Mask rejection. Reject known unsupported attribution aliases rather than accepting an immutability bypass.
+- Preserve admitted opaque tool/media parts as non-inspected boundaries. Reject ambiguous unions, transcript-bearing media and resumable continuation protocols until their dedicated semantics exist. Do not claim generic recursive masking.
+- Validate actual EOF, post-finish content/usage, cumulative counters, role/response binding, prompt blocks and limit/safety outcomes. Missing finish evidence, malformed/duplicate JSON, invalid aliases/types, usage overflow and source-tail failures must never become Allow.
+- Constrain webhook choice changes to one original mutable visible run per changed candidate. Verify no-op multipart mapping, atomic mutation rejection, real sequential remote choices, escaped canonical/replay bounds and exact no-op envelopes.
+- Use native Gemini/Vertex mock-provider HTTP tests for URI/model/query and CEL context, delayed headers, configured rejection status, SSE and no-alt JSON-array responses, missing-timeout rejection before provider contact, and the unchanged absolute deadline. These are local protocol tests, not authenticated live-cloud evidence.
+- Preserve all earlier protocol, unguarded and nonstreaming controls in the full default-member gate. G2 must separately prove early release, bounded lifetime retention and native error delivery; this G1 checklist makes none of those incremental claims.
+
+SG-34 executed result: **5,463 passed, 0 failed, 7 ignored** in the full default-member command recorded above; Clippy/formatting passed. UI lint and **53 unit tests**, the Buffered admission browser case and production build passed. The 13 runtime functions and 14 HTTP cases run against the final source snapshot; prior protocol regressions remain included. These results establish G1 only.
