@@ -4,7 +4,7 @@ use crate::llm::policy::{Builtin, Policy, RegexResult, RegexRules};
 use crate::telemetry::metrics::GuardrailPhase;
 
 fn state() -> FiniteCommitState {
-	FiniteCommitState::new(StreamingBuiltin::CreditCard)
+	FiniteCommitState::new(FiniteBuiltin::CreditCard)
 }
 fn complete_mask(text: &str) -> String {
 	let rules: RegexRules = serde_json::from_value(
@@ -296,7 +296,7 @@ fn card_candidates_advance_progressively_and_resource_exhaustion_never_advances_
 	assert_eq!(state.committed(), text.len() as u64);
 	assert!(pii::CC.recognize(&text).is_empty());
 	for mask in [false, true] {
-		let mut constrained = FiniteCommitState::new(StreamingBuiltin::CreditCard);
+		let mut constrained = FiniteCommitState::new(FiniteBuiltin::CreditCard);
 		let error = if mask {
 			constrained
 				.append_mask("4111111111111111", 8, 128)

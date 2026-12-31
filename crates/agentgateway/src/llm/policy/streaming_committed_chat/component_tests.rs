@@ -73,3 +73,101 @@ fn adjacent_components_remain_distinct_while_strict_overlaps_share_one_marker() 
 		assert_eq!(channel.edits.len(), count_expected);
 	}
 }
+
+#[test]
+fn finished_email_choice_retires_released_open_component_without_another_text_field() {
+	let mut inspection =
+		CommittedChatInspection::new(4096, StreamingBuiltin::Email, VerifiedAction::Mask);
+	let first =
+		serde_json::to_vec(&serde_json::json!({"choices":[{"index":0,"delta":{"content":"a@b.c"}}]}))
+			.unwrap();
+	let first_wire = format!("data: {}\n\n", std::str::from_utf8(&first).unwrap()).into_bytes();
+	inspection
+		.on_unit(
+			Some(SseFrame::Event(Bytes::from(first))),
+			first_wire.len() as u64,
+			true,
+			false,
+		)
+		.unwrap();
+	while inspection.has_active() {
+		assert!(!inspection.advance().unwrap());
+	}
+	let released = inspection.prepare_ready(0, &first_wire).unwrap().unwrap();
+	assert!(released.masked);
+	assert_eq!(released.through_wire, first_wire.len() as u64);
+	assert_eq!(
+		inspection.edits, 1,
+		"release through the current end must retain an open email"
+	);
+	let channel = &inspection.channels[&(0, "content")];
+	assert_eq!(channel.released, 5);
+	assert_eq!(channel.text.open_component_start(), Some(0));
+	let finish = serde_json::to_vec(
+		&serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+	)
+	.unwrap();
+	let finish_wire = format!("data: {}\n\n", std::str::from_utf8(&finish).unwrap()).into_bytes();
+	inspection
+		.on_unit(
+			Some(SseFrame::Event(Bytes::from(finish))),
+			(first_wire.len() + finish_wire.len()) as u64,
+			true,
+			false,
+		)
+		.unwrap();
+	while inspection.has_active() {
+		assert!(!inspection.advance().unwrap());
+	}
+	inspection
+		.prepare_ready(first_wire.len() as u64, &finish_wire)
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		inspection.edits, 0,
+		"finish-only event must release the old slot"
+	);
+	let channel = &inspection.channels[&(0, "content")];
+	assert_eq!(channel.text.open_component_start(), None);
+	assert!(channel.edits.is_empty());
+}
+
+#[test]
+fn email_extension_at_full_slot_capacity_preserves_identity_then_reuses_closed_slot() {
+	let mut channel = Channel::new(StreamingBuiltin::Email);
+	let mut count = 0;
+	let updates = channel.text.append_mask("a@b.c", 32, 1).unwrap();
+	channel.insert_edits(updates, &mut count, 1, true).unwrap();
+	channel.released = 5;
+	channel.retire_released(&mut count);
+	assert_eq!(count, 1, "current end is still open after wire release");
+	let updates = channel.text.append_mask("om", 32, 1).unwrap();
+	channel.insert_edits(updates, &mut count, 1, true).unwrap();
+	assert_eq!(count, 1);
+	assert_eq!(channel.edits[0], 0..7);
+	let extension = project_field("om", &(5..7), &channel.edits, &mut 0, "<EMAIL_ADDRESS>", 64)
+		.unwrap()
+		.unwrap();
+	assert!(extension.is_empty());
+	channel.released = 7;
+	let updates = channel.text.append_mask("+d@e.f", 32, 1).unwrap();
+	channel.insert_edits(updates, &mut count, 1, true).unwrap();
+	assert_eq!(count, 1);
+	assert_eq!(channel.edits[0], 7..13);
+	let next = project_field(
+		"+d@e.f",
+		&(7..13),
+		&channel.edits,
+		&mut 0,
+		"<EMAIL_ADDRESS>",
+		64,
+	)
+	.unwrap()
+	.unwrap();
+	assert_eq!(next, "<EMAIL_ADDRESS>");
+	channel.released = 13;
+	let updates = channel.text.finish_mask(32, 1).unwrap();
+	channel.insert_edits(updates, &mut count, 1, true).unwrap();
+	assert_eq!(count, 0);
+	assert!(channel.edits.is_empty());
+}

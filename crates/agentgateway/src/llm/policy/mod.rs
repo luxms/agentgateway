@@ -90,14 +90,16 @@ mod chat_events;
 mod google_model_armor;
 mod moderation;
 mod pii;
+mod streaming_channel;
 mod streaming_chat;
 mod streaming_committed_chat;
+mod streaming_email;
 mod streaming_finite;
 pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_replay;
+pub(crate) use streaming_channel::StreamingBuiltin;
 pub(crate) use streaming_committed_chat::VerifiedAction;
-pub(crate) use streaming_finite::StreamingBuiltin;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -377,7 +379,7 @@ impl PromptGuard {
 					})
 				) {
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN or credit-card Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN, credit-card or email Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -427,7 +429,7 @@ impl PromptGuardStreamingMode {
 	}
 }
 
-/// An admitted finite built-in capability. Construction stays inside policy validation.
+/// An admitted reviewed built-in capability. Construction stays inside policy validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedBuiltinGuard {
 	pub(crate) detector: StreamingBuiltin,
@@ -440,7 +442,7 @@ pub enum StreamingResponseGuardPlan {
 	#[default]
 	Disabled,
 	Windowed,
-	/// One reviewed finite built-in rule using committed text frontiers and source edits.
+	/// One reviewed built-in rule using committed text frontiers and source edits.
 	VerifiedChatBuiltin(VerifiedBuiltinGuard),
 	Buffered {
 		deadline: tokio::time::Instant,
@@ -3001,6 +3003,7 @@ impl ResponseGuard {
 			Builtin::Ssn => StreamingBuiltin::Ssn,
 			Builtin::CaSin => StreamingBuiltin::CaSin,
 			Builtin::CreditCard => StreamingBuiltin::CreditCard,
+			Builtin::Email => StreamingBuiltin::Email,
 			_ => return None,
 		};
 		let action = match action {

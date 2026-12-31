@@ -30,7 +30,7 @@ fn incremental_verdict_and_commitment_match_complete_ssn_recognizer() {
 				let matches = pii::SSN.recognize(&full);
 				let first = matches.iter().map(|found| found.start as u64).min();
 				for cut in cuts(number) {
-					let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+					let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 					let chunks = [left, &number[..cut], &number[cut..], right];
 					let mut blocked = false;
 					for chunk in chunks {
@@ -75,7 +75,7 @@ fn incremental_verdict_and_commitment_match_complete_ssn_recognizer() {
 #[test]
 fn end_of_available_chunk_is_not_a_semantic_right_boundary() {
 	for number in FORMS {
-		let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+		let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 		assert!(
 			!state.append(number).unwrap(),
 			"a match at temporary chunk end remains provisional"
@@ -86,7 +86,7 @@ fn end_of_available_chunk_is_not_a_semantic_right_boundary() {
 			"true semantic end settles the existing full-text match"
 		);
 		for continuation in ["0", "x", "_", "\u{301}", "\u{200d}"] {
-			let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+			let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 			assert!(!state.append(number).unwrap());
 			assert!(!state.append(continuation).unwrap());
 			assert!(
@@ -106,7 +106,7 @@ fn actual_left_context_survives_compaction_at_every_scalar_boundary() {
 			let prefix = format!("{}{}", "z ".repeat(offset), context);
 			let full = format!("{prefix}123-45-6789 ");
 			let expected = !pii::SSN.recognize(&full).is_empty();
-			let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+			let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 			// One-scalar feeds repeatedly compact across non-ASCII predecessor positions.
 			for scalar in prefix.chars() {
 				assert!(!state.append(scalar.encode_utf8(&mut [0; 4])).unwrap());
@@ -128,7 +128,7 @@ fn actual_left_context_survives_compaction_at_every_scalar_boundary() {
 
 #[test]
 fn long_safe_input_advances_frontier_with_constant_candidate_storage() {
-	let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	let piece = "plain text 世界 😀 ".repeat(1000);
 	for _ in 0..32 {
 		assert!(!state.append(&piece).unwrap());
@@ -179,7 +179,7 @@ fn apply_source_edits(text: &str, edits: &[std::ops::Range<u64>]) -> String {
 
 #[test]
 fn mask_frontier_retains_a_finalized_span_crossing_the_conservative_cut() {
-	let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	assert!(state.append_mask("123-45-6789 ", 64, 8).unwrap().is_empty());
 	assert_eq!(
 		state.committed(),
@@ -191,7 +191,7 @@ fn mask_frontier_retains_a_finalized_span_crossing_the_conservative_cut() {
 	assert_eq!(edits[0], 0..11);
 	assert!(state.committed() >= 11);
 	assert!(state.finish_mask(64, 8).unwrap().is_empty());
-	let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	assert!(state.append_mask("123-45-6789 ", 64, 8).unwrap().is_empty());
 	let edits = state.finish_mask(64, 8).unwrap();
 	assert_eq!(edits.len(), 1);
@@ -206,7 +206,7 @@ fn mask_frontier_edits_match_complete_rule_at_every_delta_cut_and_unicode_bounda
 				let full = format!("{left}{number}{right}");
 				let expected = complete_mask(&full);
 				for cut in cuts(number) {
-					let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+					let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 					let mut edits = Vec::new();
 					for chunk in [left, &number[..cut], &number[cut..], right] {
 						let fresh = state.append_mask(chunk, 128, 16).unwrap();
@@ -229,7 +229,7 @@ fn mask_frontier_edits_match_complete_rule_at_every_delta_cut_and_unicode_bounda
 #[test]
 fn mask_frontier_retires_original_offsets_after_many_completed_edits() {
 	let chunk = "前 123-45-6789 後 ";
-	let mut state = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut state = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	let mut edits = Vec::new();
 	let mut original = String::new();
 	for _ in 0..200 {
@@ -260,14 +260,14 @@ fn mask_candidate_quota_counts_raw_pattern_hits_before_coalescing() {
 		"SSN3 and SSN5 both recognize this exact span"
 	);
 	assert!(hits.iter().all(|hit| hit.start == 0 && hit.end == 11));
-	let mut exact = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut exact = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	assert_eq!(
 		exact.append_mask(text, 128, hits.len()).unwrap(),
 		vec![0..11]
 	);
 	assert!(exact.finish_mask(128, hits.len()).unwrap().is_empty());
 	assert_eq!(exact.committed(), text.len() as u64);
-	let mut short = FiniteCommitState::new(StreamingBuiltin::Ssn);
+	let mut short = FiniteCommitState::new(FiniteBuiltin::Ssn);
 	let error = short.append_mask(text, 128, hits.len() - 1).unwrap_err();
 	assert!(
 		error

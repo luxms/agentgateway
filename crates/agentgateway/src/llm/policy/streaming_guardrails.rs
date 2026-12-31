@@ -1,7 +1,7 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
 //! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
-//! and the explicitly selected single SSN/SIN Reject/Mask Chat capabilities.
+//! and the explicitly selected single built-in Reject/Mask Chat capabilities.
 //!
 //! Legacy **windowed guardrail evaluation**:
 //!
@@ -1199,6 +1199,9 @@ mod sin_tests;
 
 #[cfg(test)]
 mod card_tests;
+
+#[cfg(test)]
+mod email_tests;
 
 #[cfg(test)]
 mod mask_tests;

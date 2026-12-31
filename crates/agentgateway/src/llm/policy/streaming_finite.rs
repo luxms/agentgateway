@@ -7,21 +7,13 @@ use super::pii;
 pub(super) const SEMANTIC_QUANTUM: usize = 4096;
 /// The closed set whose raw match width, scanner and boundary behavior have been reviewed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StreamingBuiltin {
+pub(crate) enum FiniteBuiltin {
 	Ssn,
 	CaSin,
 	CreditCard,
 }
 
-impl StreamingBuiltin {
-	pub(super) fn marker(self) -> &'static str {
-		match self {
-			Self::Ssn => "<SSN>",
-			Self::CaSin => "<CA_SIN>",
-			Self::CreditCard => "<CREDIT_CARD>",
-		}
-	}
-
+impl FiniteBuiltin {
 	fn reviewed_max_bytes(self) -> usize {
 		// SSN/SIN bodies are ASCII. Cards match Unicode decimal digits before ASCII Luhn validation.
 		match self {
@@ -37,7 +29,7 @@ struct ScanProgress {
 }
 
 pub(super) struct FiniteCommitState {
-	detector: StreamingBuiltin,
+	detector: FiniteBuiltin,
 	card_scanner: Option<pii::CardScanner>,
 	// `tail` starts at committed; `previous` is the actual scalar immediately before it.
 	tail: String,
@@ -47,10 +39,10 @@ pub(super) struct FiniteCommitState {
 }
 
 impl FiniteCommitState {
-	pub(super) fn new(detector: StreamingBuiltin) -> Self {
+	pub(super) fn new(detector: FiniteBuiltin) -> Self {
 		Self {
 			detector,
-			card_scanner: (detector == StreamingBuiltin::CreditCard).then(pii::CardScanner::new),
+			card_scanner: (detector == FiniteBuiltin::CreditCard).then(pii::CardScanner::new),
 			tail: String::new(),
 			previous: None,
 			observed: 0,
@@ -70,7 +62,7 @@ impl FiniteCommitState {
 	}
 
 	pub(super) fn scan_quantum(&self, candidate_limit: usize) -> usize {
-		if self.detector == StreamingBuiltin::CreditCard {
+		if self.detector == FiniteBuiltin::CreditCard {
 			pii::CardScanner::input_quantum(candidate_limit)
 				.unwrap_or(SEMANTIC_QUANTUM)
 				.min(SEMANTIC_QUANTUM)
@@ -87,7 +79,7 @@ impl FiniteCommitState {
 		working_limit: usize,
 		max_candidates: usize,
 	) -> Result<bool, crate::http::Error> {
-		if self.detector == StreamingBuiltin::CreditCard {
+		if self.detector == FiniteBuiltin::CreditCard {
 			return self
 				.append_progress(text, working_limit, max_candidates, true)
 				.map(|progress| progress.rejected);
@@ -188,7 +180,7 @@ impl FiniteCommitState {
 				part,
 				false,
 				working_limit,
-				if self.detector == StreamingBuiltin::CreditCard {
+				if self.detector == FiniteBuiltin::CreditCard {
 					max_edits
 				} else {
 					max_edits.saturating_sub(edits.len())
@@ -198,7 +190,7 @@ impl FiniteCommitState {
 			if progress.rejected {
 				return Ok(progress);
 			}
-			if self.detector == StreamingBuiltin::CreditCard {
+			if self.detector == FiniteBuiltin::CreditCard {
 				for edit in progress.edits {
 					if extend_component(edits.last_mut(), &edit) {
 						continue;
@@ -255,7 +247,7 @@ impl FiniteCommitState {
 		while !context.is_char_boundary(keep) {
 			keep -= 1;
 		}
-		if self.detector == StreamingBuiltin::CreditCard {
+		if self.detector == FiniteBuiltin::CreditCard {
 			let stable_end = base
 				.checked_add((keep - start) as u64)
 				.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
@@ -311,7 +303,7 @@ impl FiniteCommitState {
 		working_limit: usize,
 		max_candidates: usize,
 	) -> Result<bool, crate::http::Error> {
-		if self.detector == StreamingBuiltin::CreditCard {
+		if self.detector == FiniteBuiltin::CreditCard {
 			return self
 				.scan_step("", true, working_limit, max_candidates, true)
 				.map(|progress| progress.rejected);

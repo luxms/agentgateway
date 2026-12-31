@@ -4577,13 +4577,14 @@ mod tests {
 	}
 
 	#[test]
-	fn finite_builtin_plan_selects_exact_detector_action_and_respects_client_protocol() {
+	fn verified_builtin_plan_selects_exact_detector_action_and_respects_client_protocol() {
 		use llm::policy::{
 			StreamingBuiltin, StreamingResponseGuardPlan as Plan, VerifiedAction, VerifiedBuiltinGuard,
 		};
 		for (builtin, detector) in [
 			("caSin", StreamingBuiltin::CaSin),
 			("creditCard", StreamingBuiltin::CreditCard),
+			("email", StreamingBuiltin::Email),
 		] {
 			for (action, expected) in [
 				("reject", VerifiedAction::Reject),

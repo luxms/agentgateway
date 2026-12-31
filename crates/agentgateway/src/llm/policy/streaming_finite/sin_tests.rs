@@ -55,8 +55,8 @@ fn sin_frontier_matches_current_recognizer_and_mask_rule_at_all_delta_and_unicod
 				let found = pii::CA_SIN.recognize(&text);
 				let first = found.iter().map(|hit| hit.start as u64).min();
 				for cut in 0..=number.len() {
-					let mut reject = FiniteCommitState::new(StreamingBuiltin::CaSin);
-					let mut mask = FiniteCommitState::new(StreamingBuiltin::CaSin);
+					let mut reject = FiniteCommitState::new(FiniteBuiltin::CaSin);
+					let mut mask = FiniteCommitState::new(FiniteBuiltin::CaSin);
 					let mut blocked = false;
 					let mut edits = Vec::new();
 					for chunk in [left, &number[..cut], &number[cut..], right] {
@@ -89,20 +89,20 @@ fn sin_frontier_matches_current_recognizer_and_mask_rule_at_all_delta_and_unicod
 fn sin_temporary_end_and_true_completion_have_different_boundary_meanings() {
 	for number in FORMS {
 		for suffix in ["x", "0", "_", "\u{301}"] {
-			let mut reject = FiniteCommitState::new(StreamingBuiltin::CaSin);
+			let mut reject = FiniteCommitState::new(FiniteBuiltin::CaSin);
 			assert!(!reject.append(number).unwrap());
 			assert_eq!(reject.committed(), 0);
 			assert!(!reject.append(suffix).unwrap());
 			assert!(!reject.finish());
-			let mut mask = FiniteCommitState::new(StreamingBuiltin::CaSin);
+			let mut mask = FiniteCommitState::new(FiniteBuiltin::CaSin);
 			assert!(mask.append_mask(number, 128, 16).unwrap().is_empty());
 			assert!(mask.append_mask(suffix, 128, 16).unwrap().is_empty());
 			assert!(mask.finish_mask(128, 16).unwrap().is_empty());
 		}
-		let mut reject = FiniteCommitState::new(StreamingBuiltin::CaSin);
+		let mut reject = FiniteCommitState::new(FiniteBuiltin::CaSin);
 		assert!(!reject.append(number).unwrap());
 		assert!(reject.finish());
-		let mut mask = FiniteCommitState::new(StreamingBuiltin::CaSin);
+		let mut mask = FiniteCommitState::new(FiniteBuiltin::CaSin);
 		assert!(mask.append_mask(number, 128, 16).unwrap().is_empty());
 		let edits = mask.finish_mask(128, 16).unwrap();
 		assert_eq!(edits.len(), 1);
@@ -113,7 +113,7 @@ fn sin_temporary_end_and_true_completion_have_different_boundary_meanings() {
 #[test]
 fn sin_frontier_retires_offsets_and_retains_actual_unicode_context() {
 	let text = "safe Ж123-456-789; 123 456-789 😀 ".repeat(200);
-	let mut mask = FiniteCommitState::new(StreamingBuiltin::CaSin);
+	let mut mask = FiniteCommitState::new(FiniteBuiltin::CaSin);
 	let mut edits = Vec::new();
 	for scalar in text.chars() {
 		let mut bytes = [0; 4];
@@ -133,10 +133,10 @@ fn sin_frontier_retires_offsets_and_retains_actual_unicode_context() {
 #[test]
 fn sin_is_selected_explicitly_and_honors_exact_candidate_quotas() {
 	for (detector, text, expected) in [
-		(StreamingBuiltin::CaSin, "123-456-789", true),
-		(StreamingBuiltin::Ssn, "123-456-789", false),
-		(StreamingBuiltin::CaSin, "123-45-6789", false),
-		(StreamingBuiltin::Ssn, "123-45-6789", true),
+		(FiniteBuiltin::CaSin, "123-456-789", true),
+		(FiniteBuiltin::Ssn, "123-456-789", false),
+		(FiniteBuiltin::CaSin, "123-45-6789", false),
+		(FiniteBuiltin::Ssn, "123-45-6789", true),
 	] {
 		let mut state = FiniteCommitState::new(detector);
 		assert!(!state.append(text).unwrap());
@@ -144,11 +144,11 @@ fn sin_is_selected_explicitly_and_honors_exact_candidate_quotas() {
 	}
 	let text = "123-456-789 safe continuation ";
 	assert_eq!(pii::CA_SIN.recognize(text).len(), 1);
-	let mut exact = FiniteCommitState::new(StreamingBuiltin::CaSin);
+	let mut exact = FiniteCommitState::new(FiniteBuiltin::CaSin);
 	let edits = exact.append_mask(text, 128, 1).unwrap();
 	assert_eq!(edits.len(), 1);
 	assert_eq!(edits[0], 0..11);
-	let mut short = FiniteCommitState::new(StreamingBuiltin::CaSin);
+	let mut short = FiniteCommitState::new(FiniteBuiltin::CaSin);
 	assert!(
 		short
 			.append_mask(text, 128, 0)
@@ -157,7 +157,7 @@ fn sin_is_selected_explicitly_and_honors_exact_candidate_quotas() {
 			.contains("candidate span limit")
 	);
 	assert_eq!(short.committed(), 0);
-	let mut constrained = FiniteCommitState::new(StreamingBuiltin::CaSin);
+	let mut constrained = FiniteCommitState::new(FiniteBuiltin::CaSin);
 	assert!(
 		constrained
 			.append_mask("123-456-789", 4, 16)
@@ -178,7 +178,7 @@ fn sin_overlapping_apparent_candidates_keep_complete_regex_nonoverlap_semantics(
 		for prefix in [String::new(), "safe 😀 ".repeat(20)] {
 			let text = format!("{prefix}{suffix}");
 			for cut in 0..=suffix.len() {
-				let mut state = FiniteCommitState::new(StreamingBuiltin::CaSin);
+				let mut state = FiniteCommitState::new(FiniteBuiltin::CaSin);
 				let mut edits = Vec::new();
 				for part in [prefix.as_str(), &suffix[..cut], &suffix[cut..]] {
 					edits.extend(state.append_mask(part, 128, 16).unwrap());
@@ -191,7 +191,7 @@ fn sin_overlapping_apparent_candidates_keep_complete_regex_nonoverlap_semantics(
 				);
 			}
 			for width in 1..=23 {
-				let mut state = FiniteCommitState::new(StreamingBuiltin::CaSin);
+				let mut state = FiniteCommitState::new(FiniteBuiltin::CaSin);
 				let mut edits = Vec::new();
 				edits.extend(state.append_mask(&prefix, 128, 16).unwrap());
 				for part in suffix.as_bytes().chunks(width) {

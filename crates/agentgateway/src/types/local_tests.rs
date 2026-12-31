@@ -18,7 +18,7 @@ use crate::*;
 async fn buffered_model_promotion_validates_all_effective_attachments() {
 	let mut config = serde_json::json!({"llm": {
 		"policies":{"guardrails":{"streaming":"Enabled","response":[{
-			"regex":{"action":"mask","rules":[{"builtin":"email"}]}
+			"regex":{"action":"mask","rules":[{"builtin":"phoneNumber"}]}
 		}]}},
 		"models":[{"name":"protected","provider":"openAI","guardrails":{"streaming":"Buffered"}}]
 	}});
@@ -144,7 +144,7 @@ fn merged_prompt_guards_reject_streaming_masks() {
 	}))
 	.unwrap();
 	let mask: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
-		"response": [{"regex": {"rules": [{"builtin": "email"}]}}]
+		"response": [{"regex": {"rules": [{"builtin": "phoneNumber"}]}}]
 	}))
 	.unwrap();
 	// Each fragment is valid alone; combining their inherited mode/rules is not.
@@ -198,10 +198,11 @@ fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion
 }
 
 #[test]
-fn finite_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
+fn verified_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
 	for (builtin, detector) in [
 		("caSin", llm::policy::StreamingBuiltin::CaSin),
 		("creditCard", llm::policy::StreamingBuiltin::CreditCard),
+		("email", llm::policy::StreamingBuiltin::Email),
 	] {
 		let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
 		let mode = parse(serde_json::json!({"streaming":"Enabled"}));

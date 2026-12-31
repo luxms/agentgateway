@@ -5289,7 +5289,7 @@ mod rejection_body_expression {
 fn streaming_response_mask_validation() {
 	for streaming in ["Enabled", "Disabled"] {
 		for action in [None, Some("mask"), Some("reject"), Some("audit")] {
-			let mut regex = serde_json::json!({"rules": [{"builtin": "email"}]});
+			let mut regex = serde_json::json!({"rules": [{"builtin": "phoneNumber"}]});
 			if let Some(action) = action {
 				regex["action"] = action.into();
 			}
@@ -5342,10 +5342,11 @@ fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
 }
 
 #[test]
-fn finite_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() {
+fn verified_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() {
 	for (builtin, detector) in [
 		("caSin", StreamingBuiltin::CaSin),
 		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
 	] {
 		for action in [None, Some("reject"), Some("mask"), Some("audit")] {
 			let mut regex = serde_json::json!({"rules":[{"builtin":builtin}]});
@@ -5383,11 +5384,9 @@ fn finite_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() {
 			assert!(guard.validate().is_err());
 		}
 	}
-	for builtin in ["email", "phoneNumber"] {
-		let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":builtin}]}}]})).unwrap();
-		assert_eq!(guard.verified_builtin(), None);
-		assert!(guard.validate().is_err());
-	}
+	let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"phoneNumber"}]}}]})).unwrap();
+	assert_eq!(guard.verified_builtin(), None);
+	assert!(guard.validate().is_err());
 }
 
 #[tokio::test]

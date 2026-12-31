@@ -271,8 +271,13 @@ async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: 
 	}
 }
 
+#[rstest::rstest]
+#[case::legacy_custom_pattern(false)]
+#[case::verified_email(true)]
 #[tokio::test]
-async fn llm_streaming_guard_release_is_independent_of_provider_body_grouping() {
+async fn llm_streaming_guard_release_is_independent_of_provider_body_grouping(
+	#[case] verified_email: bool,
+) {
 	use futures_util::StreamExt as _;
 
 	let event = |content: &str| {
@@ -285,7 +290,19 @@ async fn llm_streaming_guard_release_is_independent_of_provider_body_grouping() 
 			})
 		))
 	};
-	let safe = event(&"x".repeat(1024));
+	// The exact email detector must retain an unfinished local-part. A delimiter
+	// commits all 1024 bytes; the custom regex retains the legacy window fixture.
+	let safe_text = if verified_email {
+		format!("{} ", "x".repeat(1023))
+	} else {
+		"x".repeat(1024)
+	};
+	let rule = if verified_email {
+		json!({"builtin": "email"})
+	} else {
+		json!({"pattern": r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"})
+	};
+	let safe = event(&safe_text);
 	let rest =
 		bytes::Bytes::from([event(" alice@example.com").as_ref(), b"data: [DONE]\n\n"].concat());
 	let mut results = Vec::new();
@@ -345,7 +362,7 @@ async fn llm_streaming_guard_release_is_independent_of_provider_body_grouping() 
 			.attach_route_policy(json!({"ai": {
 				"routes": {"/v1/chat/completions": "completions"},
 				"promptGuard": {"streaming": "Enabled", "response": [
-					{"regex": {"action": "reject", "rules": [{"builtin": "email"}]}}
+					{"regex": {"action": "reject", "rules": [rule.clone()]}}
 				]}
 			}}))
 			.await;

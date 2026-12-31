@@ -1,9 +1,10 @@
 #![allow(dead_code)]
 
 pub(super) use credit_card_recognizer::CardScanner;
+pub(super) use email_recognizer::{EMAIL_MIN_MATCH_BYTES, email_domain_char, email_local_char};
 use once_cell::sync::Lazy;
 
-use super::streaming_finite::StreamingBuiltin;
+use super::streaming_finite::FiniteBuiltin;
 use crate::llm::policy::pii::email_recognizer::EmailRecognizer;
 use crate::llm::policy::pii::phone_recognizer::PhoneRecognizer;
 pub(super) use crate::llm::policy::pii::recognizer::Recognizer;
@@ -47,29 +48,29 @@ pub static SSN: Lazy<us_ssn_recognizer::UsSsnRecognizer> =
 	Lazy::new(us_ssn_recognizer::UsSsnRecognizer::new);
 
 pub(super) fn finite_has_final_match(
-	detector: StreamingBuiltin,
+	detector: FiniteBuiltin,
 	text: &str,
 	start: usize,
 	terminal: bool,
 ) -> bool {
 	match detector {
-		StreamingBuiltin::Ssn => SSN.has_final_match_from(text, start, terminal),
-		StreamingBuiltin::CaSin => CA_SIN.has_final_match_from(text, start, terminal),
-		StreamingBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
+		FiniteBuiltin::Ssn => SSN.has_final_match_from(text, start, terminal),
+		FiniteBuiltin::CaSin => CA_SIN.has_final_match_from(text, start, terminal),
+		FiniteBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
 	}
 }
 
 pub(super) fn finite_final_spans(
-	detector: StreamingBuiltin,
+	detector: FiniteBuiltin,
 	text: &str,
 	start: usize,
 	terminal: bool,
 	limit: usize,
 ) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
 	match detector {
-		StreamingBuiltin::Ssn => SSN.final_spans_from(text, start, terminal, limit),
-		StreamingBuiltin::CaSin => CA_SIN.final_spans_from(text, start, terminal, limit),
-		StreamingBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
+		FiniteBuiltin::Ssn => SSN.final_spans_from(text, start, terminal, limit),
+		FiniteBuiltin::CaSin => CA_SIN.final_spans_from(text, start, terminal, limit),
+		FiniteBuiltin::CreditCard => unreachable!("cards require raw scanner barriers"),
 	}
 }
 

@@ -1,4 +1,4 @@
-//! Ordered original-wire commitments for the single finite built-in Reject/Mask capabilities.
+//! Ordered original-wire commitments for the single reviewed built-in Reject/Mask capabilities.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -10,7 +10,8 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
-use super::streaming_finite::{FiniteCommitState, StreamingBuiltin, extend_component};
+use super::streaming_channel::{ChannelState, StreamingBuiltin};
+use super::streaming_finite::extend_component;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 
 type Key = (u64, &'static str);
@@ -32,7 +33,7 @@ fn error(reason: &'static str) -> crate::http::Error {
 }
 
 struct Channel {
-	text: FiniteCommitState,
+	text: ChannelState,
 	waiters: VecDeque<(u64, u64)>, // original field end, retained event id
 	finished: bool,
 	edits: VecDeque<Range<u64>>,
@@ -42,7 +43,7 @@ struct Channel {
 impl Channel {
 	fn new(detector: StreamingBuiltin) -> Self {
 		Self {
-			text: FiniteCommitState::new(detector),
+			text: ChannelState::new(detector),
 			waiters: VecDeque::new(),
 			finished: false,
 			edits: VecDeque::new(),
@@ -60,13 +61,26 @@ impl Channel {
 			if merge_components && extend_component(self.edits.back_mut(), &edit) {
 				continue;
 			}
+			self.retire_released(global_count);
 			if *global_count >= limit {
 				return Err(error("verified Chat retained edit limit exceeded"));
 			}
 			self.edits.push_back(edit);
 			*global_count += 1;
 		}
+		self.retire_released(global_count);
 		Ok(())
+	}
+
+	fn retire_released(&mut self, global_count: &mut usize) {
+		while self.edits.front().is_some_and(|edit| {
+			edit.end <= self.released
+				&& edit.end <= self.text.committed()
+				&& self.text.open_component_start() != Some(edit.start)
+		}) {
+			self.edits.pop_front();
+			*global_count -= 1;
+		}
 	}
 }
 
@@ -234,7 +248,7 @@ impl CommittedChatInspection {
 						}
 						if self.action == VerifiedAction::Mask && !matches!(text.field, "content" | "refusal") {
 							return Err(error(
-								"incremental finite builtin masking does not support nonempty reasoning fields; use content and refusal",
+								"incremental built-in masking does not support nonempty reasoning fields; use content and refusal",
 							));
 						}
 						let key = (text.choice_index, text.field);
@@ -312,7 +326,7 @@ impl CommittedChatInspection {
 					.as_str()
 					.expect("shared classifier checked field");
 			let remaining = &text[field.offset..];
-			let candidate_limit = if self.detector == StreamingBuiltin::CreditCard {
+			let candidate_limit = if self.detector.extends_components() {
 				self.max_fields
 			} else {
 				self.max_fields.saturating_sub(self.edits)
@@ -322,8 +336,18 @@ impl CommittedChatInspection {
 				.min(self.channels[&field.key].text.scan_quantum(candidate_limit));
 			// Charge both the scan context and a possible new retained tail, in addition
 			// to all existing channel tails, before allocating either copy.
-			let working_limit = self.limit.saturating_sub(self.pending_bytes) / 2;
-			if self.action == VerifiedAction::Mask || self.detector == StreamingBuiltin::CreditCard {
+			let working_limit = if self.detector == StreamingBuiltin::Email {
+				// Email stores offsets only: charge unresolved source after each scalar,
+				// allowing a delimiter/first valid domain character to resolve a full candidate.
+				self
+					.limit
+					.saturating_sub(self.pending_bytes - self.channels[&field.key].text.retained_len())
+			} else {
+				self.limit.saturating_sub(self.pending_bytes) / 2
+			};
+			if self.detector != StreamingBuiltin::Email
+				&& (self.action == VerifiedAction::Mask || self.detector == StreamingBuiltin::CreditCard)
+			{
 				size =
 					size.min(working_limit.saturating_sub(self.channels[&field.key].text.retained_len()));
 			}
@@ -331,7 +355,7 @@ impl CommittedChatInspection {
 				size -= 1;
 			}
 			if size == 0 {
-				return Err(error("finite builtin candidate text budget exceeded"));
+				return Err(error("built-in candidate text budget exceeded"));
 			}
 			let channel = self
 				.channels
@@ -353,7 +377,7 @@ impl CommittedChatInspection {
 						edits,
 						&mut self.edits,
 						self.max_fields,
-						self.detector == StreamingBuiltin::CreditCard,
+						self.detector.extends_components(),
 					)?;
 					false
 				},
@@ -412,30 +436,29 @@ impl CommittedChatInspection {
 			return Ok(false);
 		}
 		let before = channel.text.retained_len();
-		let candidate_limit = if self.detector == StreamingBuiltin::CreditCard {
+		let candidate_limit = if self.detector.extends_components() {
 			self.max_fields
 		} else {
 			self.max_fields.saturating_sub(self.edits)
 		};
+		let working_limit = if self.detector == StreamingBuiltin::Email {
+			self.limit.saturating_sub(self.pending_bytes - before)
+		} else {
+			self.limit.saturating_sub(self.pending_bytes) / 2
+		};
 		match self.action {
 			VerifiedAction::Reject => {
-				if channel.text.finish_reject(
-					self.limit.saturating_sub(self.pending_bytes) / 2,
-					candidate_limit,
-				)? {
+				if channel.text.finish_reject(working_limit, candidate_limit)? {
 					return Ok(true);
 				}
 			},
 			VerifiedAction::Mask => {
-				let edits = channel.text.finish_mask(
-					self.limit.saturating_sub(self.pending_bytes) / 2,
-					candidate_limit,
-				)?;
+				let edits = channel.text.finish_mask(working_limit, candidate_limit)?;
 				channel.insert_edits(
 					edits,
 					&mut self.edits,
 					self.max_fields,
-					self.detector == StreamingBuiltin::CreditCard,
+					self.detector.extends_components(),
 				)?;
 			},
 		}
@@ -550,12 +573,7 @@ impl CommittedChatInspection {
 						.get_mut(&field.key)
 						.expect("retained field channel");
 					channel.released = field.source.end;
-					while channel.edits.front().is_some_and(|edit| {
-						edit.end <= channel.released && edit.end <= channel.text.committed()
-					}) {
-						channel.edits.pop_front();
-						self.edits -= 1;
-					}
+					channel.retire_released(&mut self.edits);
 				}
 			}
 		}
