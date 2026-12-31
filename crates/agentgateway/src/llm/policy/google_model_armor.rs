@@ -249,6 +249,7 @@ pub async fn send_request(
 	claims: Option<Claims>,
 	client: &PolicyClient,
 	model_armor: &GoogleModelArmor,
+	limit: Option<usize>,
 ) -> anyhow::Result<SanitizeResponse> {
 	let request_body = SanitizeUserPromptRequest {
 		user_prompt_data: UserPromptData {
@@ -262,7 +263,7 @@ pub async fn send_request(
 		model_armor,
 		"sanitizeUserPrompt",
 		&request_body,
-		None,
+		limit,
 	)
 	.await?;
 

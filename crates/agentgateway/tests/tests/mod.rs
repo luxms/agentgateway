@@ -57,3 +57,5 @@ mod llm_buffered_chat_tools;
 
 mod llm_streaming_chat_tools;
 mod llm_streaming_scoped_chat;
+
+mod llm_realtime;

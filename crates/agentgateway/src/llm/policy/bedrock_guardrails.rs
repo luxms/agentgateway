@@ -224,16 +224,6 @@ impl BedrockGuardrails {
 }
 
 /// Send content to the Bedrock Guardrails ApplyGuardrail API
-pub async fn send(
-	source: GuardrailSource,
-	content: Vec<String>,
-	claims: Option<Claims>,
-	client: &PolicyClient,
-	guardrails: &BedrockGuardrails,
-) -> anyhow::Result<ApplyGuardrailResponse> {
-	send_with_limit(source, content, claims, client, guardrails, None).await
-}
-
 pub(super) async fn send_with_limit(
 	source: GuardrailSource,
 	content: Vec<String>,

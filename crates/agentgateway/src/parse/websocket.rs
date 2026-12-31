@@ -2,16 +2,20 @@ use std::io::{Error, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use async_openai::types::realtime::{
-	RealtimeClientEvent, RealtimeResponseUsage, RealtimeServerEvent, UserMessageContent,
-};
+use async_openai::types::realtime::RealtimeResponseUsage;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder, WebsocketFrameEvent};
+use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder};
+
+mod message;
+use message::{WsCompletedFrame, WsFrameAccumulator};
+mod realtime_response;
+#[cfg(test)]
+mod realtime_tests;
 
 use crate::llm::policy::{PromptGuard, StreamingGuardrailOutcome};
-use crate::llm::{LLMInfo, LLMResponse, TokenGapSummary};
+use crate::llm::{LLMInfo, LLMResponse};
 use crate::proxy::httpproxy::PolicyClient;
 use crate::telemetry::log::AsyncLog;
 
@@ -33,56 +37,29 @@ struct Parser<IO> {
 	log: AsyncLog<LLMInfo>,
 }
 
+fn record_usage(log: &AsyncLog<LLMInfo>, usage: RealtimeResponseUsage) {
+	log.non_atomic_mutate(|info| {
+		info.response = LLMResponse {
+			input_tokens: Some(usage.input_tokens as u64),
+			output_tokens: Some(usage.output_tokens as u64),
+			total_tokens: Some(usage.total_tokens as u64),
+			cached_input_tokens: usage
+				.input_token_details
+				.as_ref()
+				.and_then(|details| details.cached_tokens)
+				.map(|n| n as u64),
+			..Default::default()
+		};
+	});
+}
 impl<IO> Parser<IO> {
 	fn emit(&self, data: Bytes) {
-		let Ok(data) = str::from_utf8(&data) else {
-			return;
-		};
-		if data.contains("response.done") {
-			let Ok(typed) = serde_json::from_str::<ResponseDoneEvent>(data) else {
-				return;
-			};
-			if let Some(usage) = typed.response.usage {
-				// TODO: do we need to parse the request side to get the request model?
-				// it seems like we get an event from the server with the same thing.
-				// also, the model can change... so what do we report??
-				self.log.non_atomic_mutate(|r| {
-					r.response = LLMResponse {
-						cache_creation_1h_input_tokens: None,
-						cache_creation_12h_input_tokens: None,
-						usage_lines: Vec::new(),
-						input_tokens: Some(usage.input_tokens as u64),
-						input_image_tokens: None,
-						input_text_tokens: None,
-						input_audio_tokens: None,
-						output_tokens: Some(usage.output_tokens as u64),
-						output_image_tokens: None,
-						output_text_tokens: None,
-						output_audio_tokens: None,
-						total_tokens: Some(usage.total_tokens as u64),
-						service_tier: None,
-						provider_model: None,
-						served_model: None,
-						response_id: None,
-						finish_reasons: None,
-						completion: None,
-						output_messages: None,
-						first_token: None,
-						last_token_at: None,
-						inter_chunk_latencies: TokenGapSummary::default(),
-						count_tokens: None,
-						pages: None,
-						audio_seconds: None,
-						reasoning_tokens: None,
-						cache_creation_input_tokens: None,
-						cached_input_tokens: usage
-							.input_token_details
-							.as_ref()
-							.and_then(|d| d.cached_tokens)
-							.map(|x| x as u64),
-					}
-				});
-			}
+		if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data)
+			&& value["type"] == "response.done"
+			&& let Ok(done) = serde_json::from_value::<ResponseDoneEvent>(value)
+			&& let Some(usage) = done.response.usage
+		{
+			record_usage(&self.log, usage);
 		}
 	}
 }
@@ -207,135 +184,35 @@ fn guardrail_blocked_ws_event_bytes(blocked: StreamingGuardrailOutcome) -> Bytes
 	encode_ws_text_frame(serde_json::Value::Object(event).to_string().as_bytes())
 }
 
-/// Synthetic `response.cancel` event sent to the server when a response guard blocks.
-///
-/// The WebSocket spec requires client→server frames to be masked. We use a zero mask
-/// so the XOR is identity (payload bytes are unchanged) while the frame is formally masked.
-fn response_cancel_event_bytes(mask: [u8; 4]) -> Bytes {
-	// NOTE: response.cancel is sent without a response_id; the server cancels its most-recent
-	// active response. Correctly targeting a specific response in the Realtime API's out-of-band
-	// (concurrent) response pattern requires a response_id here and per-response blocked tracking
-	// — see https://github.com/agentgateway/agentgateway/issues/2213.
-	let json = r#"{"type":"response.cancel"}"#;
-	encode_ws_text_frame_masked(json.as_bytes(), mask)
+/// Target the response which actually failed, using a fresh client-side frame mask.
+fn response_cancel_event_bytes(response_id: &str) -> Bytes {
+	let value = serde_json::json!({"type":"response.cancel","response_id":response_id});
+	encode_ws_text_frame_masked(value.to_string().as_bytes(), rand::random())
 }
-
+fn inspection_error_frame(request: bool) -> Bytes {
+	let code = if request {
+		"request_inspection_failed"
+	} else {
+		"response_inspection_failed"
+	};
+	encode_ws_text_frame(
+		serde_json::json!({"type":"error","error":{
+			"type":"invalid_request_error","code":code,"message":"Realtime guard inspection failed"
+		}})
+		.to_string()
+		.as_bytes(),
+	)
+}
 // ---------------------------------------------------------------------------
 // WebSocket frame accumulator
 // ---------------------------------------------------------------------------
-
-struct WsFrameAccumulator {
-	decoder: websocket_sans_io::WebsocketFrameDecoder,
-	frame_limit: usize,
-	pending: BytesMut,
-	frame_raw: BytesMut,
-	frame_payload: BytesMut,
-}
-
-enum WsCompletedFrame {
-	Text { raw: Bytes, payload: Bytes },
-	Other { raw: Bytes },
-}
-
-struct FrameTooLarge;
-
-impl WsFrameAccumulator {
-	fn new(frame_limit: usize) -> Self {
-		Self {
-			decoder: websocket_sans_io::WebsocketFrameDecoder::new(),
-			frame_limit,
-			pending: BytesMut::new(),
-			frame_raw: BytesMut::new(),
-			frame_payload: BytesMut::new(),
-		}
-	}
-
-	fn push(&mut self, data: &[u8]) {
-		self.pending.extend_from_slice(data);
-	}
-
-	fn drain_frames(&mut self) -> Result<Vec<WsCompletedFrame>, FrameTooLarge> {
-		let mut result = Vec::new();
-		// The decoder unmasks payloads in place; preserve pending for raw forwarding.
-		let mut copy = self.pending.to_vec();
-		let mut remaining = copy.as_mut_slice();
-		loop {
-			let ret = match self.decoder.add_data(remaining) {
-				Ok(r) => r,
-				Err(_) => {
-					// Protocol error: forward all pending raw bytes as an opaque frame and
-					// clear accumulator state so the proxy makes progress rather than
-					// retrying the same bytes and stalling indefinitely.
-					if !self.pending.is_empty() {
-						let raw = self.pending.split().freeze();
-						self.frame_raw.clear();
-						self.frame_payload.clear();
-						result.push(WsCompletedFrame::Other { raw });
-					}
-					break;
-				},
-			};
-			if ret.consumed_bytes == 0 && ret.event.is_none() {
-				break;
-			}
-			if let Some(WebsocketFrameEvent::Start { frame_info, .. }) = ret.event
-				&& frame_info.payload_length > self.frame_limit as u64
-			{
-				return Err(FrameTooLarge);
-			}
-
-			let raw_chunk = self.pending.split_to(ret.consumed_bytes).freeze();
-			self.frame_raw.extend_from_slice(&raw_chunk);
-
-			match ret.event {
-				Some(WebsocketFrameEvent::PayloadChunk {
-					original_opcode: Opcode::Text,
-				}) => {
-					self
-						.frame_payload
-						.extend_from_slice(&remaining[..ret.consumed_bytes]);
-				},
-				Some(WebsocketFrameEvent::End {
-					original_opcode: Opcode::Text,
-					frame_info: FrameInfo { fin: true, .. },
-				}) => {
-					self
-						.frame_payload
-						.extend_from_slice(&remaining[..ret.consumed_bytes]);
-					let raw = self.frame_raw.split().freeze();
-					let payload = self.frame_payload.split().freeze();
-					result.push(WsCompletedFrame::Text { raw, payload });
-				},
-				Some(WebsocketFrameEvent::End { .. }) => {
-					let raw = self.frame_raw.split().freeze();
-					self.frame_payload.clear();
-					result.push(WsCompletedFrame::Other { raw });
-				},
-				Some(WebsocketFrameEvent::PayloadChunk { .. })
-				| Some(WebsocketFrameEvent::Start { .. })
-				| None => {},
-			}
-			remaining = &mut remaining[ret.consumed_bytes..];
-		}
-		Ok(result)
-	}
-}
 
 // ---------------------------------------------------------------------------
 // Guarded realtime proxy
 // ---------------------------------------------------------------------------
 
-/// A bidirectional guarded WebSocket proxy for the OpenAI Realtime API.
-///
-/// - **Client→Server:** applies request guards to `conversation.item.create` events.
-/// - **Server→Client:** windowed evaluation of `response.output_text.delta` events —
-///   deltas are held until ~`DEFAULT_EVAL_THRESHOLD` bytes of text accumulate, then
-///   evaluated (with an overlap tail from previously evaluated text) and flushed on
-///   pass. On block, the held (never-forwarded) deltas are discarded, a synthetic
-///   error event is sent to the client, and `response.cancel` is sent to the server;
-///   subsequent deltas for that response are dropped.
-/// - Preserves existing telemetry on `response.done`.
-/// - All non-text frames (audio, control, etc.) are forwarded immediately.
+/// Inspect complete request messages and contain response findings through terminal copies.
+/// Response evaluation remains windowed; this does not certify safe prefix release.
 #[allow(clippy::too_many_arguments)]
 pub async fn guarded_realtime_proxy<C, S>(
 	client: C,
@@ -351,266 +228,176 @@ pub async fn guarded_realtime_proxy<C, S>(
 	C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-	use crate::llm::policy::streaming_guardrails::{
-		DEFAULT_EVAL_THRESHOLD, OVERLAP_BYTES, evaluate_window, tail_chars,
-	};
+	use realtime_response::{Directive, RealtimeResponses};
 
-	let (mut client_reader, mut client_writer_io) = tokio::io::split(client);
-	let (mut server_reader, mut server_writer_io) = tokio::io::split(server);
-
-	let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<Bytes>(256);
-	let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Bytes>(256);
-
-	let guard_clone = guard.clone();
-	let policy_client_clone = policy_client.clone();
-	let request_guardrail_log = guardrail_log.clone();
-	let log_clone = log.clone();
-	let original_clone = original.clone();
-
+	use crate::llm::policy::realtime_request::{RequestDecision, parse_event};
+	let (mut client_reader, mut client_writer) = tokio::io::split(client);
+	let (mut server_reader, mut server_writer) = tokio::io::split(server);
+	// Backpressure is in complete bounded messages, not an unbounded task list.
+	let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+	let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+	let mut responses = RealtimeResponses::new(
+		&guard,
+		&policy_client,
+		&req_headers,
+		original.clone(),
+		guardrail_log.clone(),
+		frame_limit,
+	);
+	let response_guards = !guard.response.is_empty();
 	let client_to_server = {
 		let server_tx = server_tx.clone();
-		let client_tx_err = client_tx.clone();
+		let client_tx = client_tx.clone();
 		async move {
-			let mut accum = WsFrameAccumulator::new(frame_limit);
-			let mut read_buf = [0u8; 4096];
-
-			loop {
-				let n = match client_reader.read(&mut read_buf).await {
-					Ok(0) | Err(_) => break,
-					Ok(n) => n,
-				};
-				accum.push(&read_buf[..n]);
-
-				for frame in accum.drain_frames()? {
-					match frame {
-						WsCompletedFrame::Text { raw, payload } => {
-							if let Ok(text) = std::str::from_utf8(&payload)
-								&& let Ok(RealtimeClientEvent::ConversationItemCreate(create)) =
-									serde_json::from_str::<RealtimeClientEvent>(text)
-							{
-								let mut input_text = String::new();
-								if let async_openai::types::realtime::RealtimeConversationItem::Message(
-									async_openai::types::realtime::RealtimeConversationItemMessage::User(user_msg),
-								) = &create.item
-								{
-									for content in &user_msg.content {
-										if let UserMessageContent::InputText(t) = content {
-											input_text.push_str(&t.text);
-											input_text.push(' ');
-										}
-									}
-								}
-
-								if !input_text.is_empty()
-									&& let Some(blocked) = guard
-										.apply_realtime_request_guards(
-											input_text.trim(),
-											&policy_client,
-											original.as_deref(),
-											Some(&request_guardrail_log),
-										)
-										.await
-								{
-									let _ = client_tx_err
-										.send(guardrail_blocked_ws_event_bytes(blocked))
-										.await;
-									continue;
-								}
-							}
-							let _ = server_tx.send(raw).await;
-						},
-						WsCompletedFrame::Other { raw } => {
-							let _ = server_tx.send(raw).await;
-						},
+			let result: anyhow::Result<()> = async {
+				let mut frames = WsFrameAccumulator::guarded(frame_limit, true);
+				let mut read = [0u8; 4096];
+				loop {
+					let n = client_reader.read(&mut read).await?;
+					if n == 0 {
+						frames.finish()?;
+						break;
 					}
-				}
-			}
-			Ok(())
-		}
-	};
-
-	let server_to_client = {
-		async move {
-			let mut accum = WsFrameAccumulator::new(frame_limit);
-			let mut read_buf = [0u8; 4096];
-			let mut evaluators = guard_clone.begin_streaming_response_guard(
-				&policy_client_clone,
-				&req_headers,
-				original_clone,
-				None,
-				guardrail_log,
-			);
-			let mut delta_hold: Vec<Bytes> = Vec::new();
-			let mut pending_text = String::new();
-			let mut overlap_tail = String::new();
-			let mut response_blocked = false;
-
-			loop {
-				let n = match server_reader.read(&mut read_buf).await {
-					Ok(0) | Err(_) => break,
-					Ok(n) => n,
-				};
-				accum.push(&read_buf[..n]);
-
-				for frame in accum.drain_frames()? {
-					match frame {
-						WsCompletedFrame::Text { raw, payload } => {
-							let event = std::str::from_utf8(&payload)
-								.ok()
-								.and_then(|s| serde_json::from_str::<RealtimeServerEvent>(s).ok());
-
-							match event {
-								Some(RealtimeServerEvent::ResponseOutputTextDelta(ref delta_event)) => {
-									if response_blocked {
-										continue;
-									}
-									pending_text.push_str(&delta_event.delta);
-									delta_hold.push(raw);
-
-									if pending_text.len() >= DEFAULT_EVAL_THRESHOLD {
-										let batch = std::mem::take(&mut pending_text);
-										let window = format!("{overlap_tail}{batch}");
-										overlap_tail = tail_chars(&window, OVERLAP_BYTES).to_string();
-
-										if let Some(blocked) = evaluate_window(&mut evaluators, &window).await {
-											delta_hold.clear();
-											// Clear text-state so a blocked response's content does not
-											// bleed into the next response's evaluation window.
-											overlap_tail.clear();
-											pending_text.clear();
-											response_blocked = true;
-											let _ = client_tx
-												.send(guardrail_blocked_ws_event_bytes(blocked))
-												.await;
-											let _ = server_tx
-												.send(response_cancel_event_bytes([0, 0, 0, 0]))
-												.await;
-										} else {
-											for f in delta_hold.drain(..) {
-												let _ = client_tx.send(f).await;
-											}
-										}
-									}
-								},
-								Some(RealtimeServerEvent::ResponseOutputTextDone(_)) => {
-									if response_blocked {
-										response_blocked = false;
-										overlap_tail.clear();
-										pending_text.clear();
-										delta_hold.clear();
-										continue;
-									}
-
-									let mut blocked = None;
-									if !pending_text.is_empty() {
-										let batch = std::mem::take(&mut pending_text);
-										let window = format!("{overlap_tail}{batch}");
-										blocked = evaluate_window(&mut evaluators, &window).await;
-									}
-									overlap_tail.clear();
-
-									if let Some(blocked) = blocked {
-										delta_hold.clear();
-										response_blocked = true;
-										let _ = client_tx
+					frames.push(&read[..n]);
+					for frame in frames.drain_frames()? {
+						let wire = match frame {
+							WsCompletedFrame::Text { raw, payload } => {
+								match guard
+									.inspect_realtime_request(
+										&payload,
+										frame_limit,
+										&policy_client,
+										&req_headers,
+										original.as_deref(),
+										Some(&guardrail_log),
+									)
+									.await?
+								{
+									RequestDecision::Forward(Some(changed)) => {
+										encode_ws_text_frame_masked(&changed, rand::random())
+									},
+									RequestDecision::Forward(None) => raw,
+									RequestDecision::Blocked(blocked) => {
+										client_tx
 											.send(guardrail_blocked_ws_event_bytes(blocked))
-											.await;
-										let _ = server_tx
-											.send(response_cancel_event_bytes([0, 0, 0, 0]))
-											.await;
-									} else {
-										for f in delta_hold.drain(..) {
-											let _ = client_tx.send(f).await;
+											.await?;
+										continue;
+									},
+								}
+							},
+							WsCompletedFrame::Other { raw } => raw,
+						};
+						server_tx.send(wire).await?;
+					}
+				}
+				Ok(())
+			}
+			.await;
+			if let Err(error) = &result {
+				tracing::warn!(%error, "Realtime request inspection ended");
+				let _ = tokio::time::timeout(
+					std::time::Duration::from_secs(5),
+					client_tx.send(inspection_error_frame(true)),
+				)
+				.await;
+			}
+			result
+		}
+	};
+	let server_to_client = async move {
+		let result: anyhow::Result<()> = async {
+			let mut frames = WsFrameAccumulator::guarded(frame_limit, false);
+			let mut read = [0u8; 4096];
+			loop {
+				let n = server_reader.read(&mut read).await?;
+				if n == 0 {
+					frames.finish()?;
+					responses.finish()?;
+					break;
+				}
+				frames.push(&read[..n]);
+				for frame in frames.drain_frames()? {
+					match frame {
+						WsCompletedFrame::Text { raw, payload } => {
+							// Telemetry is independent of whether a terminal copy is suppressed.
+							if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload)
+								&& value["type"] == "response.done"
+								&& let Ok(done) = serde_json::from_value::<ResponseDoneEvent>(value)
+								&& let Some(usage) = done.response.usage
+							{
+								record_usage(&log, usage);
+							}
+							if !response_guards {
+								client_tx.send(raw).await?;
+								continue;
+							}
+							let value = parse_event(&payload, frame_limit)?;
+							for directive in responses.process(&value, raw).await? {
+								match directive {
+									Directive::Forward(wire) => client_tx.send(wire).await?,
+									Directive::Intervene {
+										response_id,
+										outcome,
+									} => {
+										client_tx
+											.send(guardrail_blocked_ws_event_bytes(outcome))
+											.await?;
+										if let Some(id) = response_id {
+											server_tx.send(response_cancel_event_bytes(&id)).await?;
 										}
-										let _ = client_tx.send(raw).await;
-									}
-								},
-								Some(RealtimeServerEvent::ResponseDone(ref done_event)) => {
-									if let Some(usage) = done_event.response.usage.as_ref() {
-										let usage_clone = usage.clone();
-										log_clone.non_atomic_mutate(|r| {
-											r.response = LLMResponse {
-												cache_creation_1h_input_tokens: None,
-												cache_creation_12h_input_tokens: None,
-												usage_lines: Vec::new(),
-												input_tokens: Some(usage_clone.input_tokens as u64),
-												input_image_tokens: None,
-												input_text_tokens: None,
-												input_audio_tokens: None,
-												output_tokens: Some(usage_clone.output_tokens as u64),
-												output_image_tokens: None,
-												output_text_tokens: None,
-												output_audio_tokens: None,
-												total_tokens: Some(usage_clone.total_tokens as u64),
-												service_tier: None,
-												provider_model: None,
-												served_model: None,
-												response_id: None,
-												finish_reasons: None,
-												completion: None,
-												output_messages: None,
-												first_token: None,
-												last_token_at: None,
-												inter_chunk_latencies: TokenGapSummary::default(),
-												count_tokens: None,
-												pages: None,
-												audio_seconds: None,
-												reasoning_tokens: None,
-												cache_creation_input_tokens: None,
-												cached_input_tokens: usage_clone
-													.input_token_details
-													.as_ref()
-													.and_then(|d| d.cached_tokens)
-													.map(|x| x as u64),
-											}
-										});
-									}
-									let _ = client_tx.send(raw).await;
-								},
-								_ => {
-									let _ = client_tx.send(raw).await;
-								},
+									},
+									Directive::Cancel { response_id } => {
+										server_tx
+											.send(response_cancel_event_bytes(&response_id))
+											.await?
+									},
+								}
 							}
 						},
-						WsCompletedFrame::Other { raw } => {
-							let _ = client_tx.send(raw).await;
-						},
+						WsCompletedFrame::Other { raw } => client_tx.send(raw).await?,
 					}
 				}
 			}
 			Ok(())
 		}
-	};
-
-	// Spawn writer tasks as independent tokio tasks so they drain their channels
-	// concurrently with the reader loops. Without independent tasks, the writers
-	// would only run after a reader exits, which would drop buffered frames.
-	let client_writer_join = tokio::spawn(async move {
-		while let Some(bytes) = client_rx.recv().await {
-			if client_writer_io.write_all(&bytes).await.is_err() {
-				break;
-			}
+		.await;
+		if let Err(error) = &result {
+			tracing::warn!(%error, "Realtime response inspection ended");
+			let _ = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				client_tx.send(inspection_error_frame(false)),
+			)
+			.await;
 		}
-	});
-
-	let server_writer_join = tokio::spawn(async move {
-		while let Some(bytes) = server_rx.recv().await {
-			if server_writer_io.write_all(&bytes).await.is_err() {
-				break;
-			}
-		}
-	});
-
-	// Exit when either reader closes; then wait for writers to drain remaining frames.
-	let result: Result<(), FrameTooLarge> = tokio::select! {
-		result = client_to_server => result,
-		result = server_to_client => result,
+		result
 	};
-	if result.is_err() {
-		client_writer_join.abort();
-		server_writer_join.abort();
+	let mut readers = Box::pin(async move {
+		tokio::select! { result = client_to_server => result, result = server_to_client => result }
+	});
+	let mut writers = Box::pin(async move {
+		tokio::try_join!(
+			async {
+				while let Some(bytes) = client_rx.recv().await {
+					client_writer.write_all(&bytes).await?;
+				}
+				client_writer.shutdown().await
+			},
+			async {
+				while let Some(bytes) = server_rx.recv().await {
+					server_writer.write_all(&bytes).await?;
+				}
+				server_writer.shutdown().await
+			}
+		)
+	});
+	// These futures are scoped to the connection: cancellation never detaches writers.
+	tokio::select! {
+		_ = &mut readers => {
+			drop(readers);
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut writers).await;
+		},
+		_ = &mut writers => {},
 	}
-	let _ = tokio::join!(client_writer_join, server_writer_join);
 }
 
 #[cfg(test)]

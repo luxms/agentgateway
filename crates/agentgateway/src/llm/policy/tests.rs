@@ -32,9 +32,26 @@ async fn webhook_fail_open_emits_single_metric() {
 
 	let client = crate::test_helpers::policy_client();
 	let log = GuardrailLog::default();
-	let blocked = guard
-		.apply_realtime_request_guards("hello world", &client, None, Some(&log))
-		.await;
+	let policy = Policy {
+		prompt_guard: Some(guard),
+		..Default::default()
+	};
+	let mut request: crate::llm::types::completions::Request =
+		serde_json::from_value(serde_json::json!({
+			"model": "test", "messages": [{"role": "user", "content": "hello world"}]
+		}))
+		.unwrap();
+	let blocked = policy
+		.apply_prompt_guard(
+			&client,
+			&mut request,
+			&HeaderMap::new(),
+			None,
+			None,
+			Some(&log),
+		)
+		.await
+		.unwrap();
 	assert!(blocked.is_none(), "FailOpen must not block the request");
 	let entry = &log.take().unwrap()[0];
 	assert_eq!(entry.guard, "webhook");
@@ -718,9 +735,8 @@ fn moderation_flagged_records_guardrail_info() {
 fn webhook_reject_records_guardrail_info() {
 	use crate::llm::policy::webhook::{RejectAction, RequestAction};
 
-	let mut req = TextRequest {
-		content: String::new(),
-	};
+	let mut req: crate::llm::types::completions::Request =
+		serde_json::from_value(serde_json::json!({"model":"test", "messages":[]})).unwrap();
 	let (outcome, detail) = Policy::webhook_request_outcome(
 		RequestAction::Reject(RejectAction {
 			body: "blocked".to_string(),
@@ -3049,6 +3065,7 @@ async fn regex_reject_records_guardrail_info() {
 		None,
 		None,
 		Some(&log),
+		None,
 	)
 	.await
 	.unwrap();
@@ -3075,7 +3092,8 @@ fn regex_evaluation_does_not_mutate_until_enforced() {
 
 	let rejection = RequestRejection::default();
 	let result =
-		Policy::evaluate_regex_request(&mut req, &rules, &rejection, &default_content_scope());
+		Policy::evaluate_regex_request(&mut req, &rules, &rejection, &default_content_scope(), None)
+			.unwrap();
 	assert!(matches!(&result, GuardrailOutcome::Masked(_)));
 	assert_eq!(serde_json::to_value(&req).unwrap(), before);
 
@@ -4909,7 +4927,7 @@ mod webhook_mask {
 			action: RejectAuditAction::Reject,
 		};
 		let (outcome, _) =
-			Policy::evaluate_webhook_request(req, &HeaderMap::new(), client, &webhook, None)
+			Policy::evaluate_webhook_request(req, &HeaderMap::new(), client, &webhook, None, None)
 				.await
 				.unwrap();
 		let (_, rejection) = Policy::apply_request_guard_outcome(outcome, req).unwrap();
@@ -5156,9 +5174,8 @@ mod webhook_mask {
 			vec![msg("user", "a"), msg("user", "b"), msg("user", "c")],
 			vec![msg("user", "a"), msg("assistant", "b")],
 		] {
-			let mut req = TextRequest {
-				content: String::new(),
-			};
+			let mut req: crate::llm::types::completions::Request =
+				serde_json::from_value(serde_json::json!({"model":"test", "messages":[]})).unwrap();
 			let mutation = Policy::webhook_mask_mutation(&sent, reply.clone(), &mut req);
 			assert!(matches!(mutation, RequestGuardMutation::Messages(m) if m == reply));
 		}
@@ -5198,6 +5215,7 @@ mod rejection_body_expression {
 			&mut req,
 			&HeaderMap::new(),
 			&crate::test_helpers::policy_client(),
+			None,
 			None,
 			None,
 			None,

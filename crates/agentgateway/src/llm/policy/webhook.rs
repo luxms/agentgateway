@@ -300,6 +300,39 @@ pub(super) async fn send_response(
 	Ok(parsed)
 }
 
+pub(super) async fn send_request_with_limit(
+	client: &PolicyClient,
+	webhook: &Webhook,
+	context: EvaluationContext<'_>,
+	http_headers: &HeaderMap,
+	messages: Vec<Message>,
+	limit: Option<usize>,
+) -> anyhow::Result<GuardrailsPromptResponse> {
+	let Some(limit) = limit else {
+		return send_request(client, webhook, context, http_headers, messages).await;
+	};
+	let body = GuardrailsPromptRequest {
+		body: PromptMessages { messages },
+	};
+	let request = build_request(
+		&body,
+		REQUEST_PATH,
+		webhook,
+		context,
+		http_headers,
+		Some(limit),
+	)?;
+	let client = client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail);
+	let response = webhook
+		.target
+		.call(&client, prepare_guardrail_request(&client, request))
+		.await
+		.map_err(|error| remote_guard::call_error(error, Some(limit)))?;
+	let value = remote_guard::read_json(response, limit).await?;
+	validate_bounded_action(&value, "messages")?;
+	remote_guard::decode(value)
+}
+
 pub(super) async fn send_response_with_limit(
 	client: &PolicyClient,
 	webhook: &Webhook,
@@ -330,6 +363,11 @@ pub(super) async fn send_response_with_limit(
 		.await
 		.map_err(|error| remote_guard::call_error(error, Some(limit)))?;
 	let value = remote_guard::read_json(response, limit).await?;
+	validate_bounded_action(&value, "choices")?;
+	remote_guard::decode(value)
+}
+
+fn validate_bounded_action(value: &serde_json::Value, field: &str) -> anyhow::Result<()> {
 	let action = value
 		.get("action")
 		.and_then(serde_json::Value::as_object)
@@ -341,7 +379,7 @@ pub(super) async fn send_response_with_limit(
 		!mask
 			|| action
 				.get("body")
-				.and_then(|body| body.get("choices"))
+				.and_then(|body| body.get(field))
 				.is_some_and(serde_json::Value::is_array),
 		"invalid buffered webhook mask shape"
 	);
@@ -355,7 +393,7 @@ pub(super) async fn send_response_with_limit(
 			|| (reject && key == "status_code")),
 		"invalid buffered webhook action shape"
 	);
-	remote_guard::decode(value)
+	Ok(())
 }
 
 #[cfg(test)]

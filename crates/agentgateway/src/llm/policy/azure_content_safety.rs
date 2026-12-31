@@ -251,7 +251,11 @@ async fn send_content_safety_request<Req: Serialize, Resp: serde::de::Deserializ
 	if let Some(limit) = limit {
 		let value = remote_guard::read_json(resp, limit).await?;
 		anyhow::ensure!(
-			value.get("categoriesAnalysis").is_some() || value.get("blocklistsMatch").is_some(),
+			if path == "text:detectJailbreak" {
+				value.get("jailbreakAnalysis").is_some()
+			} else {
+				value.get("categoriesAnalysis").is_some() || value.get("blocklistsMatch").is_some()
+			},
 			"invalid buffered Azure analysis result"
 		);
 		return remote_guard::decode(value);
@@ -288,16 +292,6 @@ async fn send_content_safety_request<Req: Serialize, Resp: serde::de::Deserializ
 // ---------------------------------------------------------------------------
 // Analyze Text
 // ---------------------------------------------------------------------------
-
-pub async fn send_analyze_text(
-	client: &PolicyClient,
-	claims: Option<Claims>,
-	root: &AzureContentSafety,
-	config: &AnalyzeTextConfig,
-	text: &str,
-) -> anyhow::Result<AnalyzeTextResponse> {
-	send_analyze_text_with_limit(client, claims, root, config, text, None).await
-}
 
 pub(super) async fn send_analyze_text_with_limit(
 	client: &PolicyClient,
@@ -365,12 +359,13 @@ pub(super) async fn send_analyze_text_with_limit(
 // Detect Jailbreak
 // ---------------------------------------------------------------------------
 
-pub async fn send_detect_jailbreak(
+pub(super) async fn send_detect_jailbreak_with_limit(
 	client: &PolicyClient,
 	claims: Option<Claims>,
 	root: &AzureContentSafety,
 	config: &DetectJailbreakConfig,
 	text: &str,
+	limit: Option<usize>,
 ) -> anyhow::Result<DetectJailbreakResponse> {
 	let request_body = DetectJailbreakRequest {
 		text: text.to_string(),
@@ -390,7 +385,7 @@ pub async fn send_detect_jailbreak(
 		api_version,
 		&request_body,
 		"jailbreak detection",
-		None,
+		limit,
 	)
 	.await?;
 

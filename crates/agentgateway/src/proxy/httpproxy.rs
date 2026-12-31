@@ -642,6 +642,16 @@ fn streaming_response_guard_plan(
 	match guard.streaming {
 		Mode::Disabled => Ok(Plan::Disabled),
 		Mode::Enabled => {
+			if input_format == InputFormat::Realtime
+				&& guard
+					.request
+					.iter()
+					.any(|g| g.scope.contains(&agent_llm::ContentScope::ToolInput))
+			{
+				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+					strng::literal!("Realtime request ToolInput guards are not supported"),
+				)));
+			}
 			if let Some(capability) =
 				llm::policy::VerifiedBuiltinSequence::from_tool_guards(&guard.response)
 			{
@@ -1897,8 +1907,22 @@ impl HTTPProxy {
 				.llm
 				.as_deref()
 				.and_then(|p| p.prompt_guard.clone())
-				.filter(|g| g.streaming.is_enabled())
-			{
+				.filter(|g| g.streaming.is_enabled() && (!g.request.is_empty() || !g.response.is_empty()))
+				.filter(|_| {
+					log
+						.llm_request
+						.as_ref()
+						.is_some_and(|r| r.input_format == InputFormat::Realtime)
+				}) {
+				// The protected parser only accepts unextended WebSocket frames.
+				if resp
+					.headers()
+					.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+				{
+					return Err(ProxyError::ProcessingString(
+						"guarded Realtime does not support WebSocket extensions".into(),
+					));
+				}
 				let policy_client = self
 					.policy_client()
 					.with_parent_extensions(resp.extensions());
@@ -3474,6 +3498,16 @@ async fn send_backend_call(
 						)
 						.map_err(ProxyError::Processing)?;
 					if route_type == RouteType::Realtime {
+						if llm_request_policies
+							.llm
+							.as_deref()
+							.and_then(|p| p.prompt_guard.as_ref())
+							.is_some_and(|g| {
+								g.streaming.is_enabled() && (!g.request.is_empty() || !g.response.is_empty())
+							}) {
+							// Disable optional compression only on the guarded upgrade path.
+							req.headers_mut().remove(header::SEC_WEBSOCKET_EXTENSIONS);
+						}
 						let request_model = http::as_url(req.uri())
 							.map_err(ProxyError::Processing)?
 							.query_pairs()
