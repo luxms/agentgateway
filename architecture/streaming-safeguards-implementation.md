@@ -1053,3 +1053,44 @@ pnpm build
 Node 26.13.0/pnpm 12.18.0 differ from repository pins; no toolchain/lockfile change. Default-member tests exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal early returns can exceed the reported ignored count. Native Chat and actual Messages-provider-to-Chat conversion are exercised with local providers. Signature-ID unit coverage is not a live Gemini tool-route claim. Browser configuration APIs are mocked. These are local results, not GitHub CI or deployment evidence.
 
 T2 incremental tools, other native tool protocols, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy remain open. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
+
+## SG-38 — Enabled Chat ToolInput-only built-in sequences
+
+Delivered in [f85f046b](https://github.com/luxms/agentgateway/commit/f85f046be67928069d21fe78118f51ad3f326d20) (shared decoded arguments, incremental jobs, runtime/tests) and [30775947](https://github.com/luxms/agentgateway/commit/30775947eba8b907207f838a2dab8478a8946e6c) (UI/schema). This T2a stage extends the admitted capability; it is not a claim that upstream previously promised this ToolInput contract. The [tool contract](streaming-safeguards-chat-tools.md#t2a-toolinput-only-enabled-inspection) defines limits and the still-required T2b mixed-scope follow-up.
+
+Explicit YAML `streaming: Enabled` admits client Chat Completions when every response guard selects only YAML `scope: [toolInput]` and uses only rules from the five reviewed built-ins. Mask/Reject/Audit, raw rule order/duplicates and original guard ordinals reuse the shared sequence engine. Mixed messages/tool lists, custom regex, remote ToolInput and other client tool protocols remain explicit unsupported cells; general local regex remains available in Buffered. Nonstreaming, Disabled and messages-only execution retain their existing paths.
+
+Chat has no per-tool done event. Argument bytes wait until their enclosing choice finishes; no-finish DONE streams wait for actual validated EOF. Metadata-only tool starts and safe earlier message events can progress. An unfinished call holds later ordered wire, including other choices. Each sealed JSON value exposes independent decoded string leaves to the existing Text/Finish/pending Card/Phone work. Temporary leaf channels and completed argument payloads retire; the configured guard ledger and bounded identity tombstones survive. A response may exceed B cumulatively while its live component limits fit. This is complete-tool-value inspection within a live stream, not arbitrary partial-JSON scanning.
+
+The shared T1/T2 decoded-argument representation retains original bytes and flat string-value/token records. It preserves keys, whitespace, exact numeric lexemes and known signed metadata. No synthetic wire events, second transport scheduler or second evaluator are introduced. A Mask match on a later signed call can still reject at an earlier configured guard, so ToolInput uses native-style settlement rather than the older messages-only Chat shortcut. Mask evidence uses the earliest original argument event and becomes prepared only after whole-call reconstruction and dependency settlement.
+
+Projection preflights every destination/dependency for changed and no-op calls. Exact JSON-string size deltas validate each final event and the final aggregate before any mutation; later fragment deletions can fund coalescing into the first fragment. It then moves the prepared string into the original destination. The projector tests use real admitted destinations and explicitly constrained private quotas/corrupt dependencies; they are invariant evidence, not claimed external exploit reproductions.
+
+Original arguments, original/current decoded leaves, scanner scratch, one Phone workspace, retained wire/event JSON and identity metadata have distinct documented component bounds. Untouched leaves reduce decoded-output allowance, not scanner workspace. The new two-500-byte-leaf/B1024 regression produced an inspection failure with the incorrect coupled workspace cap and passes with independent scanner/output accounting. Intermediate pipeline storage remains separately bounded; there is no total-RSS=B or hard CPU-preemption promise.
+
+Configured rejection and inspection failure deliver the Chat error envelope with clean HTTP EOF; the managed body's semantic-error reporter preserves failure observation. No successful DONE follows a failure. Actual H1/H2 tests cover delivery after a safe prefix. Provider-content logs are not claimed sanitized by the decoded sidecar.
+
+### Local validation — 2026-12-31
+
+- Final default-member Rust tests/benches/examples: **5,581 passed, 0 failed, 7 ignored**, 19 harnesses; **38 added tests/cases** relative to SG-37.
+- Added coverage: thirteen runtime functions (including 33 all-root/action subcases), two actual pending Card/Phone lifecycle tests, ten HTTP cases, eight adapter tests, one full-event-quota EOF test, two atomic projector tests and two capability/planner tests.
+- Warnings-denied Clippy, repository formatting and whitespace checks passed. Schema generation, UI lint/typecheck/Biome, **53 unit tests, ten focused browser cases**, production build passed. Final source/test/schema/UI hashes match the gate snapshot.
+
+The initial focused gate exposed two fixture assumptions: the wrong email marker spelling and an assertion that harmless converted tool identity metadata could not precede arguments. These were corrected without permitting argument bytes to escape. A second focused gate reproduced the new workspace-bound bug; all other selected runtime/HTTP cases passed. Final gates include both corrections, independent workspace accounting, atomic projection preflight and all-root coverage.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast chat_tool
+cargo run --locked --profile ci -p xtask -- schema
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+git diff --check
+# From ui/
+pnpm lint
+CI=1 pnpm test:e2e --grep 'buffered inspection|buffered Chat tool scope|Enabled Chat tool-only|global Enabled masks respect' --workers=2
+pnpm build
+```
+
+Rust 1.100.0 selected explicitly; Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default members exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, so internal skips can exceed ignored cases. HTTP providers and browser configuration APIs are mocked. Native Chat and actual Messages-provider-to-Chat conversion are exercised; other provider tool routes and live cloud compatibility are not inferred. These are local results, not GitHub CI or deployment evidence.
+
+Required next work remains T2b mixed-scope composition on this engine, other native tools, Realtime, transcript/continuation support, separate email-token restoration integration and recognizer accuracy. No upstream publication, main/dranik merge, deployment or production configuration change belongs to this stage.
