@@ -440,3 +440,5 @@ async fn multiguard_reference_cel_describes_only_selected_guard_not_log_history(
 		}
 	}
 }
+
+mod mixed_guard_reference_tests;
