@@ -302,7 +302,7 @@ export function GuardrailsPage() {
 										>
 											<p>
 												{policy.streaming === 'Buffered'
-													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
+													? 'Guarded Chat Completions and Responses replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
 														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions. Multiple Reject guards keep configuration-order precedence. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
@@ -539,27 +539,34 @@ function StreamingGuardDrawer(props: {
 				{mode === 'Buffered' ? (
 					<StatusBanner state="info" title="Buffered inspection requirements">
 						<p>
-							Guarded Chat Completions replies wait for the entire response and guard verdict before
-							sending headers or content. Configure an explicit finite route request timeout.
-							Original replies, assembled content and sanitized output must fit the response buffer
-							budgets. Exceeding a limit fails the request; it does not switch modes.
+							Guarded Chat Completions and Responses replies wait for the entire response and guard
+							verdict before sending headers or content. Configure an explicit finite route request
+							timeout. Original replies, assembled content and sanitized output must fit the
+							response buffer budgets. Exceeding a limit fails the request; it does not switch
+							modes.
 						</p>
 						<p>
-							Supports local rules and Bedrock guards over message content, refusal and simple
+							Supports local rules and Bedrock guards over message text, refusal and supported
 							reasoning. Webhooks inspect content only; they cannot inspect refusal or reasoning.
 							Google Model Armor and Azure Content Safety can reject or audit. Tool arguments are
-							excluded. Reasoning details, audio, content arrays, snapshots and token log
-							probabilities are unsupported. Signed reasoning cannot be masked. Changed fields are
-							replayed once in their first delta, with later fragments emptied. Remote replies and
-							mutations must fit the response buffer. Malformed or unrepresentable remote results
-							fail even with FailOpen.
+							excluded. Chat reasoning details, audio, content arrays and snapshots are unsupported.
+							Token log probabilities are unsupported. Signed or encrypted reasoning cannot be
+							masked. Remote replies and mutations must fit the response buffer. Malformed or
+							unrepresentable remote results fail even with FailOpen.
 						</p>
 						<p>
-							Protected streaming Responses, Anthropic, Gemini and Realtime operations are rejected
-							before provider dispatch. This includes Realtime with request-only guards. Unrelated
-							APIs, ordinary HTTP request guards and nonstreaming response guards retain their
-							existing behavior. Ordinary HTTP replies without response guards do not need
-							buffering.
+							Responses inspection covers text, refusal and reasoning parts, including supported
+							completed-part, item and final-response copies. Valid incomplete responses retain
+							their status and reason after inspection. Annotated text cannot be masked. Webhook
+							replacement requires one existing output-text part per changed message. Changed fields
+							are coalesced into an original text position and every later copy is updated
+							consistently.
+						</p>
+						<p>
+							Protected streaming Anthropic, Gemini and Realtime operations are rejected before
+							provider dispatch. This includes Realtime with request-only guards. Unrelated APIs,
+							ordinary HTTP request guards and nonstreaming response guards retain their existing
+							behavior. Ordinary HTTP replies without response guards do not need buffering.
 						</p>
 					</StatusBanner>
 				) : (
