@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::VerifiedMaskStage;
 use super::streaming_channel::{ChannelState, PendingProgress, StreamingBuiltin};
 use super::streaming_finite::extend_component;
 use super::streaming_projection::{ProjectionFragment, visit_projected};
@@ -25,6 +26,7 @@ enum Item {
 	Barrier { owner: u64, at: u64 },
 }
 struct Stage {
+	guard: usize,
 	detector: StreamingBuiltin,
 	scanner: ChannelState,
 	items: VecDeque<Item>,
@@ -35,6 +37,7 @@ struct Stage {
 	ended: bool,
 }
 struct FieldOutput {
+	event: u64,
 	fragments: VecDeque<Bytes>,
 	complete: bool,
 }
@@ -42,6 +45,12 @@ struct FieldOutput {
 struct Pending {
 	stage: usize,
 	finishing: bool,
+}
+
+/// One stage operation can affect several owners, but only one configured guard.
+pub(super) struct MaskEffect {
+	pub(super) guard: usize,
+	pub(super) event: Option<u64>,
 }
 
 pub(super) struct MaskPipeline {
@@ -59,6 +68,7 @@ pub(super) struct MaskPipeline {
 	edits: usize,
 	record_limit: usize,
 	edit_limit: usize,
+	effect: Option<MaskEffect>,
 	#[cfg(test)]
 	allocation_context: (usize, usize),
 }
@@ -68,19 +78,36 @@ impl MaskPipeline {
 		limit: usize,
 		detectors: Arc<[StreamingBuiltin]>,
 	) -> Result<Self, crate::http::Error> {
-		if detectors.len() < 2
-			|| detectors
+		Self::build(
+			limit,
+			detectors
+				.iter()
+				.map(|&detector| VerifiedMaskStage { detector, guard: 0 }),
+		)
+	}
+	pub(super) fn new_guarded(
+		limit: usize,
+		stages: &[VerifiedMaskStage],
+	) -> Result<Self, crate::http::Error> {
+		Self::build(limit, stages.iter().copied())
+	}
+	fn build(
+		limit: usize,
+		stages: impl ExactSizeIterator<Item = VerifiedMaskStage>,
+	) -> Result<Self, crate::http::Error> {
+		if stages.len() < 2
+			|| stages
 				.len()
 				.checked_mul(96)
 				.is_none_or(|charge| charge > limit)
 		{
 			return Err(failure("ordered Mask stage metadata budget exceeded"));
 		}
-		let stages = detectors
-			.iter()
-			.map(|&detector| Stage {
-				detector,
-				scanner: ChannelState::new(detector),
+		let stages = stages
+			.map(|stage| Stage {
+				guard: stage.guard,
+				detector: stage.detector,
+				scanner: ChannelState::new(stage.detector),
 				items: VecDeque::new(),
 				feed_index: 0,
 				queued_end: 0,
@@ -104,10 +131,15 @@ impl MaskPipeline {
 			edits: 0,
 			record_limit: (limit / 64).max(1),
 			edit_limit: (limit / 64).max(1),
+			effect: None,
 			#[cfg(test)]
 			allocation_context: (0, limit),
 		})
 	}
+	pub(super) fn take_mask_effect(&mut self) -> Option<MaskEffect> {
+		self.effect.take()
+	}
+
 	pub(super) fn observed(&self) -> u64 {
 		self.observed
 	}
@@ -168,7 +200,15 @@ impl MaskPipeline {
 		});
 	}
 
+	#[cfg(test)]
 	pub(super) fn register_field(&mut self, end: u64) -> Result<(), crate::http::Error> {
+		self.register_event_field(end, 0)
+	}
+	pub(super) fn register_event_field(
+		&mut self,
+		end: u64,
+		event: u64,
+	) -> Result<(), crate::http::Error> {
 		if self.input_field.is_some() || end <= self.observed || self.finish_requested {
 			return Err(failure("ordered Mask field sequence invalid"));
 		}
@@ -176,6 +216,7 @@ impl MaskPipeline {
 		self.fields.insert(
 			end,
 			FieldOutput {
+				event,
 				fragments: VecDeque::new(),
 				complete: false,
 			},
@@ -452,6 +493,7 @@ impl MaskPipeline {
 		index: usize,
 		edits: Vec<Range<u64>>,
 	) -> Result<(), crate::http::Error> {
+		let matched = !edits.is_empty();
 		for edit in edits {
 			if self.stages[index].detector.extends_components()
 				&& extend_component(self.stages[index].edits.back_mut(), &edit)
@@ -466,6 +508,12 @@ impl MaskPipeline {
 			self.edits += 1;
 		}
 		self.retire_edits(index);
+		if matched {
+			self.effect = Some(MaskEffect {
+				guard: self.stages[index].guard,
+				event: None,
+			});
+		}
 		Ok(())
 	}
 	fn retire_edits(&mut self, index: usize) {
@@ -492,13 +540,14 @@ impl MaskPipeline {
 		&self,
 		index: usize,
 		mut emit: impl FnMut(u64, Option<Bytes>) -> Result<(), crate::http::Error>,
-	) -> Result<(usize, usize, u64), crate::http::Error> {
+	) -> Result<(usize, usize, u64, Option<u64>), crate::http::Error> {
 		let stage = &self.stages[index];
 		let committed = stage.scanner.committed();
 		let mut consumed = 0usize;
 		let mut removed = 0usize;
 		let mut through = stage.projected;
 		let mut edit_position = 0;
+		let mut first_event: Option<u64> = None;
 		for item in &stage.items {
 			match item {
 				Item::Barrier { owner, at } if *at <= committed => {
@@ -529,6 +578,14 @@ impl MaskPipeline {
 							Ok(())
 						},
 					)?;
+					if changed {
+						let event = self
+							.fields
+							.get(&piece.owner)
+							.ok_or_else(|| failure("ordered Mask effect owner missing"))?
+							.event;
+						first_event = Some(first_event.map_or(event, |old| old.min(event)));
+					}
 					if !changed && !bytes.is_empty() {
 						emit(piece.owner, Some(bytes))?;
 					}
@@ -543,7 +600,7 @@ impl MaskPipeline {
 				_ => break,
 			}
 		}
-		Ok((consumed, removed, through))
+		Ok((consumed, removed, through, first_event))
 	}
 
 	fn project(
@@ -555,7 +612,7 @@ impl MaskPipeline {
 		let final_stage = index + 1 == self.stages.len();
 		let mut produced = 0usize;
 		let mut added = 0usize;
-		let (consumed, removed, through) = self.visit_ready(index, |_, bytes| {
+		let (consumed, removed, through, effect_event) = self.visit_ready(index, |_, bytes| {
 			if let Some(bytes) = bytes {
 				produced = produced
 					.checked_add(bytes.len())
@@ -649,6 +706,12 @@ impl MaskPipeline {
 			}
 		}
 		self.retire_edits(index);
+		if let Some(event) = effect_event {
+			self.effect = Some(MaskEffect {
+				guard: self.stages[index].guard,
+				event: Some(event),
+			});
+		}
 		Ok(true)
 	}
 

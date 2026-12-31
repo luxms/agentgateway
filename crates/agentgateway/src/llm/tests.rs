@@ -5890,3 +5890,5 @@ async fn provider_health_tracks_epp_failure_and_fail_open() {
 mod buffered_tests;
 
 mod multi_reject_plan_tests;
+
+mod mask_guard_plan_tests;

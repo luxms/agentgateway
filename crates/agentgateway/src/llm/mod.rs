@@ -3608,12 +3608,14 @@ impl AIProvider {
 			policy::StreamingResponseGuardPlan::Disabled
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_) => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
 		let verified_builtin = match &response_policies.streaming_prompt_guard {
 			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)) => {
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)) => {
 				let matches_policy = match plan {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
@@ -3621,6 +3623,10 @@ impl AIProvider {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
 						policy::VerifiedBuiltinRejectGuards::from_guards(&response_policies.prompt_guard)
 							.as_ref()
+							== Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
+						policy::VerifiedBuiltinMaskGuards::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
 					_ => unreachable!(),
@@ -3729,6 +3735,19 @@ impl AIProvider {
 					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
 						GuardedSseBody::verified_builtin_rejects(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
+						GuardedSseBody::verified_builtin_masks(
 							body,
 							guards,
 							capability,

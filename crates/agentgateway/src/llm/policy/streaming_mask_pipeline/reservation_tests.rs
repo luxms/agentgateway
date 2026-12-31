@@ -106,7 +106,7 @@ fn ordered_mask_reservation_preflight_defers_without_mutation_then_real_pipeline
 	assert_eq!(consumed_candidates, CANDIDATES);
 	assert_eq!(peak, CANDIDATES);
 	let mut produced = 0;
-	let (consumed, _, _) = pipeline
+	let (consumed, _, _, _) = pipeline
 		.visit_ready(0, |_, bytes| {
 			produced += bytes.map_or(0, |bytes| bytes.len());
 			Ok(())

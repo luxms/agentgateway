@@ -230,7 +230,19 @@ fn verified_guard_inheritance_validates_complete_policy_and_explicit_buffered_pr
 			(selected.clone(), ssn.clone()),
 			(ssn.clone(), selected.clone()),
 		] {
-			assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+			let merged = super::merge_prompt_guards(Some(shared.clone()), Some(model.clone()))
+				.unwrap()
+				.unwrap();
+			let compiled = llm::policy::VerifiedBuiltinMaskGuards::from_guards(&merged.response).unwrap();
+			assert_eq!(compiled.guard_count, 2);
+			assert_eq!(compiled.stages.len(), 2);
+			// A mixed-action attachment is still unsupported without explicit Buffered.
+			let mut mixed = model;
+			let llm::policy::ResponseGuardKind::Regex(rules) = &mut mixed.response[0].kind else {
+				unreachable!()
+			};
+			rules.action = llm::policy::Action::Reject;
+			assert!(super::merge_prompt_guards(Some(shared), Some(mixed)).is_err());
 		}
 		let mut buffered = selected;
 		buffered.streaming = llm::policy::PromptGuardStreamingMode::Buffered;
@@ -3584,5 +3596,44 @@ fn multi_reject_inherited_guards_keep_configured_rejection_precedence() {
 	assert_eq!(
 		merged.response[1].rejection.body.as_ref(),
 		b"model rejection"
+	);
+}
+
+#[test]
+fn mask_guard_inherited_guards_preserve_order_and_separate_outcomes() {
+	use llm::policy::{PromptGuard, StreamingBuiltin, VerifiedBuiltinMaskGuards, VerifiedMaskStage};
+	let parse = |rules| -> PromptGuard {
+		serde_json::from_value(
+			serde_json::json!({"streaming":"Enabled", "response":[{"regex":{"rules":rules}}]}),
+		)
+		.unwrap()
+	};
+	let merged = super::merge_prompt_guards(
+		Some(parse(
+			serde_json::json!([{"builtin":"email"},{"builtin":"ssn"}]),
+		)),
+		Some(parse(serde_json::json!([{"builtin":"email"}]))),
+	)
+	.unwrap()
+	.unwrap();
+	merged.validate().unwrap();
+	let compiled = VerifiedBuiltinMaskGuards::from_guards(&merged.response).unwrap();
+	assert_eq!(compiled.guard_count, 2);
+	assert_eq!(
+		compiled.stages.as_ref(),
+		&[
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 1
+			},
+		]
 	);
 }

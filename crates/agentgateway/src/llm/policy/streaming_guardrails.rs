@@ -47,7 +47,7 @@ use super::streaming_chat::{self, ChatTextField};
 use super::streaming_committed_chat::{Advance, CommittedChatInspection, PreparedRelease};
 use super::{
 	FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinGuard,
-	VerifiedBuiltinRejectGuards,
+	VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards,
 };
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -480,6 +480,11 @@ enum VerifiedGuardRecords {
 		client: PolicyClient,
 		recorded: bool,
 	},
+	Masks {
+		guards: Vec<ResponseGuard>,
+		client: PolicyClient,
+		recorded: bool,
+	},
 }
 
 struct VerifiedChat {
@@ -509,6 +514,8 @@ impl VerifiedChat {
 				debug_assert_eq!(action, GuardrailAction::Allow);
 				self.settle_reject_guards(None);
 			},
+			// Multiple Mask outcomes wait for valid completion or factual prepared effects.
+			VerifiedGuardRecords::Masks { .. } => {},
 		}
 	}
 	fn settle_reject_guards(&mut self, winner: Option<usize>) {
@@ -544,6 +551,42 @@ impl VerifiedChat {
 		}
 		*recorded = true;
 	}
+	fn flush_mask_guards(&mut self, completed: bool) {
+		let VerifiedGuardRecords::Masks {
+			guards,
+			client,
+			recorded,
+		} = &mut self.records
+		else {
+			return;
+		};
+		if *recorded {
+			return;
+		}
+		for (index, guard) in guards.iter().enumerate() {
+			let action = if completed {
+				if self.inspection.mask_guard_has_match(index) {
+					GuardrailAction::Mask
+				} else {
+					GuardrailAction::Allow
+				}
+			} else if self.inspection.mask_guard_was_prepared(index) {
+				GuardrailAction::Mask
+			} else {
+				continue;
+			};
+			super::record_guardrail(
+				Some(&self.guardrail_log),
+				GuardrailPhase::Response,
+				guard.kind.name(),
+				action,
+				None,
+			);
+			Policy::record_guardrail_trip(client, GuardrailPhase::Response, action);
+		}
+		*recorded = true;
+	}
+
 	fn record_empty_completion(&self) -> bool {
 		matches!(self.records, VerifiedGuardRecords::Rejects { .. })
 	}
@@ -559,6 +602,7 @@ impl VerifiedChat {
 			VerifiedGuardRecords::Rejects { guards, .. } => {
 				&guards[winner.expect("settled ordered rejection")]
 			},
+			VerifiedGuardRecords::Masks { .. } => unreachable!("pure Mask engine cannot reject"),
 		};
 		let body = guard
 			.rejection
@@ -583,6 +627,12 @@ impl InspectionEngine {
 		match self {
 			Self::Windows(window) => window.pending.len(),
 			Self::Chat(chat) => chat.inspection.pending_bytes(),
+		}
+	}
+
+	fn flush_aborted_masks(&mut self) {
+		if let Self::Chat(chat) = self {
+			chat.flush_mask_guards(false);
 		}
 	}
 
@@ -616,6 +666,13 @@ pin_project! {
 		// Owns the rate-limit logger; dropped only when this body is fully consumed,
 		// so telemetry is recorded at the correct time.
 		logger: Option<crate::llm::AmendOnDrop>,
+	}
+	impl PinnedDrop for GuardedSseBody {
+		fn drop(this: Pin<&mut Self>) {
+			// Publish factual prepared effects before the upstream body and logging owners
+			// are dropped, including cancellation without a final poll.
+			this.project().engine.flush_aborted_masks();
+		}
 	}
 }
 
@@ -810,6 +867,69 @@ impl GuardedSseBody {
 		body
 	}
 
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_builtin_masks(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinMaskGuards,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		agent_http::RawBody::new(Self::configured_verified_builtin_masks(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+		))
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn configured_verified_builtin_masks(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinMaskGuards,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
+		if guards.len() != capability.guard_count {
+			body.state =
+				GuardedBodyState::Failed(inspection_error("verified Chat mask guard count invalid"));
+			return body;
+		}
+		let inspection = match CommittedChatInspection::new_mask_guards(buffer_limit, capability) {
+			Ok(inspection) => inspection,
+			Err(error) => {
+				body.state = GuardedBodyState::Failed(error);
+				return body;
+			},
+		};
+		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
+			inspection,
+			records: VerifiedGuardRecords::Masks {
+				guards,
+				client,
+				recorded: false,
+			},
+			guardrail_log,
+			original,
+			llm,
+		}));
+		body
+	}
+
 	fn with_options(
 		inner: agent_http::RawBody,
 		evaluators: Vec<Box<dyn StreamingEvaluator>>,
@@ -990,6 +1110,7 @@ impl http_body::Body for GuardedSseBody {
 						GuardedBodyState::Done => None,
 						_ => unreachable!(),
 					};
+					this.engine.flush_aborted_masks();
 					this.inner.set(None);
 					this.held_wire.clear();
 					*this.consumed_bytes = 0;
@@ -1073,9 +1194,13 @@ impl http_body::Body for GuardedSseBody {
 							}
 							let queue = match ready {
 								Some(ready) => {
+									let through_event = ready.through_event;
 									match release_prepared(this.held_wire, this.consumed_bytes, this.wire_base, ready)
 									{
-										Ok(queue) => queue,
+										Ok(queue) => {
+											chat.inspection.mark_prepared(through_event);
+											queue
+										},
 										Err(error) => {
 											*this.state = GuardedBodyState::Failed(error);
 											continue;
@@ -1084,6 +1209,9 @@ impl http_body::Body for GuardedSseBody {
 								},
 								None => VecDeque::new(),
 							};
+							if complete {
+								chat.flush_mask_guards(true);
+							}
 							*this.state = GuardedBodyState::Flushing {
 								queue,
 								eof: complete,
@@ -2736,3 +2864,6 @@ mod ordered_mask_tests;
 
 #[cfg(test)]
 mod multiguard_tests;
+
+#[cfg(test)]
+mod mask_guard_tests;

@@ -14,12 +14,12 @@ pub(super) use ordered_observer::{
 };
 use serde_json::Value;
 
-use super::VerifiedBuiltinRejectGuards;
 use super::chat_events::{ChatEventState, FIELDS};
 use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins};
 use super::streaming_finite::extend_component;
 use super::streaming_mask_pipeline::MaskPipeline;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
+use super::{VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards};
 
 type Key = (u64, &'static str);
 
@@ -38,6 +38,7 @@ pub(super) enum Advance {
 
 pub(super) struct PreparedRelease {
 	pub through_wire: u64,
+	pub through_event: u64,
 	pub replacements: Vec<(Range<u64>, Bytes)>,
 	pub masked: bool,
 }
@@ -178,12 +179,24 @@ impl RejectGuardOrder {
 	}
 }
 
+#[derive(Default)]
+struct MaskEvidence {
+	hit: bool,
+	first_effect_event: Option<u64>,
+}
+struct MaskGuardLedger {
+	capability: VerifiedBuiltinMaskGuards,
+	evidence: Vec<MaskEvidence>,
+	prepared_through: Option<u64>,
+}
+
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
 	detectors: StreamingBuiltins,
 	ordered_mask: Option<Arc<[StreamingBuiltin]>>,
 	reject_guards: Option<RejectGuardOrder>,
+	mask_guards: Option<MaskGuardLedger>,
 	pipeline_records: usize,
 	limit: usize,
 	wire_limit: usize,
@@ -220,6 +233,7 @@ impl CommittedChatInspection {
 			detectors,
 			ordered_mask: None,
 			reject_guards: None,
+			mask_guards: None,
 			pipeline_records: 0,
 			limit,
 			wire_limit: limit
@@ -257,6 +271,76 @@ impl CommittedChatInspection {
 			.map_or(0, |charge| limit / charge);
 		inspection.ordered_mask = Some(order);
 		inspection
+	}
+
+	pub(super) fn new_mask_guards(
+		limit: usize,
+		capability: VerifiedBuiltinMaskGuards,
+	) -> Result<Self, crate::http::Error> {
+		// Nominal operation ledger plus per-channel stage metadata share one bound;
+		// this is not a claim about allocator bookkeeping or process RSS.
+		let ledger_charge = capability
+			.guard_count
+			.checked_mul(96)
+			.ok_or_else(|| error("verified Chat mask metadata budget exceeded"))?;
+		let channel_charge = capability
+			.stages
+			.len()
+			.checked_mul(96)
+			.filter(|charge| *charge > 0)
+			.ok_or_else(|| error("verified Chat mask metadata budget exceeded"))?;
+		if capability.guard_count < 2
+			|| capability.stages.len() < capability.guard_count
+			|| capability
+				.stages
+				.iter()
+				.any(|stage| stage.guard >= capability.guard_count)
+			|| ledger_charge
+				.checked_add(channel_charge)
+				.is_none_or(|charge| charge > limit)
+		{
+			return Err(error("verified Chat mask metadata budget exceeded"));
+		}
+		let mut inspection = Self::new(
+			limit,
+			capability.stages[0].detector.into(),
+			VerifiedAction::Mask,
+		);
+		inspection.max_channels = (limit - ledger_charge) / channel_charge;
+		inspection.mask_guards = Some(MaskGuardLedger {
+			evidence: (0..capability.guard_count)
+				.map(|_| MaskEvidence::default())
+				.collect(),
+			capability,
+			prepared_through: None,
+		});
+		Ok(inspection)
+	}
+	fn uses_mask_pipeline(&self) -> bool {
+		self.ordered_mask.is_some() || self.mask_guards.is_some()
+	}
+	pub(super) fn mark_prepared(&mut self, event: u64) {
+		if let Some(ledger) = &mut self.mask_guards {
+			ledger.prepared_through = Some(ledger.prepared_through.map_or(event, |old| old.max(event)));
+		}
+	}
+	pub(super) fn mask_guard_has_match(&self, index: usize) -> bool {
+		self
+			.mask_guards
+			.as_ref()
+			.expect("multiple Mask ledger")
+			.evidence[index]
+			.hit
+	}
+	pub(super) fn mask_guard_was_prepared(&self, index: usize) -> bool {
+		let ledger = self.mask_guards.as_ref().expect("multiple Mask ledger");
+		ledger.evidence[index]
+			.first_effect_event
+			.is_some_and(|event| {
+				ledger
+					.prepared_through
+					.is_some_and(|prepared| event <= prepared)
+			})
 	}
 
 	pub(super) fn new_reject_guards(
@@ -439,7 +523,10 @@ impl CommittedChatInspection {
 										if !order.needed(detector) { channel.text.member_mut(index).deactivate(0); }
 									}
 								}
-								if let Some(order) = &self.ordered_mask {
+								if let Some(ledger) = &self.mask_guards {
+									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new_guarded(
+										self.limit, &ledger.capability.stages)?));
+								} else if let Some(order) = &self.ordered_mask {
 									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(self.limit, order.clone())?));
 								}
 								entry.insert(channel)
@@ -453,7 +540,7 @@ impl CommittedChatInspection {
 						if let Some(pipeline) = channel.text.ordered_mask_mut() {
 							pipeline.set_limits(self.max_fields.saturating_sub(self.pipeline_records - channel.pipeline_records),
 								self.max_fields.saturating_sub(self.edits - channel.pipeline_edits));
-							pipeline.register_field(end)?;
+							pipeline.register_event_field(end, id)?;
 							self.pipeline_records = self.pipeline_records - channel.pipeline_records + pipeline.record_count();
 							channel.pipeline_records = pipeline.record_count();
 						}
@@ -519,7 +606,7 @@ impl CommittedChatInspection {
 
 	#[cfg(test)]
 	fn observe_ordered(&self) {
-		if self.ordered_mask.is_none() {
+		if !self.uses_mask_pipeline() {
 			return;
 		}
 		let mut snapshot = OrderedSnapshot {
@@ -546,7 +633,7 @@ impl CommittedChatInspection {
 	}
 
 	fn candidate_limit(&self) -> usize {
-		if self.ordered_mask.is_some()
+		if self.uses_mask_pipeline()
 			|| self.detectors.len() > 1
 			|| self
 				.detectors
@@ -560,7 +647,7 @@ impl CommittedChatInspection {
 	}
 
 	fn channel_budget(&self, retained: usize) -> Result<usize, crate::http::Error> {
-		if self.ordered_mask.is_some()
+		if self.uses_mask_pipeline()
 			|| self.detectors.len() > 1
 			|| matches!(
 				self.detectors.single(),
@@ -620,7 +707,23 @@ impl CommittedChatInspection {
 
 	fn account_channel(&mut self, key: Key, before: usize) -> Result<(), crate::http::Error> {
 		let channel = self.channels.get_mut(&key).expect("registered channel");
-		if let Some(pipeline) = channel.text.ordered_mask() {
+		if let Some(pipeline) = channel.text.ordered_mask_mut() {
+			if let Some(effect) = pipeline.take_mask_effect()
+				&& let Some(ledger) = &mut self.mask_guards
+			{
+				let evidence = ledger
+					.evidence
+					.get_mut(effect.guard)
+					.ok_or_else(|| error("verified Chat Mask effect guard invalid"))?;
+				evidence.hit = true;
+				if let Some(event) = effect.event {
+					evidence.first_effect_event = Some(
+						evidence
+							.first_effect_event
+							.map_or(event, |old| old.min(event)),
+					);
+				}
+			}
 			self.pipeline_records =
 				self.pipeline_records - channel.pipeline_records + pipeline.record_count();
 			self.edits = self.edits - channel.pipeline_edits + pipeline.edit_count();
@@ -1133,6 +1236,7 @@ impl CommittedChatInspection {
 		if ids.is_empty() {
 			return Ok(None);
 		}
+		let through_event = *ids.last().expect("nonempty prepared prefix");
 		for id in ids {
 			let event = self.events.remove(&id).expect("prepared retained event");
 			if let Some(mask) = event.mask {
@@ -1155,6 +1259,7 @@ impl CommittedChatInspection {
 		}
 		Ok(Some(PreparedRelease {
 			through_wire,
+			through_event,
 			masked: !replacements.is_empty(),
 			replacements,
 		}))

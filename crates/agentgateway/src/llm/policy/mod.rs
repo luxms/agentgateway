@@ -365,6 +365,14 @@ impl PromptGuard {
 
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		self.validate_fragment()?;
+		let verified_mask = self.streaming.is_enabled()
+			&& (matches!(
+				self.verified_builtin(),
+				Some(VerifiedBuiltinGuard {
+					action: VerifiedAction::Mask,
+					..
+				})
+			) || VerifiedBuiltinMaskGuards::from_guards(&self.response).is_some());
 		for (index, guard) in self.response.iter().enumerate() {
 			if !self.streaming.is_disabled()
 				&& guard
@@ -376,15 +384,10 @@ impl PromptGuard {
 			}
 			if self.streaming.is_enabled()
 				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
-				&& !matches!(
-					self.verified_builtin(),
-					Some(VerifiedBuiltinGuard {
-						action: VerifiedAction::Mask,
-						..
-					})
-				) {
+				&& !verified_mask
+			{
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use one messages guard with ordered SSN, Canadian SIN, credit-card, email or phone Mask rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use messages guards containing only ordered SSN, Canadian SIN, credit-card, email or phone Mask rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -476,6 +479,54 @@ impl VerifiedBuiltinRejectGuards {
 	}
 }
 
+/// A raw Mask rule and the configured guard whose outcome it contributes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedMaskStage {
+	pub(crate) detector: StreamingBuiltin,
+	pub(crate) guard: usize,
+}
+
+/// Multiple pure Mask guards compiled into one ordered pipeline. Guard boundaries
+/// and duplicate rules remain significant for mutation and per-guard outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinMaskGuards {
+	pub(crate) stages: Arc<[VerifiedMaskStage]>,
+	pub(crate) guard_count: usize,
+}
+
+impl VerifiedBuiltinMaskGuards {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		if guards.len() < 2 {
+			return None;
+		}
+		let mut stages = Vec::new();
+		for (guard, configured) in guards.iter().enumerate() {
+			let capability = configured.verified_builtin()?;
+			if capability.action != VerifiedAction::Mask {
+				return None;
+			}
+			if let Some(order) = capability.ordered_mask {
+				stages.extend(
+					order
+						.iter()
+						.map(|&detector| VerifiedMaskStage { detector, guard }),
+				);
+			} else {
+				stages.extend(
+					capability
+						.detectors
+						.iter()
+						.map(|detector| VerifiedMaskStage { detector, guard }),
+				);
+			}
+		}
+		Some(Self {
+			stages: stages.into(),
+			guard_count: guards.len(),
+		})
+	}
+}
+
 /// A request-specific plan, admitted before the provider is called.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum StreamingResponseGuardPlan {
@@ -486,6 +537,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltin(VerifiedBuiltinGuard),
 	/// Multiple built-in Reject guards with configuration-order verdict precedence.
 	VerifiedChatBuiltinRejects(VerifiedBuiltinRejectGuards),
+	/// Multiple built-in Mask guards in configuration order, with per-guard outcomes.
+	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},

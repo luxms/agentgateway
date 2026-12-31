@@ -669,6 +669,11 @@ fn streaming_response_guard_plan(
 					return Ok(Plan::VerifiedChatBuiltin(capability));
 				}
 				if let Some(capability) =
+					llm::policy::VerifiedBuiltinMaskGuards::from_guards(&guard.response)
+				{
+					return Ok(Plan::VerifiedChatBuiltinMasks(capability));
+				}
+				if let Some(capability) =
 					llm::policy::VerifiedBuiltinRejectGuards::from_guards(&guard.response)
 				{
 					return Ok(Plan::VerifiedChatBuiltinRejects(capability));
@@ -4604,6 +4609,16 @@ mod tests {
 			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
 		}
 		guard.response.push(guard.response[0].clone());
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::VerifiedChatBuiltinMasks(
+				llm::policy::VerifiedBuiltinMaskGuards::from_guards(&guard.response).unwrap()
+			)
+		);
+		let llm::policy::ResponseGuardKind::Regex(rules) = &mut guard.response[1].kind else {
+			unreachable!()
+		};
+		rules.action = llm::policy::Action::Reject;
 		assert!(select(&guard, llm::InputFormat::Completions, true).is_err());
 		guard.streaming = PromptGuardStreamingMode::Disabled;
 		assert_eq!(
@@ -4650,6 +4665,16 @@ mod tests {
 			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
 		}
 		guard.response.push(guard.response[0].clone());
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::VerifiedChatBuiltinMasks(
+				llm::policy::VerifiedBuiltinMaskGuards::from_guards(&guard.response).unwrap()
+			)
+		);
+		let llm::policy::ResponseGuardKind::Regex(rules) = &mut guard.response[1].kind else {
+			unreachable!()
+		};
+		rules.action = llm::policy::Action::Audit;
 		assert!(select(&guard, llm::InputFormat::Completions, true).is_err());
 		guard.streaming = PromptGuardStreamingMode::Disabled;
 		assert_eq!(
@@ -4815,6 +4840,59 @@ mod tests {
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, false).unwrap(),
 			Plan::Windowed
+		);
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::Disabled
+		);
+		guard.streaming = PromptGuardStreamingMode::Buffered;
+		assert!(
+			select(&guard, llm::InputFormat::Completions, true).is_err(),
+			"Buffered remains explicit and requires a deadline"
+		);
+	}
+
+	#[test]
+	fn mask_guard_plan_is_only_streamed_chat_and_preserves_order() {
+		use llm::policy::{StreamingResponseGuardPlan as Plan, VerifiedBuiltinMaskGuards};
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[
+				{"regex":{"action":"mask","rules":[{"builtin":"email"}]}},
+				{"regex":{"action":"mask","rules":[{"builtin":"ssn"}]}}
+			]
+		}))
+		.unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+		};
+		let expected = Plan::VerifiedChatBuiltinMasks(
+			VerifiedBuiltinMaskGuards::from_guards(&guard.response).unwrap(),
+		);
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			expected
+		);
+		guard.response.reverse();
+		assert_ne!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			expected
+		);
+		for format in [
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Detect(None),
+			llm::InputFormat::Realtime,
+		] {
+			assert!(
+				select(&guard, format, true).is_err(),
+				"unreviewed native masks must not fall back to windows"
+			);
+		}
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, false).unwrap(),
+			Plan::Disabled
 		);
 		guard.streaming = PromptGuardStreamingMode::Disabled;
 		assert_eq!(

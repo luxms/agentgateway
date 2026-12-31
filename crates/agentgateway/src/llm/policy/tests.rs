@@ -5312,7 +5312,7 @@ fn streaming_response_mask_validation() {
 }
 
 #[test]
-fn incremental_mask_requires_one_complete_builtin_guard() {
+fn incremental_mask_requires_complete_builtin_mask_policy() {
 	let ssn = serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}});
 	for action in [None, Some("mask")] {
 		let mut rule = ssn.clone();
@@ -5327,7 +5327,7 @@ fn incremental_mask_requires_one_complete_builtin_guard() {
 		guard.validate().unwrap();
 	}
 	for response in [
-		serde_json::json!([ssn.clone(), ssn.clone()]),
+		serde_json::json!([ssn.clone(), {"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
 		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
 		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
 		serde_json::json!([{"scope":["toolInput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
@@ -5697,5 +5697,82 @@ fn multi_reject_capability_never_promotes_other_policies() {
 		let guards: Vec<ResponseGuard> =
 			serde_json::from_value(serde_json::json!([first, second])).unwrap();
 		assert!(VerifiedBuiltinRejectGuards::from_guards(&guards).is_none());
+	}
+}
+
+#[test]
+fn mask_guard_capability_preserves_raw_order_duplicates_and_boundaries() {
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":response})).unwrap()
+	};
+	let guard = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}]}},
+		{"regex":{"action":"mask","rules":[{"builtin":"ssn"}]}}
+	]));
+	guard.validate().unwrap();
+	let compiled = VerifiedBuiltinMaskGuards::from_guards(&guard.response).unwrap();
+	assert_eq!(compiled.guard_count, 2);
+	assert_eq!(
+		compiled.stages.as_ref(),
+		&[
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 1
+			},
+		]
+	);
+	let moved_boundary = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"email"}]}},
+		{"regex":{"rules":[{"builtin":"ssn"},{"builtin":"email"},{"builtin":"ssn"}]}}
+	]));
+	assert_ne!(
+		Some(compiled.clone()),
+		VerifiedBuiltinMaskGuards::from_guards(&moved_boundary.response)
+	);
+	let mut reversed = guard.response.clone();
+	reversed.reverse();
+	assert_ne!(
+		Some(compiled),
+		VerifiedBuiltinMaskGuards::from_guards(&reversed)
+	);
+	assert!(VerifiedBuiltinMaskGuards::from_guards(&guard.response[..1]).is_none());
+	assert!(VerifiedBuiltinMaskGuards::from_guards(&[]).is_none());
+	assert!(
+		guard.response[0].verified_builtin().is_some(),
+		"singleton retains its existing path"
+	);
+}
+
+#[test]
+fn mask_guard_capability_never_promotes_mixed_custom_empty_or_other_scopes() {
+	let first = serde_json::json!({"regex":{"rules":[{"builtin":"email"}]}});
+	for second in [
+		serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"rules":[{"pattern":"secret"}]}}),
+		serde_json::json!({"regex":{"rules":[]}}),
+		serde_json::json!({"scope":["toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[first,second]}))
+				.unwrap();
+		assert!(VerifiedBuiltinMaskGuards::from_guards(&guard.response).is_none());
+		assert!(
+			guard.validate().is_err(),
+			"unsupported masks must not fall back to windows"
+		);
 	}
 }
