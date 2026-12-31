@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects one SSN, Canadian SIN, credit-card, email or phone Reject or Mask rule incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
+														? 'Enabled inspects built-in Reject rules in one messages guard, or one built-in Mask rule, incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -554,11 +554,11 @@ function StreamingGuardDrawer(props: {
 					<StatusBanner state="warn" title="Streaming inspection limitations">
 						<p>
 							Enabled inspects Chat Completions incrementally when the effective response policy
-							contains exactly one built-in SSN, Canadian SIN, credit-card, email or phone rule
-							using Reject or Mask in the messages scope. Safe text is released while unresolved
-							candidates remain held. This covers content, refusal and simple reasoning fields for
-							Reject. Mask supports content and refusal; nonempty reasoning is rejected. Tools and
-							copied output fields are not covered.
+							contains one messages guard using built-in SSN, Canadian SIN, credit-card, email or
+							phone rules with Reject. Mask supports exactly one built-in rule. Safe text is
+							released while unresolved candidates remain held. This covers content, refusal and
+							simple reasoning fields for Reject. Mask supports content and refusal; nonempty
+							reasoning is rejected. Tools and copied output fields are not covered.
 						</p>
 						<p>
 							Email Mask replaces a matched address with {'<EMAIL_ADDRESS>'}; it does not restore

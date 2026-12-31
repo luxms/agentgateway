@@ -2654,7 +2654,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		if (mode === 'Enabled') {
 			await expect(
 				page.getByText(
-					/contains exactly one built-in SSN, Canadian SIN, credit-card, email or phone rule using Reject or Mask/
+					/contains one messages guard using built-in SSN, Canadian SIN, credit-card, email or phone rules with Reject/
 				)
 			).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
@@ -2997,5 +2997,32 @@ test('response guard editor permits masks promoted to Buffered by every model', 
 				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
 			]
 		}
+	});
+});
+
+test('streaming guardrail settings preserve a multi-detector Reject guard', async ({ page }) => {
+	const config = emptyConfig();
+	const response = [
+		{
+			regex: {
+				action: 'reject',
+				rules: ['email', 'ssn', 'caSin', 'creditCard', 'phoneNumber', 'email'].map(builtin => ({
+					builtin
+				}))
+			}
+		}
+	];
+	(config.llm as Record<string, unknown>).policies = { guardrails: { response } };
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+	await expect(page.getByText(/Mask supports exactly one built-in rule/)).toBeVisible();
+	await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
+	await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: { streaming: 'Enabled', response }
 	});
 });
