@@ -3,7 +3,7 @@
 Maintainer quick reference: [fix list and review map](streaming-safeguards-review-map.md).
 
 > [!IMPORTANT]
-> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds limited [Buffered Chat Completions](streaming-safeguards-buffered.md) and [incremental SSN/SIN/card/email Reject/Mask](streaming-safeguards-incremental.md) capabilities. The broader incremental guarantees below remain targets. Containment fixes and narrow verified cells do not make every Enabled configuration safe at every boundary.
+> **Target architecture, with staged implementation.** The base `main` revision `bca645ec` supports `streaming: Disabled | Enabled`. This branch adds limited [Buffered Chat Completions](streaming-safeguards-buffered.md) and [incremental SSN/SIN/card/email/phone Reject/Mask](streaming-safeguards-incremental.md) capabilities. The broader incremental guarantees below remain targets. Containment fixes and narrow verified cells do not make every Enabled configuration safe at every boundary.
 
 This design was prepared with substantial AI assistance and independent agent review. Implementation status and release gates belong in the [implementation plan](streaming-safeguards-implementation.md); acceptance criteria belong in the [test plan](streaming-safeguards-tests.md).
 

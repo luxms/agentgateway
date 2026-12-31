@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email commitments and single-rule source edits implemented; composed mutation maps remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card/email Reject and content/refusal Mask, including progressive connected-card lists and email domains, implemented; other detectors, reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card/email/phone Reject and content/refusal Mask implemented, including progressive connected-card lists, email domains and resumable phone candidates; reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -433,9 +433,9 @@ The full suite initially exposed an old SG-06 fixture assumption: 1,024 bare loc
 
 PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible beyond the six ignored tests. Browser configuration APIs were mocked. GitHub CI remains unreported; these are local checks. No upstream publication, release merge, deployment or production configuration change was performed. Phone commitment, ordered mixed pipelines, reasoning masking, additional protocols/tools/Realtime, remote Buffered mutations and separate token-restoration integration remain open.
 
-### Next detector — phone streaming (not admitted)
+### Phone preparation before SG-18
 
-The [phone contract](streaming-safeguards-phone.md) traces the actual bounded candidate regex and its whole-candidate dynamic-programming evaluator. It distinguishes consumed raw prefixes from returned number spans and recommends reusing the existing evaluator with a persistent raw cursor. Its UTF-8 width, raw-selection, oracle, scheduling and resource gates must pass before admission. The evaluator prerequisite below is implemented; the phone scanner and wire capability remain open. This is not an accuracy change.
+The [phone contract](streaming-safeguards-phone.md) traces the actual bounded candidate regex and its whole-candidate dynamic-programming evaluator. It distinguishes consumed raw prefixes from returned number spans and recommends reusing the existing evaluator with a persistent raw cursor. Its UTF-8 width, raw-selection, oracle, scheduling and resource gates must pass before admission. At this preparation point, only the evaluator prerequisite below was implemented; the scanner and wire capability were still open. The SG-18 section records subsequent integration separately. This is not an accuracy change.
 
 
 ## S4 phone prerequisite — Shared resumable candidate evaluator
@@ -461,3 +461,43 @@ The optimized source harness verified eight fixed complete-recognizer oracles an
 Independent architect and test-engineer reviews found no publication blocker. Future admission must still enforce raw-candidate bounds and retained evaluator accounting, checked absolute offsets, a per-poll row yield including finish/DONE, and complete-source/Buffered/HTTP parity. Cold library initialization remains non-preemptible in this primitive. Phone still uses its existing window path where previously supported, and no incremental Phone Mask is newly admitted. The delivered-fix list remains SG-01–SG-17; this prerequisite is not presented as a fixed streaming phone issue.
 
 UI and public schemas are unchanged; SG-17 UI results remain the latest UI evidence and were not rerun. PostgreSQL/Keycloak dependencies were not enabled; internal skips may exist beyond the ignored count. GitHub CI remains unreported. No upstream publication, release merge, deployment or production configuration change was performed.
+
+
+## S4 increment — Whole-candidate phone streaming (SG-18)
+
+SG-18 integrates the [phone contract](streaming-safeguards-phone.md) into the shared Chat engine for an exact singleton messages-scope `phoneNumber` Reject/Mask rule under explicit YAML `streaming: Enabled`. This uses the original raw regex, regional parser and whole-candidate DP; it changes streaming commitment and scheduling, not recognition accuracy. Engine/tests are in [`e2a23fca`](https://github.com/luxms/agentgateway/commit/e2a23fca), with UI admission/regressions in [`9a75fd0b`](https://github.com/luxms/agentgateway/commit/9a75fd0b).
+
+A persistent raw cursor retains consumed prefixes and failed raw candidates across compaction. Real predecessor context prevents synthetic source-start matches. A conservative 1026-byte horizon bounds future raw-match influence; original-source edits are emitted only after the complete selected candidate's DP finishes. The shared scheduler drains one pending channel and yields after each actual row, including choice finish, DONE and EOF. It retains one active evaluator and boxes phone state so earlier detector channels do not inherit its inline size.
+
+Aggregate retained source uses the existing operation budget `B`; one evaluator has a separate derived `MAX_PHONE_WORK_BYTES` logical allowance checked before allocation. UTF-8-aligned feeds take at most 4096 bytes and remaining source capacity. This avoids an arbitrary half-budget split that made large deltas consume evaluator capacity unnecessarily. The charge covers logical candidate/word/DP/result storage, not allocator capacity, parser internals or process RSS. Cold library initialization remains non-preemptible; one row is not a hard wall-clock bound.
+
+### SG-18 local validation — 2026-12-31
+
+The focused gate passed **31 unit tests and six actual HTTP tests**, with one deliberately ignored manual timing probe. Eight scanner tests cover exact spans and source commitment; eight guarded-body tests cover Buffered parity, wire partitions, real row counts, lifecycle and small-budget grouping. Six HTTP cases cover late continuation, progressive Mask and early Reject. The complete earlier recognizer remains an oracle, backed by fixed original-result contracts from the preparation commits.
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,043 passed, 0 failed, 7 ignored**, 19 standard harnesses; benches/examples completed successfully |
+| Gateway unit / integration harnesses | **3,103 / 487 passed** |
+| All-target Clippy with disallowed-method/field checks | Passed without warnings |
+| Repository Rust formatting and `git diff --check` | Passed |
+| UI lint, typecheck, schema generation and Biome | Passed; **53 unit tests** |
+| Selected streaming/Buffered browser cases | **23 unique cases passed**: 22 in the initial group plus the remaining case on an unchanged retry |
+| UI production build | Passed |
+
+The initial browser run timed out waiting for the streaming editor in the existing tool-scope Buffered case. That same case passed unchanged on retry; the other 22 cases passed in the initial run. Final hashes for all 18 modified Rust/test/UI files matched those used by the full suite and lint checks. Rust 1.100.0 was explicitly selected in PATH.
+
+The seventh ignored test remains the manual phone timing probe, executed separately during the prerequisite stage; its historical optimized measurements are not a new gateway performance benchmark. PostgreSQL/Keycloak dependencies were not enabled, and internal skips remain possible beyond the ignored count. Browser configuration APIs were mocked. GitHub CI remains unreported; these are local checks. No upstream publication, release merge, deployment or production configuration change was performed.
+
+Initial compile/test runs caught test type errors, malformed choices-array fixtures and an overly strict no-output assertion. The final assertion permits only an exact original prefix ending before the first complete-recognizer match, preserving the sensitive-prefix invariant while allowing proven harmless text. No production behavior was changed to accommodate those fixture corrections.
+
+The UI admits explicit/default singleton Phone Mask while retaining unsupported mixed-rule and Buffered-promotion regression cases. Phone Mask uses `<PHONE_NUMBER>` and is not reversible token restoration. Reject inspects content/refusal/simple reasoning channels independently; Mask supports only content/refusal and rejects nonempty reasoning. Other valid custom/mixed/Audit Enabled policies remain legacy windows outside this guarantee. Unsupported Mask combinations remain rejected; Buffered is never selected automatically.
+
+
+## Next composition slice — planned, not implemented
+
+Independent architecture review identified one messages-scope Regex guard containing several built-in **Reject** rules as the smallest next capability, initially SSN plus Canadian SIN. With one guard and no mutation, an accepted finding has the same configured rejection body and one guard outcome regardless of which rule finds it. Feed the same original field slices to the existing scanners and release only their minimum committed frontier. Sum retained scanner state under the existing operation budget; do not clone the body wrapper or multiply the allowed source retention by rule count.
+
+Ordered Mask and multiple-guard policies need a separate design. Rules within a Mask guard inspect the previous replacement, and later guards inspect the preceding guard's mutated response. For example, SSN then Email masking of `123456789@example.com` produces `<SSN>@example.com`, while Email then SSN produces `<EMAIL_ADDRESS>`. A union of matches from original text cannot preserve those semantics. Multiple Reject guards also have ordered rejection-body and logging precedence: a later guard may find a match before an earlier guard reaches its verdict.
+
+The first composition gate must compare both rule orders and duplicates with complete/Buffered evaluation; cover all delta and HTTP splits, real Unicode boundaries, independent channels, safe progress limited by the slowest scanner, exact unchanged wire, aggregate quotas, terminal errors/cancellation, and the original configured rejection/CEL body with one recorded outcome. Existing mixed Mask/Audit/custom/remote behavior stays outside the new guarantee. Later phone membership must retain one active workspace and one actual DP row per poll. No silent Buffered fallback is permitted.

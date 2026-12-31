@@ -154,7 +154,7 @@ Run each selected fixture in one frame, per-event frames, every two-part split, 
 - Long harmless output is released progressively; a test that buffers the entire response does not satisfy incremental completion. A long unresolved candidate may stall or fail at its budget, but must never flush on timeout to appear responsive.
 - Include slow consumers, many channels, evaluator delays, pending-event saturation and large input frames. Validate retained structures and high-water accounting; a payload-byte bound alone is not proof of a process RSS cap.
 
-Enable a detector/action/protocol capability only after its complete gate passes. SG-17 establishes the exact singleton email Reject/Mask Chat capability; phone remains outside the verified incremental contract until its whole-candidate and evaluator-cost gates pass. Card/SSN/SIN finite pattern lengths still require genuine left/right lexical context. This does not admit the broader Audit or ordered multi-rule targets above.
+Enable a detector/action/protocol capability only after its complete gate passes. SG-17 establishes the exact singleton email Reject/Mask Chat capability; SG-18 adds singleton phone after its whole-candidate, evaluator-cost and guarded-body gates. Card/SSN/SIN finite pattern lengths still require genuine left/right lexical context. This does not admit the broader Audit or ordered multi-rule targets above.
 
 ## S5 — Tools, additional protocols and Realtime
 
@@ -294,7 +294,7 @@ The [email contract](streaming-safeguards-email.md) targets the stored ASCII pat
 - Cover full component slots, closure with no further text, adjacent matches, multiple choices and fields, Buffered parity, unchanged wire, bytewise HTTP, errors, cancellation and truthful outcomes. A finish-only event must release the old component's accounting slot once its source was released.
 - HTTP fixtures must gate provider continuation on real client observation of harmless Reject output or a Mask marker; mocks must exercise the gateway's actual configured response buffer limit. A separate paused-provider fixture sends 1,024 local-part characters without a domain and requires both actions to withhold all content until the domain arrives. Reject then emits only the exact configured error event; Mask emits exactly one marker.
 - Preserve SG-06 transport scheduling coverage in two cases: its original explicit custom regex and 1,024-character window, plus the verified email detector with an equally sized prefix terminated by a real space. An unresolved local run is not a safe release fixture for the verified detector.
-- Admission tests cover exact singleton selection, implicit Mask, effective inherited policies, unsupported scopes/mixed rules and client protocol preflight. UI tests keep unsupported-phone and Buffered-promotion regressions while admitting email.
+- Admission tests cover exact singleton selection, implicit Mask, effective inherited policies, unsupported scopes/mixed rules and client protocol preflight. UI tests keep unsupported mixed-rule and Buffered-promotion regressions while admitting each proven singleton detector.
 
 This gate does not certify reversible token restoration, phone detection, mixed-rule pipelines or native protocols. Existing finite/card tests must retain their assertions after any internal enum relocation.
 
@@ -308,3 +308,18 @@ This gate validates the reusable evaluator; it does not admit a streaming phone 
 - Check zero, one and many rows; exact completion; completed-resume idempotence; refusal of premature result extraction; borrowed/owned input; independent source lifetime; Unicode offsets and different resume groupings. Complete recognition and resumable work must execute one shared algorithm.
 - Keep an ignored observational timing probe for ten bounded candidate shapes. Assert each fixture is exactly one complete raw candidate and record actual per-row samples rather than dividing whole duration by word count. Measure cold whole-candidate calls separately; do not add wall-clock pass/fail thresholds.
 - Before later admission, add production-body poll tests counting actual evaluated rows (at most one per poll), including finish_reason across four fields, DONE over multiple channels and multiple pending candidates at EOF. Verify wake/resume progress, source holdback, cancellation ownership and checked absolute offset translation. These body/scanner gates are not supplied by the row-unit tests.
+
+
+### Incremental phone integration gate
+
+The [phone contract](streaming-safeguards-phone.md) uses one persistent raw regex cursor and the same resumable whole-candidate evaluator as complete recognition. The evaluator prerequisite alone is not evidence of streaming safety.
+
+- Compare exact original-byte spans with the complete recognizer over every scalar cut of named candidates, Unicode contexts, the actual 771-byte raw bound, invalid raw candidates, repeated compaction and genuine source-start anchoring. A failed raw candidate must remain consumed.
+- Finish all DP rows before emitting any edit or finding. Preserve the fixed later-word witness, and test exact edit quotas with multiple results from one candidate: sufficient quota returns all results; insufficient quota fails without returning a partial list.
+- Charge aggregate retained source against the operation's existing buffer limit `B`. Account separately for one active evaluator's derived `MAX_PHONE_WORK_BYTES` logical workspace before allocation. Test retirement, exact source exhaustion, checked offsets and one-large-delta versus smaller-delta equivalence with a dense candidate at `B=4096`. These are component accounting tests, not allocator/RSS measurements.
+- Exercise the actual guarded body against the Buffered oracle with logical delta partitions, whole/event/bytewise transport and every two-way HTTP byte partition. Verify independent choices/fields, unchanged controls, trailers, parser/duplicate-key errors, metadata-only outcomes and no output after terminal failure.
+- Count actual evaluator rows inside `Body::poll_frame`, rather than counting calls to a wrapper. Each poll executes at most one DP row; pending work wakes and resumes through choice finish, DONE, multiple fields and multiple raw candidates at EOF. Cancellation while a row is pending drops the upstream owner without inventing a verdict or releasing held source.
+- Use gated HTTP fixtures for Reject and Mask when later words/digits change the complete phone match, progressive Mask beyond the working budget, and early Reject. The provider may advance only after the client observes the intended safe output.
+- Admit only a singleton messages-scope phone rule for streamed Chat Completions. Test inherited policies, default Mask, explicit actions and client protocol preflight. UI tests must admit this singleton while retaining mixed-rule and Buffered-promotion negative assertions.
+
+This gate does not certify phone accuracy, mixed-rule ordering, reasoning mutation, other native protocols or reversible token restoration. Buffered remains an explicit operator choice.

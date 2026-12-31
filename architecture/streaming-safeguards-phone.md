@@ -1,7 +1,7 @@
-# Incremental phone detector: proposed implementation contract
+# Incremental phone detector: implementation and acceptance contract
 
 > [!IMPORTANT]
-> **Streaming capability not implemented or admitted.** The shared complete-candidate evaluator and resumable row primitive are implemented; scanner, scheduler, retention and wire-level acceptance gates remain open. Do not enable a phone capability until those gates pass. Reuse the existing Chat transport/projector; no phone-accuracy changes or generic regex framework. The [implementation plan](streaming-safeguards-implementation.md) records delivered capabilities separately.
+> **Implemented and locally validated on the feature branch (SG-18).** The phone scanner, resumable scheduler, resource accounting and singleton admission pass the scanner, guarded-body and HTTP gates recorded in the implementation plan. GitHub CI and broader protocol coverage remain unverified. Earlier evaluator measurements below describe the preparatory source harness, not gateway HTTP performance. The implementation reuses the existing Chat transport/projector without changing phone accuracy. The [implementation plan](streaming-safeguards-implementation.md) records delivered capabilities and validation separately.
 
 ## Actual source semantics
 
@@ -28,18 +28,18 @@ Quantifiers count characters, not bytes:
 - In the locked `regex-syntax 0.8.12` table (`src/unicode_tables/general_category.rs::SPACE_SEPARATOR`), every `Space_Separator` is at/below U+3000. The current `regex-automata 0.4.19` dependency uses that table. The largest tail scalar is therefore three bytes. Actual current bounds are **767 bytes for capture 2** and **771 bytes for the full match**. A fixture reaching this raw bound is a four-byte non-digit prefix followed by `+1` and 255 U+3000 spaces; it need not be a valid phone number.
 - A table-version-independent conservative full bound is **1026 bytes**: 4 + 1 + 1 + 255×4. Using that bound avoids silently becoming unsafe if a future Unicode table adds a supplementary-plane Zs character.
 
-Recommendation: start with conservative 1026 for the proof and ordinary budgets, while testing the current actual 771-byte raw case. If choosing 771 for latency/resource reasons, explicitly pin/test the Unicode-class maximum so dependency updates force revalidation. Do not call a conservative bound an actual accepted-phone length.
+The implementation uses the conservative 1026-byte bound and retains the actual 771-byte case as an oracle fixture. This is a raw-regex bound, not an accepted-phone length. Reducing it to match the current Unicode table would require a separate dependency-sensitive proof.
 
 ## Preserve one raw cursor and share the candidate evaluator
 
-Unlike email, phone already has a finite raw candidate bound and one pattern. A concrete `PhoneScanner` with one checked original-byte raw cursor is enough; a second handwritten FSM would duplicate the regex and its consumed-prefix behavior.
+Unlike email, phone has a finite raw candidate bound and one pattern. `streaming_phone.rs::PhoneCommitState` stores one original-byte raw cursor and one pending whole-candidate evaluation. It uses the existing regex rather than duplicating its consumed-prefix grammar.
 
-Shared evaluator and remaining scanner work:
+Shared recognition and source coordinates:
 
 1. The active candidate regex is now a shared module-level static. Its pattern text is unchanged.
 2. `PhoneRecognizer::evaluate_candidate(run: regex::Match)` now drains the same `PhoneCandidateEvaluation::resume_row` method that a streaming caller can resume. The state borrows complete-response input or owns a candidate through `Cow<str>`, stores word byte ranges, and preserves the original score/choice arrays, reverse row order, regional checks, strict tie rule and final reconstruction. `finish` returns no result before all rows complete. Complete `recognize` retains its original sort/dedup. Do not add a second DP or regional parser for streams.
 3. The scanner uses offset-aware `captures_at`, records capture 0's start/end separately from capture 2, and advances the saved raw cursor to capture 0's end before candidate evaluation. Invalid candidates still consume the cursor.
-4. Map evaluator results from local capture/context offsets to checked original offsets. Only returned phone spans become edits; capture 1 is merely scanner context.
+4. The owned streaming candidate is evaluated at local base zero. Its returned byte ranges are mapped to original source offsets with checked arithmetic, and must end within the consumed raw capture. Only returned phone spans become edits; capture 1 is merely scanner context.
 
 Keep the real preceding scalar in the source context, but search at the saved raw cursor/context-search offset. Never prepend that scalar as new searchable input: that could reuse a non-digit prefix already consumed by the previous match. Never let a compacted buffer's index zero become an artificial `^` start. Only the original stream's zero offset may use that branch.
 
@@ -47,7 +47,7 @@ Keep the real preceding scalar in the source context, but search at the saved ra
 
 Use a source frontier S at a UTF-8 boundary at/before N−1026, or N at genuine completion. Finalize a raw match only when its **full match start < S**, or at completion. Then its entire possible raw body and the context needed to fix greedy selection are present. All earlier possible raw matches are also settled.
 
-After every settled raw match, advance the cursor to its full end, even if the DP returns no result. When there is no further settled candidate, advance the cursor to at least S, preserving a larger consumed-match end. Only then publish S. This is the card cursor principle applied to one capture-bearing regex, not an arbitrary-regex promise.
+The raw cursor advances to each settled match’s full end before evaluation, even if the DP later returns no result. Commitment waits for every row and the complete result. After each candidate, it can advance to the smaller of S and that raw end; the scanner then handles later candidates. When no further settled candidate remains, it commits S and preserves any larger consumed-match cursor. This applies the card cursor principle to one capture-bearing regex; it does not make arbitrary regexes eligible.
 
 A settled raw candidate's DP output is immutable. Reject can terminate on any returned number. Mask can queue the returned original spans and reuse the projector even if a span ends beyond S. Returned spans within a DP solution are nonoverlapping; future raw candidates cannot overlap the already consumed full candidate. Phone does not need email's indefinitely open-domain identity.
 
@@ -55,29 +55,25 @@ A possible later optimization is to finalize a raw candidate as soon as a real c
 
 ## Limits and cooperative work
 
-Retained source context is finite under cursor compaction; allow UTF-8 alignment and the preceding scalar on top of the selected raw bound. Preserve aggregate channel context, raw wire, JSON, field/component and output budgets. Do not retain long invalid raw chains merely to remember iterator advancement.
+The effective response buffer limit `B` bounds aggregate retained phone source bytes across channels. This includes the real predecessor kept after compaction. Each input step takes a UTF-8-aligned prefix of at most 4096 bytes and at most the remaining source capacity. Pending work drains before more source is admitted. A long source can therefore progress through several steps even when it arrives in one provider delta; source admission does not reserve an arbitrary half of `B` for evaluation.
 
-Phone evaluation is substantially more expensive than the SSN/card scans. A capture can contain many words, and the DP examines up to six-word spans across seven regions. This is still bounded, but a 4 KiB input quantum is **not** evidence of acceptable poll latency. Parse-cost profiling must accompany the source proof.
+The single active evaluator has a **separate derived logical workspace cap**, `pii::MAX_PHONE_WORK_BYTES`. Before making the owned candidate copy, `PhoneCandidateEvaluation::owned_charge` checks the candidate dimensions and accounts for candidate text, word ranges, score/choice slots, retained matched strings, transient regional best matches and result/range vectors. The upper dimensions come from the existing regex: at most 1022 candidate bytes, 257 scalars, 129 words and 130 score/choice slots. A tentative match stores at most 32 matched bytes plus the fixed entity label. Only one pending channel can own this workspace at a time.
 
-Count completed raw candidates before evaluating them, including invalid candidates, and cap work per scheduling step. Use the reviewed positive raw minimum (at least seven bytes, conservatively including the initial zero-width-prefix case) when deriving an input quantum; do not use the number of final accepted phone spans as the work count. A small raw candidate may still evaluate multiple spans, and EOF can expose several previously held candidates at once.
+Thus phone source plus evaluator retention is bounded logically by `B + MAX_PHONE_WORK_BYTES`, in addition to the existing event, metadata, mapping, raw-wire and output budgets. Workspace does not compete with unrelated future source bytes for `B`; otherwise identical text could fail merely because it arrived in a larger delta. The workspace limit is an internal derived constant, not a new configuration setting or a minimum allowed `B`. Very small source budgets can still exhaust before the conservative frontier advances. Retained edit capacity is checked independently; a completed candidate can yield several disjoint phone spans.
 
-Implementation ordering for cost:
+> [!IMPORTANT]
+> These are logical component budgets, not process-RSS bounds. Allocator capacity, parser internals and library metadata are not included in the evaluator charge. Source allocation and workspace are released on terminal completion or operation cancellation. `ChannelState` boxes only its phone variant, so the larger pending evaluator does not enlarge every SSN, SIN, card or email channel.
 
-- Benchmark the existing evaluator on bounded worst-case captures first (many short words, repeated near-valid numbers, six-word combinations, varied regional parses).
-- A whole candidate is too coarse for cooperative work in the measured fixtures. Use the shared **one-row resume primitive**, with at most six proposed spans and seven regional checks per span. Drain one active candidate before accepting another field/channel; retain its source until all rows and reconstruction complete. Do not drop DP alternatives or regions, rely on a wall-clock check after expensive work, or create an unbounded task queue.
-- Keep candidate-work quota separate from retained edit-slot capacity. A candidate may produce several disjoint phone spans; charge those actual queued spans before insertion. An operation that genuinely exceeds retained mapping capacity still fails closed.
+## Shared scheduler and terminal work
 
-This performance gate is part of readiness, not an optional warning to add after enabling the cell.
+A whole phone candidate is too expensive to use as one scheduling unit in the measured fixtures below. The complete recognizer and streaming scanner use the same `PhoneCandidateEvaluation::resume_row`: one original reverse-word DP row, with at most six proposed spans and seven regional checks per span. Results become available only after every row completes; no alternatives or regions are dropped.
 
-## Resumable scheduler seam still required
+The existing Chat engine retains one pending channel and its target frontier. A resume performs at most one row, or a separate raw-scan/setup step. After an actual row, the private `Advance::WorkYield` result makes the shared body wake and return `Pending` immediately; its usual 32-step loop cannot multiply the number of rows in one poll. A finalized Reject may terminate immediately instead. Input for another field or channel waits until the pending work is drained. No second body or SSE parser is introduced.
 
-A small input quantum alone does not solve fairness. At genuine EOF, a conservative 1,026-byte tail can expose many previously withheld raw candidates. The existing explicit choice-completion path also visits four fields, and the body permits 32 semantic steps per poll. Neither limit proves an acceptable phone evaluator batch.
+The same path handles choice `finish_reason`, `[DONE]` and final transport draining. Choice completion visits field keys separately; terminal processing keeps a channel pending until all its raw candidates and DP rows finish. This matters because EOF may expose many candidates in the retained tail. The operation cannot complete or release affected source while that work remains. Successful terminal completion clears the retained source; cancellation drops the owned evaluator and upstream owner through the shared lifecycle.
 
-The intended integration is one concrete pending phone evaluation, with its selected raw interval, checked absolute cursor and target source frontier. A private `WorkYield` result from the existing Chat advance path should make the shared body wake and return Pending after one evaluated row. Do not introduce another body or transport parser. Choice completion and DONE must retain their current field/channel until all pending rows and raw candidates finish. Only then advance terminal state and release the corresponding source; cancellation drops the owned evaluator with the rest of the operation.
-
-The constructor currently receives complete-buffer `usize` offsets. The streaming scanner must evaluate its owned candidate at local base zero and map results to absolute source offsets with checked arithmetic. It must not pass unchecked absolute stream offsets into this helper.
-
-A selected raw candidate has at most 257 scalars, so it has at most 129 words and 130 score/choice slots. Charge the owned candidate, word/score/choice allocations and tentative result strings, not just original text bytes. One final number occupies at most 32 matched bytes plus the fixed entity label. The scanner integration must establish the exact logical accounting and aggregate bound before admission; this row refactor alone does not enforce a streaming memory limit.
+> [!NOTE]
+> One row is a cooperative work unit, not a wall-clock guarantee. Candidate setup, JSON parsing and serialization remain bounded synchronous work; the final-row step also counts and reconstructs the complete result. A row cannot preempt an individual regional parser call or cold library initialization. The historical cost measurements below keep these limits explicit; actual guarded-body tests additionally verify row counts per poll, including terminal draining and cancellation.
 
 ### Measured evaluator cost — 2026-12-31
 
@@ -102,11 +98,13 @@ The probe asserts that every fixture is exactly one complete regex-selected cand
 
 ## Admission and shared engine
 
-Add only the exact single `phoneNumber` rule, Reject/Mask, messages scope, client Chat Completions once ready. Keep the current field contract: four simple fields for Reject; content/refusal for Mask, rejecting nonempty reasoning. The marker is `<PHONE_NUMBER>`.
+The implementation selects the phone engine for exactly one effective response guard with messages scope, exactly one YAML `builtin: phoneNumber` rule, YAML `action: reject` or `action: mask`, and the existing YAML setting `streaming: Enabled`. The client operation must be streamed Chat Completions, including providers translated into that client format. This is the narrow capability delivered by SG-18; it is not a claim of upstream or released-package availability.
 
-Phone can live in the closed channel-state selection alongside finite/card and email, or in the finite implementation if its capture/DP scanner remains explicit. Do not force it through card's `find_at`-only helper, which loses capture 2 and the consumed prefix. Reuse source offset/projection primitives where they are genuinely identical. Keep one admitted capability and one transport body constructor.
+Reject inspects each choice’s `content`, `refusal`, `reasoning` and `reasoning_content` as independent channels. Mask supports `content` and `refusal`; nonempty reasoning terminates the operation without releasing that event. Mask uses the fixed `<PHONE_NUMBER>` marker and original-source edits through the existing projector. It does not restore original values. Tool payloads and vendor metadata remain outside messages scope.
 
-## Required oracle and adversarial tests
+Other valid Enabled custom, mixed or Audit policies retain the legacy window path and do not inherit this proof. Unsupported Enabled Mask combinations are rejected. Ordinary non-streaming phone recognition is unchanged. There is no new public setting, default or execution mode, and no automatic fallback to Buffered. [Buffered](streaming-safeguards-buffered.md) remains an explicit choice.
+
+## Runtime acceptance gates
 
 - All current phone fixtures, especially adjacent numbers, international formats, tabs and newline boundaries. Compare exact spans and full Mask output with the unchanged complete recognizer/Buffered path.
 - Every delta split and HTTP byte split of candidate prefixes, parentheses/plus signs, digits and Unicode Zs. Distinguish the leading consumed scalar from capture 2; include a four-byte prefix and real-stream-start `^` behavior after repeated compaction.
@@ -116,4 +114,4 @@ Phone can live in the closed channel-state selection alongside finite/card and e
 - No candidate-prefix disclosure before an immutable whole-candidate verdict; progressive safe output and Mask after commitment; exact source offsets with Unicode, interleaved channels and several accepted numbers from one raw candidate.
 - Retained-state retirement on long safe/invalid lists, genuine quota exhaustion, fair pending work and fallible EOF completion. Gated HTTP, cancellation, controls/BOM/CRLF/trailers and truthful guard outcomes must pass alongside all previous detectors.
 
-This stage preserves current phone behavior; it neither improves phone accuracy nor claims support for arbitrary contextual regexes or remote guards.
+SG-18 has eight scanner tests, eight actual guarded-body tests and six HTTP cases, including dense-candidate grouping at `B=4096` and exact multiple-result edit quotas. The full local workspace regression suite passed; detailed counts and environment limitations are recorded in the [implementation evidence](streaming-safeguards-implementation.md#s4-increment--whole-candidate-phone-streaming-sg-18). The change neither improves phone accuracy nor certifies arbitrary contextual regexes, mixed policies, remote guards or other native protocols.
