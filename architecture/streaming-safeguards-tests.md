@@ -405,3 +405,17 @@ The [pure-Mask contract](streaming-safeguards-mask-guards.md) extends the existi
 - UI must preserve raw order, guard boundaries, duplicates and default/explicit Mask. Adding a second Mask guard must save; mixed-action controls remain rejected. UI APIs in browser fixtures are mocked, not deployment evidence.
 
 No new request-timeout test, real access-log sink test or RSS measurement is claimed by these gates. The observer-on-drop fixture covers the managed-body ownership seam, while additional-channel metadata accounting is source-reviewed alongside tested minimum-constructor bounds. Full shared-path regressions remain required.
+
+
+### Mixed built-in guard gate (SG-25)
+
+Use the [mixed-guard contract](streaming-safeguards-mixed-guards.md) and actual complete evaluator as the semantic oracle. This gate adds ordered Mask/Reject/Audit, singleton/pure Audit and global Audit retirement without changing the recognizers.
+
+- Cover all 25 detector pairs across seven action boundaries, fixed transformed-text anchors, duplicates, multiple rules, independent semantic/HTTP cuts, and exact visited guard outcomes.
+- A later Reject must wait for an earlier future Mask/Audit hit or valid negative completion; an earlier future Reject must win. When all preceding outcomes are already positive, rejection can settle without EOF.
+- Global Audit completion must free dormant channel tails, preserve later guard input and drain newly actionable pieces without a second scanner workspace. Count actual Phone rows and test cancellation during pending Card/Phone operations.
+- Check sparse abort reachability and observer Drop order: Audit needs a stable hit, Mask needs prepared original-event evidence, and ordinary outcomes after an unresolved earlier Reject are omitted.
+- Suppression must remain bounded beyond the buffer size, retire dead stages/replay metadata, and preserve active source offsets, finish continuation and DONE-versus-EOF semantics.
+- Preserve pure Mask/Reject paths, scope/native negatives, explicit Buffered admission and exact runtime action/boundary consistency after inheritance. UI permits built-in mixed guards while preserving custom-mask rejection.
+
+Executed counts, failures and source-only review limitations are recorded in the implementation plan, not inferred from this acceptance list.
