@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::streaming_email::EmailCommitState;
 use super::streaming_finite::{FiniteBuiltin, FiniteCommitState};
-use super::streaming_phone::{PhoneCommitState, PhoneProgress};
+use super::streaming_phone::PhoneCommitState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingBuiltin {
@@ -69,6 +69,12 @@ impl StreamingBuiltin {
 	pub(super) fn extends_components(self) -> bool {
 		matches!(self, Self::CreditCard | Self::Email)
 	}
+}
+
+pub(super) struct PendingProgress {
+	pub(super) edits: Vec<Range<u64>>,
+	pub(super) rejected: bool,
+	pub(super) evaluated_row: bool,
 }
 
 pub(super) enum ChannelState {
@@ -212,7 +218,7 @@ impl ChannelState {
 	) -> Result<bool, crate::http::Error> {
 		match self {
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
-			Self::Finite(s) => s.append_reject(text, budget, limit),
+			Self::Finite(s) => s.begin_reject(text, budget, limit),
 			Self::Email(s) => s.append_reject(text, budget, limit),
 			Self::Phone(s) => {
 				s.begin(text, budget)?;
@@ -228,7 +234,7 @@ impl ChannelState {
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
-			Self::Finite(s) => s.append_mask(text, budget, limit),
+			Self::Finite(s) => s.begin_mask(text, budget, limit),
 			Self::Email(s) => s.append_mask(text, budget, limit),
 			Self::Phone(s) => {
 				s.begin(text, budget)?;
@@ -243,7 +249,7 @@ impl ChannelState {
 	) -> Result<bool, crate::http::Error> {
 		match self {
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
-			Self::Finite(s) => s.finish_reject(budget, limit),
+			Self::Finite(s) => s.begin_finish_reject(budget, limit),
 			Self::Email(s) => s.finish_reject(budget, limit),
 			Self::Phone(s) => {
 				s.begin_finish(budget)?;
@@ -258,7 +264,7 @@ impl ChannelState {
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
-			Self::Finite(s) => s.finish_mask(budget, limit),
+			Self::Finite(s) => s.begin_finish_mask(budget, limit),
 			Self::Email(s) => s.finish_mask(budget, limit),
 			Self::Phone(s) => {
 				s.begin_finish(budget)?;
@@ -283,10 +289,18 @@ impl ChannelState {
 		}
 	}
 
+	#[cfg(test)]
+	pub(super) fn pending_allocation_limit(&self) -> Option<usize> {
+		match self {
+			Self::Finite(state) => state.pending_allocation_limit(),
+			_ => None,
+		}
+	}
 	pub(super) fn has_pending_work(&self) -> bool {
 		match self {
 			Self::RejectSet(states) => states.iter().any(Self::has_pending_work),
 			Self::Phone(state) => state.has_pending(),
+			Self::Finite(state) => state.has_pending_work(),
 			_ => false,
 		}
 	}
@@ -296,10 +310,27 @@ impl ChannelState {
 		reject: bool,
 		budget: usize,
 		limit: usize,
-	) -> Result<PhoneProgress, crate::http::Error> {
-		let Self::Phone(state) = self else {
-			unreachable!("only phone channels retain evaluator work");
-		};
-		state.resume(reject, budget, limit)
+	) -> Result<PendingProgress, crate::http::Error> {
+		match self {
+			Self::Finite(state) => {
+				// Its immutable context was reserved at begin and is already counted in
+				// retained source. Other channels cannot grow until this operation drains.
+				let progress = state.resume_card(reject, limit)?;
+				Ok(PendingProgress {
+					edits: progress.edits,
+					rejected: progress.rejected,
+					evaluated_row: false,
+				})
+			},
+			Self::Phone(state) => {
+				let progress = state.resume(reject, budget, limit)?;
+				Ok(PendingProgress {
+					edits: progress.edits,
+					rejected: progress.rejected,
+					evaluated_row: progress.evaluated_row,
+				})
+			},
+			_ => unreachable!("scheduler selects a member with pending work"),
+		}
 	}
 }

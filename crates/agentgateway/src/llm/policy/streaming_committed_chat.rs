@@ -418,6 +418,21 @@ impl CommittedChatInspection {
 		if let Some(pending) = active.pending_channel {
 			let before = self.channels[&pending.key].text.retained_len();
 			let budget = self.member_budget(pending.key, pending.detector_index)?;
+			#[cfg(test)]
+			super::streaming_finite::set_allocation_scope(
+				super::streaming_finite::FiniteAllocationScope {
+					aggregate_retained: self.pending_bytes,
+					budget: self.limit,
+					working_limit: self.channels[&pending.key]
+						.text
+						.member(pending.detector_index)
+						.pending_allocation_limit()
+						.unwrap_or(budget),
+					finishing: pending.finishing,
+					context_retained: true,
+				},
+			);
+
 			let candidate_limit = self.candidate_limit();
 			let channel = self
 				.channels
@@ -431,13 +446,31 @@ impl CommittedChatInspection {
 					budget,
 					candidate_limit,
 				)?;
-			channel.insert_edits(progress.edits, &mut self.edits, self.max_fields, false)?;
+			channel.insert_edits(
+				progress.edits,
+				&mut self.edits,
+				self.max_fields,
+				self
+					.detectors
+					.iter()
+					.nth(pending.detector_index)
+					.expect("pending detector")
+					.extends_components(),
+			)?;
 			if !channel.text.has_pending_work() {
-				channel.finished |= pending.finishing;
 				active.pending_channel = None;
 			}
 			self.account_channel(pending.key, before)?;
 			if progress.rejected {
+				return Ok(Advance::Rejected);
+			}
+			if active.pending_channel.is_none()
+				&& pending.finishing
+				&& self.finish_members(
+					pending.key,
+					pending.detector_index + 1,
+					&mut active.pending_channel,
+				)? {
 				return Ok(Advance::Rejected);
 			}
 			self.resolve(pending.key);
@@ -515,6 +548,7 @@ impl CommittedChatInspection {
 					budget: self.limit,
 					working_limit,
 					finishing: false,
+					context_retained: false,
 				},
 			);
 			let blocked = match self.action {
@@ -593,6 +627,15 @@ impl CommittedChatInspection {
 		key: Key,
 		pending: &mut Option<PendingChannel>,
 	) -> Result<bool, crate::http::Error> {
+		self.finish_members(key, 0, pending)
+	}
+
+	fn finish_members(
+		&mut self,
+		key: Key,
+		start_index: usize,
+		pending: &mut Option<PendingChannel>,
+	) -> Result<bool, crate::http::Error> {
 		let Some(channel) = self.channels.get(&key) else {
 			return Ok(false);
 		};
@@ -600,9 +643,9 @@ impl CommittedChatInspection {
 			return Ok(false);
 		}
 		let candidate_limit = self.candidate_limit();
-		// Canonical phone-last order leaves at most one asynchronous member. Other
-		// finishes are bounded detector operations; a phone row always resumes later.
-		for (index, detector) in self.detectors.iter().enumerate() {
+		// Stop at the first asynchronous member and resume from its successor after
+		// its context has drained. Card and Phone workspaces never overlap.
+		for (index, detector) in self.detectors.iter().enumerate().skip(start_index) {
 			let before = self.channels[&key].text.retained_len();
 			let budget = self.member_budget(key, index)?;
 			if self.detectors.len() > 1
@@ -622,6 +665,7 @@ impl CommittedChatInspection {
 					budget: self.limit,
 					working_limit: budget,
 					finishing: true,
+					context_retained: false,
 				},
 			);
 			match self.action {
@@ -655,6 +699,10 @@ impl CommittedChatInspection {
 				});
 			}
 			self.account_channel(key, before)?;
+			if pending.is_some() {
+				self.resolve(key);
+				return Ok(false);
+			}
 		}
 		if pending.is_none() {
 			self

@@ -2565,3 +2565,6 @@ mod reject_set_tests;
 
 #[cfg(test)]
 mod finite_budget_tests;
+
+#[cfg(test)]
+mod delimiter_tests;

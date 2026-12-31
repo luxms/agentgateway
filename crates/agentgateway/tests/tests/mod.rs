@@ -26,6 +26,7 @@ mod timeout;
 mod tls;
 mod waypoint;
 
+mod llm_streaming_delimiter;
 mod llm_streaming_phone;
 
 mod llm_streaming_reject_set;

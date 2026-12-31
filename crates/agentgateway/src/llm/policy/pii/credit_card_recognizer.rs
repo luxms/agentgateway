@@ -11,7 +11,26 @@ pub(in crate::llm::policy) struct CardScanner {
 	cursors: Vec<u64>,
 }
 
+pub(in crate::llm::policy) struct CardDrain {
+	pub edits: Vec<std::ops::Range<u64>>,
+	pub stable_end: u64,
+	pub complete: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+	static DRAIN_COUNTERS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
 impl CardScanner {
+	#[cfg(test)]
+	pub fn drain_counters() -> (usize, usize, usize) {
+		DRAIN_COUNTERS.with(std::cell::Cell::get)
+	}
+	#[cfg(test)]
+	pub fn reset_drain_counters() {
+		DRAIN_COUNTERS.with(|counts| counts.set((0, 0, 0)));
+	}
 	pub fn new() -> Self {
 		Self {
 			cursors: vec![0; super::CC.recognizer.pattern_count()],
@@ -30,6 +49,7 @@ impl CardScanner {
 
 	/// `source_base` is the original offset at `search_start` (after the context scalar).
 	/// Return accepted source spans whose starts precede the proven stable frontier.
+	#[cfg(test)]
 	pub fn scan(
 		&mut self,
 		text: &str,
@@ -39,6 +59,22 @@ impl CardScanner {
 		terminal: bool,
 		limit: usize,
 	) -> Result<Vec<std::ops::Range<u64>>, &'static str> {
+		let progress = self.drain_step(text, search_start, source_base, stable_end, terminal, limit)?;
+		if !progress.complete {
+			return Err("finite builtin candidate span limit exceeded");
+		}
+		Ok(progress.edits)
+	}
+
+	pub fn drain_step(
+		&mut self,
+		text: &str,
+		search_start: usize,
+		source_base: u64,
+		stable_end: u64,
+		terminal: bool,
+		limit: usize,
+	) -> Result<CardDrain, &'static str> {
 		let patterns = &super::CC.recognizer;
 		if self.cursors.len() != patterns.pattern_count() {
 			return Err("card scanner pattern count mismatch");
@@ -60,40 +96,75 @@ impl CardScanner {
 		if !text.is_char_boundary(stable_at) {
 			return Err("card scanner stable frontier invalid");
 		}
-		let mut candidates = 0usize;
+		#[cfg(test)]
+		DRAIN_COUNTERS.with(|counts| {
+			let (calls, raw, peak) = counts.get();
+			counts.set((calls + 1, raw, peak));
+		});
+		// Build one bounded head per stored pattern, then only refill the consumed
+		// pattern. Re-searching all patterns after every raw match is quadratic.
+		let mut heads = (0..patterns.pattern_count())
+			.map(|pattern| {
+				self.next_raw(
+					pattern,
+					text,
+					search_start,
+					source_base,
+					source_end,
+					stable_end,
+				)
+			})
+			.collect::<Result<Vec<_>, _>>()?;
 		let mut accepted = Vec::new();
-		for (pattern, cursor) in self.cursors.iter_mut().enumerate() {
-			let next = (*cursor).max(source_base);
-			if next > source_end {
-				return Err("card scanner source cursor invalid");
-			}
-			let mut local = usize::try_from(next - source_base)
-				.ok()
-				.and_then(|n| n.checked_add(search_start))
-				.ok_or("card scanner search offset overflow")?;
-			while let Some(found) = patterns.find_pattern_at(pattern, text, local)? {
-				let absolute_start = source_base
-					.checked_add((found.start - search_start) as u64)
-					.ok_or("card scanner source offset overflow")?;
-				if !terminal && absolute_start >= stable_end {
-					break;
-				}
-				if candidates >= limit {
+		let mut candidates = 0;
+		loop {
+			let next = heads
+				.iter()
+				.enumerate()
+				.filter_map(|(pattern, head)| head.as_ref().map(|found| (pattern, found)))
+				.min_by_key(|(_, found)| found.start);
+			let Some((pattern, found)) = next else {
+				break;
+			};
+			if candidates == limit {
+				if limit == 0 {
 					return Err("finite builtin candidate span limit exceeded");
 				}
-				candidates += 1;
-				// Advancing before validation preserves captures_iter's invalid-match skipping.
-				*cursor = source_base
-					.checked_add((found.end - search_start) as u64)
-					.ok_or("card scanner source offset overflow")?;
-				local = found.end;
-				if luhn_checksum_is_valid(&text[found.clone()]) {
-					accepted.push(found);
-				}
+				break;
 			}
-			*cursor = (*cursor).max(stable_end);
+			let found = found.clone();
+			candidates += 1;
+			#[cfg(test)]
+			DRAIN_COUNTERS.with(|counts| {
+				let (calls, raw, peak) = counts.get();
+				counts.set((calls, raw + 1, peak.max(candidates)));
+			});
+			self.cursors[pattern] = source_base
+				.checked_add((found.end - search_start) as u64)
+				.ok_or("card scanner source offset overflow")?;
+			if luhn_checksum_is_valid(&text[found.clone()]) {
+				accepted.push(found);
+			}
+			heads[pattern] = self.next_raw(
+				pattern,
+				text,
+				search_start,
+				source_base,
+				source_end,
+				stable_end,
+			)?;
 		}
-		super::pattern_recognizer::coalesce_spans(accepted)
+		let next = heads.iter().flatten().map(|found| found.start).min();
+		let achieved = match next {
+			Some(start) => source_base
+				.checked_add((start - search_start) as u64)
+				.ok_or("card scanner source offset overflow")?,
+			None => stable_end,
+		};
+		for cursor in &mut self.cursors {
+			*cursor = (*cursor).max(achieved);
+		}
+		let edits = super::pattern_recognizer::coalesce_spans(accepted)
 			.into_iter()
 			.map(|span| {
 				let start = source_base
@@ -104,7 +175,39 @@ impl CardScanner {
 					.ok_or("card scanner source offset overflow")?;
 				Ok(start..end)
 			})
-			.collect()
+			.collect::<Result<_, &'static str>>()?;
+		Ok(CardDrain {
+			edits,
+			stable_end: achieved,
+			complete: next.is_none(),
+		})
+	}
+
+	/// Only finalized heads before target are considered; none survive this call.
+	fn next_raw(
+		&self,
+		pattern: usize,
+		text: &str,
+		search_start: usize,
+		source_base: u64,
+		source_end: u64,
+		target: u64,
+	) -> Result<Option<std::ops::Range<usize>>, &'static str> {
+		let absolute = self.cursors[pattern].max(source_base);
+		if absolute > source_end {
+			return Err("card scanner source cursor invalid");
+		}
+		let local = usize::try_from(absolute - source_base)
+			.ok()
+			.and_then(|at| at.checked_add(search_start))
+			.ok_or("card scanner search offset overflow")?;
+		let Some(found) = super::CC.recognizer.find_pattern_at(pattern, text, local)? else {
+			return Ok(None);
+		};
+		let start = source_base
+			.checked_add((found.start - search_start) as u64)
+			.ok_or("card scanner source offset overflow")?;
+		Ok((start < target).then_some(found))
 	}
 
 	#[cfg(test)]

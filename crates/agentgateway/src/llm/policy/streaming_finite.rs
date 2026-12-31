@@ -31,14 +31,25 @@ impl FiniteBuiltin {
 	}
 }
 
-struct ScanProgress {
-	edits: Vec<Range<u64>>,
-	rejected: bool,
+pub(super) struct ScanProgress {
+	pub(super) edits: Vec<Range<u64>>,
+	pub(super) rejected: bool,
+}
+
+struct CardDrainState {
+	context: String,
+	start: usize,
+	base: u64,
+	target: usize,
+	terminal: bool,
+	#[cfg(test)]
+	allocation_limit: usize,
 }
 
 pub(super) struct FiniteCommitState {
 	detector: FiniteBuiltin,
 	card_scanner: Option<pii::CardScanner>,
+	card_drain: Option<Box<CardDrainState>>,
 	// `tail` starts at committed; `previous` is the actual scalar immediately before it.
 	tail: String,
 	previous: Option<char>,
@@ -51,6 +62,7 @@ impl FiniteCommitState {
 		Self {
 			detector,
 			card_scanner: (detector == FiniteBuiltin::CreditCard).then(pii::CardScanner::new),
+			card_drain: None,
 			tail: String::new(),
 			previous: None,
 			observed: 0,
@@ -66,7 +78,10 @@ impl FiniteCommitState {
 	}
 
 	pub(super) fn retained_len(&self) -> usize {
-		self.tail.len() + self.previous.map_or(0, char::len_utf8)
+		self.card_drain.as_ref().map_or_else(
+			|| self.tail.len() + self.previous.map_or(0, char::len_utf8),
+			|pending| pending.context.len(),
+		)
 	}
 
 	pub(super) fn scan_quantum(&self, candidate_limit: usize) -> usize {
@@ -79,8 +94,97 @@ impl FiniteCommitState {
 		}
 	}
 
+	#[cfg(test)]
+	pub(super) fn pending_allocation_limit(&self) -> Option<usize> {
+		self
+			.card_drain
+			.as_ref()
+			.map(|pending| pending.allocation_limit)
+	}
+	pub(super) fn has_pending_work(&self) -> bool {
+		self.card_drain.is_some()
+	}
+
+	/// Production callers pass one budgeted semantic portion and drain pending work
+	/// before feeding more text. The convenience append methods below use the same drain.
+	pub(super) fn begin_reject(
+		&mut self,
+		text: &str,
+		budget: usize,
+		limit: usize,
+	) -> Result<bool, crate::http::Error> {
+		if self.detector == FiniteBuiltin::CreditCard {
+			self
+				.scan_step(text, false, budget, limit)
+				.map(|progress| progress.rejected)
+		} else {
+			self.append_fixed(text, budget)
+		}
+	}
+	pub(super) fn begin_mask(
+		&mut self,
+		text: &str,
+		budget: usize,
+		limit: usize,
+	) -> Result<Vec<Range<u64>>, crate::http::Error> {
+		self
+			.scan_step(text, false, budget, limit)
+			.map(|progress| progress.edits)
+	}
+
+	pub(super) fn resume_card(
+		&mut self,
+		reject: bool,
+		limit: usize,
+	) -> Result<ScanProgress, crate::http::Error> {
+		let pending = self
+			.card_drain
+			.take()
+			.ok_or_else(|| failure("finite card drain missing"))?;
+		let target = pending
+			.base
+			.checked_add((pending.target - pending.start) as u64)
+			.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
+		let progress = self
+			.card_scanner
+			.as_mut()
+			.expect("card scanner")
+			.drain_step(
+				&pending.context,
+				pending.start,
+				pending.base,
+				target,
+				pending.terminal,
+				limit,
+			)
+			.map_err(failure)?;
+		if reject && !progress.edits.is_empty() {
+			return Ok(ScanProgress {
+				edits: Vec::new(),
+				rejected: true,
+			});
+		}
+		self.committed = progress.stable_end;
+		if progress.complete {
+			// The original context and replacement tail were reserved before retaining
+			// this operation. No channel can grow while it drains: never re-charge its
+			// already retained context against a newly reduced temporary allowance.
+			self.commit(&pending.context, pending.target);
+			if pending.terminal {
+				self.previous = None;
+			}
+		} else {
+			self.card_drain = Some(pending);
+		}
+		Ok(ScanProgress {
+			edits: progress.edits,
+			rejected: false,
+		})
+	}
+
 	/// Card rejection needs one settled accepted match; it need not close the entire overlap chain.
 	/// SSN/SIN retain their proven fixed-width early rejection behavior.
+	#[cfg(test)]
 	pub(super) fn append_reject(
 		&mut self,
 		text: &str,
@@ -130,6 +234,7 @@ impl FiniteCommitState {
 				.len()
 				.saturating_sub(self.detector.reviewed_max_bytes())
 				.max(start);
+			keep = keep.max(delimiter_end(&context, start));
 			while !context.is_char_boundary(keep) {
 				keep -= 1;
 			}
@@ -176,6 +281,7 @@ impl FiniteCommitState {
 
 	/// Cards publish settled accepted spans, which can extend beyond the committed source
 	/// frontier and grow a previously returned component. Fixed detectors return closed edits.
+	#[cfg(test)]
 	pub(super) fn append_mask(
 		&mut self,
 		text: &str,
@@ -187,6 +293,7 @@ impl FiniteCommitState {
 			.map(|progress| progress.edits)
 	}
 
+	#[cfg(test)]
 	fn append_progress(
 		&mut self,
 		mut text: &str,
@@ -207,7 +314,7 @@ impl FiniteCommitState {
 				return Err(failure("finite builtin candidate text budget exceeded"));
 			}
 			let (part, rest) = text.split_at(size);
-			let progress = self.scan_step(
+			let mut progress = self.scan_step(
 				part,
 				false,
 				working_limit,
@@ -216,23 +323,28 @@ impl FiniteCommitState {
 				} else {
 					max_edits.saturating_sub(edits.len())
 				},
-				reject_on_match,
 			)?;
-			if progress.rejected {
-				return Ok(progress);
-			}
-			if self.detector == FiniteBuiltin::CreditCard {
-				for edit in progress.edits {
-					if extend_component(edits.last_mut(), &edit) {
-						continue;
-					}
-					if edits.len() >= max_edits {
-						return Err(failure("finite builtin edit result limit exceeded"));
-					}
-					edits.push(edit);
+			loop {
+				if progress.rejected {
+					return Ok(progress);
 				}
-			} else {
-				edits.extend(progress.edits);
+				if self.detector == FiniteBuiltin::CreditCard {
+					for edit in progress.edits {
+						if extend_component(edits.last_mut(), &edit) {
+							continue;
+						}
+						if edits.len() >= max_edits {
+							return Err(failure("finite builtin edit result limit exceeded"));
+						}
+						edits.push(edit);
+					}
+				} else {
+					edits.extend(progress.edits);
+				}
+				if !self.has_pending_work() {
+					break;
+				}
+				progress = self.resume_card(reject_on_match, max_edits)?;
 			}
 			text = rest;
 		}
@@ -242,14 +354,34 @@ impl FiniteCommitState {
 		})
 	}
 
-	pub(super) fn finish_mask(
+	pub(super) fn begin_finish_mask(
 		&mut self,
 		working_limit: usize,
 		max_edits: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		self
-			.scan_step("", true, working_limit, max_edits, false)
+			.scan_step("", true, working_limit, max_edits)
 			.map(|progress| progress.edits)
+	}
+	#[cfg(test)]
+	pub(super) fn finish_mask(
+		&mut self,
+		working_limit: usize,
+		max_edits: usize,
+	) -> Result<Vec<Range<u64>>, crate::http::Error> {
+		let mut edits = self.begin_finish_mask(working_limit, max_edits)?;
+		while self.has_pending_work() {
+			for edit in self.resume_card(false, max_edits)?.edits {
+				if extend_component(edits.last_mut(), &edit) {
+					continue;
+				}
+				if edits.len() >= max_edits {
+					return Err(failure("finite builtin edit result limit exceeded"));
+				}
+				edits.push(edit);
+			}
+		}
+		Ok(edits)
 	}
 
 	fn scan_step(
@@ -258,8 +390,10 @@ impl FiniteCommitState {
 		terminal: bool,
 		working_limit: usize,
 		max_edits: usize,
-		reject_on_match: bool,
 	) -> Result<ScanProgress, crate::http::Error> {
+		if self.has_pending_work() {
+			return Err(failure("finite card drain still pending"));
+		}
 		let (context, start) = self.context(part, working_limit)?;
 		let base = self.committed;
 		self.observed = self
@@ -278,30 +412,21 @@ impl FiniteCommitState {
 		while !context.is_char_boundary(keep) {
 			keep -= 1;
 		}
+		keep = keep.max(delimiter_end(&context, start));
 		if self.detector == FiniteBuiltin::CreditCard {
-			let stable_end = base
-				.checked_add((keep - start) as u64)
-				.ok_or_else(|| failure("finite builtin stream text offset overflow"))?;
-			let edits = self
-				.card_scanner
-				.as_mut()
-				.expect("card detector owns its scanner")
-				.scan(&context, start, base, stable_end, terminal, max_edits)
-				.map_err(failure)?;
-			if reject_on_match && !edits.is_empty() {
-				return Ok(ScanProgress {
-					edits: Vec::new(),
-					rejected: true,
-				});
-			}
-			// Every pattern has consumed all starts before S; raw cursors preserve skipped
-			// invalid matches even when S cuts through their source interval.
-			self.commit(&context, keep);
-			if terminal {
-				self.previous = None;
-			}
+			self.tail = String::new();
+			self.previous = None;
+			self.card_drain = Some(Box::new(CardDrainState {
+				context,
+				start,
+				base,
+				target: keep,
+				terminal,
+				#[cfg(test)]
+				allocation_limit: working_limit,
+			}));
 			return Ok(ScanProgress {
-				edits,
+				edits: Vec::new(),
 				rejected: false,
 			});
 		}
@@ -329,17 +454,33 @@ impl FiniteCommitState {
 	}
 
 	/// Only genuine choice completion or DONE may supply the final right boundary.
-	pub(super) fn finish_reject(
+	pub(super) fn begin_finish_reject(
 		&mut self,
 		working_limit: usize,
 		max_candidates: usize,
 	) -> Result<bool, crate::http::Error> {
 		if self.detector == FiniteBuiltin::CreditCard {
 			return self
-				.scan_step("", true, working_limit, max_candidates, true)
+				.scan_step("", true, working_limit, max_candidates)
 				.map(|progress| progress.rejected);
 		}
 		self.finish_fixed(working_limit)
+	}
+	#[cfg(test)]
+	pub(super) fn finish_reject(
+		&mut self,
+		working_limit: usize,
+		max_candidates: usize,
+	) -> Result<bool, crate::http::Error> {
+		if self.begin_finish_reject(working_limit, max_candidates)? {
+			return Ok(true);
+		}
+		while self.has_pending_work() {
+			if self.resume_card(true, max_candidates)?.rejected {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	fn finish_fixed(&mut self, working_limit: usize) -> Result<bool, crate::http::Error> {
@@ -407,6 +548,7 @@ mod allocation_observer {
 		pub(in crate::llm::policy) budget: usize,
 		pub(in crate::llm::policy) working_limit: usize,
 		pub(in crate::llm::policy) finishing: bool,
+		pub(in crate::llm::policy) context_retained: bool,
 	}
 	#[derive(Clone, Copy, Debug)]
 	pub(in crate::llm::policy) struct FiniteAllocation {
@@ -446,6 +588,11 @@ mod allocation_observer {
 		ALLOCATION_OBSERVER.with(|observer| {
 			if let Some((scope, records)) = observer.borrow_mut().as_mut() {
 				let allocation_limit = allocation_limit.unwrap_or_else(|| {
+					if let Some(scope) = scope
+						&& scope.context_retained
+					{
+						return scope.working_limit;
+					}
 					records
 						.last()
 						.expect("context observed before commit")
@@ -462,3 +609,14 @@ mod allocation_observer {
 		});
 	}
 }
+
+/// All reviewed finite patterns exclude actual `>` from their bodies. It also
+/// supplies real right context; suffixes after it retain their ordinary proof.
+fn delimiter_end(context: &str, start: usize) -> usize {
+	context[start..]
+		.rfind('>')
+		.map_or(start, |at| start + at + 1)
+}
+
+#[cfg(test)]
+mod finite_delimiter_tests;
