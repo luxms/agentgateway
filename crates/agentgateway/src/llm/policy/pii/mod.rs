@@ -3,6 +3,11 @@
 pub(super) use credit_card_recognizer::CardScanner;
 pub(super) use email_recognizer::{EMAIL_MIN_MATCH_BYTES, email_domain_char, email_local_char};
 use once_cell::sync::Lazy;
+#[cfg(test)]
+pub(super) use phone_recognizer::evaluated_rows as phone_evaluated_rows;
+pub(super) use phone_recognizer::{
+	CANDIDATE_RE as PHONE_CANDIDATE_RE, MAX_PHONE_WORK_BYTES, PhoneCandidateEvaluation,
+};
 
 use super::streaming_finite::FiniteBuiltin;
 use crate::llm::policy::pii::email_recognizer::EmailRecognizer;
@@ -22,8 +27,7 @@ mod us_ssn_recognizer;
 pub static EMAIL: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
 	Lazy::new(|| Box::new(EmailRecognizer::new()));
 
-pub static PHONE: Lazy<Box<dyn Recognizer + Sync + Send + 'static>> =
-	Lazy::new(|| Box::new(PhoneRecognizer::new()));
+pub static PHONE: Lazy<PhoneRecognizer> = Lazy::new(PhoneRecognizer::new);
 
 pub static CC: Lazy<credit_card_recognizer::CreditCardRecognizer> =
 	Lazy::new(credit_card_recognizer::CreditCardRecognizer::new);

@@ -9,8 +9,33 @@ use regex::Regex;
 use super::recognizer::Recognizer;
 use super::recognizer_result::RecognizerResult;
 
-pub(super) static CANDIDATE_RE: Lazy<Regex> =
+// Conservative capture-2 limits: optional ASCII prefix + ASCII first digit +
+// 255 potentially four-byte tail scalars. At most ceil(257/2) words fit.
+const MAX_CANDIDATE_BYTES: usize = 1022;
+const MAX_CANDIDATE_SCALARS: usize = 257;
+const MAX_CANDIDATE_WORDS: usize = 129;
+const RESULT_STRINGS: usize = 32 + "PHONE_NUMBER".len();
+pub(in crate::llm::policy) const MAX_PHONE_WORK_BYTES: usize = MAX_CANDIDATE_BYTES
+	+ MAX_CANDIDATE_WORDS * std::mem::size_of::<Range<usize>>()
+	+ (MAX_CANDIDATE_WORDS + 1) * std::mem::size_of::<(usize, Reverse<usize>)>()
+	+ (MAX_CANDIDATE_WORDS + 1) * std::mem::size_of::<Option<(usize, RecognizerResult)>>()
+	+ MAX_CANDIDATE_WORDS * RESULT_STRINGS
+	+ 2 * (std::mem::size_of::<RecognizerResult>() + RESULT_STRINGS)
+	+ MAX_CANDIDATE_WORDS
+		* (std::mem::size_of::<RecognizerResult>() + std::mem::size_of::<Range<u64>>());
+
+pub(in crate::llm::policy) static CANDIDATE_RE: Lazy<Regex> =
 	Lazy::new(|| Regex::new(r"(?i)(^|[^0-9])([+()]?[0-9][0-9\t\p{Zs}().\-+]{6,255})").unwrap());
+static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S+").unwrap());
+
+#[cfg(test)]
+thread_local! {
+	static EVALUATED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(in crate::llm::policy) fn evaluated_rows() -> usize {
+	EVALUATED_ROWS.with(std::cell::Cell::get)
+}
 
 pub struct PhoneRecognizer {
 	regions: Vec<&'static str>,
@@ -112,7 +137,7 @@ impl Recognizer for PhoneRecognizer {
 
 /// Shared whole-candidate DP. One resume evaluates one original reverse word row;
 /// no candidate result is available until every row has been evaluated.
-pub(super) struct PhoneCandidateEvaluation<'a> {
+pub(in crate::llm::policy) struct PhoneCandidateEvaluation<'a> {
 	candidate: Cow<'a, str>,
 	source_base: usize,
 	words: Vec<Range<usize>>,
@@ -122,8 +147,51 @@ pub(super) struct PhoneCandidateEvaluation<'a> {
 }
 
 impl<'a> PhoneCandidateEvaluation<'a> {
-	pub(super) fn new(candidate: Cow<'a, str>, source_base: usize) -> Self {
-		static WORD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S+").unwrap());
+	/// Logical allocation allowance, checked before constructing owned streaming work.
+	/// Includes candidate text, exact word/score/choice slots, retained per-word strings,
+	/// two transient regional best matches, and final result/range vectors. Allocator
+	/// capacity, parser internals and process RSS are not represented by this charge.
+	pub(in crate::llm::policy) fn owned_charge(candidate: &str) -> Option<usize> {
+		let words = WORD_RE.find_iter(candidate).count();
+		if candidate.len() > MAX_CANDIDATE_BYTES
+			|| candidate.chars().count() > MAX_CANDIDATE_SCALARS
+			|| words > MAX_CANDIDATE_WORDS
+		{
+			return None;
+		}
+		let slots = words.checked_add(1)?;
+		let result = std::mem::size_of::<RecognizerResult>();
+		let strings = RESULT_STRINGS;
+		candidate
+			.len()
+			.checked_add(words.checked_mul(std::mem::size_of::<Range<usize>>())?)?
+			.checked_add(slots.checked_mul(std::mem::size_of::<(usize, Reverse<usize>)>())?)?
+			.checked_add(slots.checked_mul(std::mem::size_of::<Option<(usize, RecognizerResult)>>())?)?
+			.checked_add(words.checked_mul(strings)?)?
+			.checked_add(2usize.checked_mul(result.checked_add(strings)?)?)?
+			.checked_add(words.checked_mul(result.checked_add(std::mem::size_of::<Range<u64>>())?)?)
+	}
+
+	/// Count only the final DP path, without allocating the result vector.
+	pub(in crate::llm::policy) fn result_count(&self) -> Option<usize> {
+		if !self.is_complete() {
+			return None;
+		}
+		let mut index = 0;
+		let mut count = 0;
+		while index < self.words.len() {
+			match &self.first_number_from[index] {
+				Some((next, _)) => {
+					count += 1;
+					index = *next;
+				},
+				None => index += 1,
+			}
+		}
+		Some(count)
+	}
+
+	pub(in crate::llm::policy) fn new(candidate: Cow<'a, str>, source_base: usize) -> Self {
 		let words: Vec<_> = WORD_RE
 			.find_iter(&candidate)
 			.map(|word| word.range())
@@ -139,18 +207,20 @@ impl<'a> PhoneCandidateEvaluation<'a> {
 		}
 	}
 
-	pub(super) fn is_complete(&self) -> bool {
+	pub(in crate::llm::policy) fn is_complete(&self) -> bool {
 		self.remaining_rows == 0
 	}
 
 	/// At most six proposed spans, each using the unchanged regional parser loop.
 	/// One parser invocation (including cold metadata initialization) is not preempted.
-	pub(super) fn resume_row(&mut self, recognizer: &PhoneRecognizer) -> bool {
+	pub(in crate::llm::policy) fn resume_row(&mut self, recognizer: &PhoneRecognizer) -> bool {
 		const MAX_NUMBER_LEN: usize = 32;
 		const MAX_NUMBER_WORDS: usize = 6;
 		let Some(first) = self.remaining_rows.checked_sub(1) else {
 			return true;
 		};
+		#[cfg(test)]
+		EVALUATED_ROWS.with(|count| count.set(count.get() + 1));
 		// Maximize digits covered, prefer fewer matches (implying longer matches).
 		self.score_from[first] = self.score_from[first + 1];
 		for last in first..self.words.len().min(first + MAX_NUMBER_WORDS) {
@@ -186,7 +256,7 @@ impl<'a> PhoneCandidateEvaluation<'a> {
 		self.is_complete()
 	}
 
-	pub(super) fn finish(mut self) -> Option<Vec<RecognizerResult>> {
+	pub(in crate::llm::policy) fn finish(mut self) -> Option<Vec<RecognizerResult>> {
 		if !self.is_complete() {
 			return None;
 		}

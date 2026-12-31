@@ -22,6 +22,13 @@ pub(crate) enum VerifiedAction {
 	Mask,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Advance {
+	Continue,
+	WorkYield,
+	Rejected,
+}
+
 pub(super) struct PreparedRelease {
 	pub through_wire: u64,
 	pub replacements: Vec<(Range<u64>, Bytes)>,
@@ -110,11 +117,18 @@ struct ActiveField {
 	offset: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PendingChannel {
+	key: Key,
+	finishing: bool,
+}
+
 struct ActiveEvent {
 	id: u64,
 	value: Option<Value>,
 	fields: VecDeque<ActiveField>,
-	finished: VecDeque<u64>,
+	finished: VecDeque<Key>,
+	pending_channel: Option<PendingChannel>,
 	finish_all: bool,
 	last_finished: Option<Key>,
 }
@@ -138,7 +152,9 @@ pub(super) struct CommittedChatInspection {
 	max_fields: usize,
 	max_choices: usize,
 	associations: usize,
+	// Source retention shares the operation budget; one phone workspace has its own derived cap.
 	pending_bytes: usize,
+	phone_work_bytes: usize,
 	eof_validated: bool,
 	inspected_text: bool,
 }
@@ -169,13 +185,14 @@ impl CommittedChatInspection {
 			max_choices: (limit / 64).max(1),
 			associations: 0,
 			pending_bytes: 0,
+			phone_work_bytes: 0,
 			eof_validated: false,
 			inspected_text: false,
 		}
 	}
 
 	pub(super) fn pending_bytes(&self) -> usize {
-		self.pending_bytes
+		self.pending_bytes.saturating_add(self.phone_work_bytes)
 	}
 
 	pub(super) fn is_complete(&self) -> bool {
@@ -306,7 +323,11 @@ impl CommittedChatInspection {
 				id,
 				value,
 				fields,
-				finished,
+				finished: finished
+					.into_iter()
+					.flat_map(|choice| FIELDS.map(|field| (choice, field)))
+					.collect(),
+				pending_channel: None,
 				finish_all: terminal,
 				last_finished: None,
 			});
@@ -314,42 +335,96 @@ impl CommittedChatInspection {
 		Ok(())
 	}
 
-	/// One bounded semantic step. True is a finalized finding, never a provisional suffix.
-	pub(super) fn advance(&mut self) -> Result<bool, crate::http::Error> {
+	fn candidate_limit(&self) -> usize {
+		if self.detector.extends_components() || self.detector == StreamingBuiltin::Phone {
+			self.max_fields
+		} else {
+			self.max_fields.saturating_sub(self.edits)
+		}
+	}
+
+	fn channel_budget(&self, retained: usize) -> Result<usize, crate::http::Error> {
+		if matches!(
+			self.detector,
+			StreamingBuiltin::Email | StreamingBuiltin::Phone
+		) {
+			let others = self
+				.pending_bytes
+				.checked_sub(retained)
+				.ok_or_else(|| error("verified Chat pending text accounting overflow"))?;
+			Ok(self.limit.saturating_sub(others))
+		} else {
+			// Finite scanners build a scan context and a retained tail.
+			Ok(self.limit.saturating_sub(self.pending_bytes) / 2)
+		}
+	}
+
+	fn account_channel(&mut self, key: Key, before: usize) -> Result<(), crate::http::Error> {
+		let channel = &self.channels[&key];
+		self.pending_bytes = self
+			.pending_bytes
+			.checked_sub(before)
+			.and_then(|bytes| bytes.checked_add(channel.text.retained_len()))
+			.ok_or_else(|| error("verified Chat pending text accounting overflow"))?;
+		// Pending phone work drains before another channel is scheduled, so there is one workspace.
+		self.phone_work_bytes = channel.text.work_charge();
+		Ok(())
+	}
+
+	/// One bounded semantic step. A phone row requests a yield before any other semantic work.
+	pub(super) fn advance(&mut self) -> Result<Advance, crate::http::Error> {
 		let Some(mut active) = self.active.take() else {
-			return Ok(false);
+			return Ok(Advance::Continue);
 		};
-		if let Some(field) = active.fields.front_mut() {
+		let mut outcome = Advance::Continue;
+		if let Some(pending) = active.pending_channel {
+			let before = self.channels[&pending.key].text.retained_len();
+			let budget = self.channel_budget(before)?;
+			let candidate_limit = self.candidate_limit();
+			let channel = self
+				.channels
+				.get_mut(&pending.key)
+				.expect("pending channel");
+			let progress = channel.text.resume_pending(
+				self.action == VerifiedAction::Reject,
+				budget,
+				candidate_limit,
+			)?;
+			channel.insert_edits(progress.edits, &mut self.edits, self.max_fields, false)?;
+			if !channel.text.has_pending_work() {
+				channel.finished |= pending.finishing;
+				active.pending_channel = None;
+			}
+			self.account_channel(pending.key, before)?;
+			if progress.rejected {
+				return Ok(Advance::Rejected);
+			}
+			self.resolve(pending.key);
+			if progress.evaluated_row {
+				outcome = Advance::WorkYield;
+			}
+		} else if let Some(field) = active.fields.front_mut() {
 			let text =
 				active.value.as_ref().expect("data event")["choices"][field.choice_position]["delta"]
 					[field.key.1]
 					.as_str()
 					.expect("shared classifier checked field");
 			let remaining = &text[field.offset..];
-			let candidate_limit = if self.detector.extends_components() {
-				self.max_fields
-			} else {
-				self.max_fields.saturating_sub(self.edits)
-			};
+			let candidate_limit = self.candidate_limit();
+			let before = self.channels[&field.key].text.retained_len();
+			let working_limit = self.channel_budget(before)?;
 			let mut size = remaining
 				.len()
 				.min(self.channels[&field.key].text.scan_quantum(candidate_limit));
-			// Charge both the scan context and a possible new retained tail, in addition
-			// to all existing channel tails, before allocating either copy.
-			let working_limit = if self.detector == StreamingBuiltin::Email {
-				// Email stores offsets only: charge unresolved source after each scalar,
-				// allowing a delimiter/first valid domain character to resolve a full candidate.
-				self
-					.limit
-					.saturating_sub(self.pending_bytes - self.channels[&field.key].text.retained_len())
-			} else {
-				self.limit.saturating_sub(self.pending_bytes) / 2
-			};
-			if self.detector != StreamingBuiltin::Email
+			if let Some(capacity) = self.channels[&field.key]
+				.text
+				.phone_input_capacity(working_limit)
+			{
+				size = size.min(capacity);
+			} else if self.detector != StreamingBuiltin::Email
 				&& (self.action == VerifiedAction::Mask || self.detector == StreamingBuiltin::CreditCard)
 			{
-				size =
-					size.min(working_limit.saturating_sub(self.channels[&field.key].text.retained_len()));
+				size = size.min(working_limit.saturating_sub(before));
 			}
 			while !remaining.is_char_boundary(size) {
 				size -= 1;
@@ -361,7 +436,6 @@ impl CommittedChatInspection {
 				.channels
 				.get_mut(&field.key)
 				.expect("registered channel");
-			let before = channel.text.retained_len();
 			let blocked = match self.action {
 				VerifiedAction::Reject => {
 					channel
@@ -382,25 +456,25 @@ impl CommittedChatInspection {
 					false
 				},
 			};
+			if channel.text.has_pending_work() {
+				active.pending_channel = Some(PendingChannel {
+					key: field.key,
+					finishing: false,
+				});
+			}
 			self.inspected_text = true;
-			self.pending_bytes = self
-				.pending_bytes
-				.checked_sub(before)
-				.and_then(|bytes| bytes.checked_add(channel.text.retained_len()))
-				.ok_or_else(|| error("verified Chat pending text accounting overflow"))?;
+			self.account_channel(field.key, before)?;
 			if blocked {
-				return Ok(true);
+				return Ok(Advance::Rejected);
 			}
 			self.resolve(field.key);
 			field.offset += size;
 			if field.offset == text.len() {
 				active.fields.pop_front();
 			}
-		} else if let Some(choice) = active.finished.pop_front() {
-			for field in FIELDS {
-				if self.finish_channel((choice, field))? {
-					return Ok(true);
-				}
+		} else if let Some(key) = active.finished.pop_front() {
+			if self.finish_channel(key, &mut active.pending_channel)? {
+				return Ok(Advance::Rejected);
 			}
 		} else if active.finish_all {
 			let next = match active.last_finished {
@@ -409,8 +483,8 @@ impl CommittedChatInspection {
 			}
 			.map(|(key, _)| *key);
 			if let Some(key) = next {
-				if self.finish_channel(key)? {
-					return Ok(true);
+				if self.finish_channel(key, &mut active.pending_channel)? {
+					return Ok(Advance::Rejected);
 				}
 				active.last_finished = Some(key);
 			} else {
@@ -422,30 +496,27 @@ impl CommittedChatInspection {
 				mask.value = active.value.take();
 			}
 			event.complete = true;
-			return Ok(false);
+			return Ok(Advance::Continue);
 		}
 		self.active = Some(active);
-		Ok(false)
+		Ok(outcome)
 	}
 
-	fn finish_channel(&mut self, key: Key) -> Result<bool, crate::http::Error> {
-		let Some(channel) = self.channels.get_mut(&key) else {
+	fn finish_channel(
+		&mut self,
+		key: Key,
+		pending: &mut Option<PendingChannel>,
+	) -> Result<bool, crate::http::Error> {
+		let Some(channel) = self.channels.get(&key) else {
 			return Ok(false);
 		};
 		if channel.finished {
 			return Ok(false);
 		}
 		let before = channel.text.retained_len();
-		let candidate_limit = if self.detector.extends_components() {
-			self.max_fields
-		} else {
-			self.max_fields.saturating_sub(self.edits)
-		};
-		let working_limit = if self.detector == StreamingBuiltin::Email {
-			self.limit.saturating_sub(self.pending_bytes - before)
-		} else {
-			self.limit.saturating_sub(self.pending_bytes) / 2
-		};
+		let candidate_limit = self.candidate_limit();
+		let working_limit = self.channel_budget(before)?;
+		let channel = self.channels.get_mut(&key).expect("registered channel");
 		match self.action {
 			VerifiedAction::Reject => {
 				if channel.text.finish_reject(working_limit, candidate_limit)? {
@@ -462,8 +533,15 @@ impl CommittedChatInspection {
 				)?;
 			},
 		}
-		self.pending_bytes -= before;
-		channel.finished = true;
+		if channel.text.has_pending_work() {
+			*pending = Some(PendingChannel {
+				key,
+				finishing: true,
+			});
+		} else {
+			channel.finished = true;
+		}
+		self.account_channel(key, before)?;
 		self.resolve(key);
 		Ok(false)
 	}

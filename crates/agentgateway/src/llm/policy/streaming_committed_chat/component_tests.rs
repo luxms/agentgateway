@@ -91,7 +91,7 @@ fn finished_email_choice_retires_released_open_component_without_another_text_fi
 		)
 		.unwrap();
 	while inspection.has_active() {
-		assert!(!inspection.advance().unwrap());
+		assert_eq!(inspection.advance().unwrap(), super::Advance::Continue);
 	}
 	let released = inspection.prepare_ready(0, &first_wire).unwrap().unwrap();
 	assert!(released.masked);
@@ -117,7 +117,7 @@ fn finished_email_choice_retires_released_open_component_without_another_text_fi
 		)
 		.unwrap();
 	while inspection.has_active() {
-		assert!(!inspection.advance().unwrap());
+		assert_eq!(inspection.advance().unwrap(), super::Advance::Continue);
 	}
 	inspection
 		.prepare_ready(first_wire.len() as u64, &finish_wire)

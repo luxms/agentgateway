@@ -4585,6 +4585,7 @@ mod tests {
 			("caSin", StreamingBuiltin::CaSin),
 			("creditCard", StreamingBuiltin::CreditCard),
 			("email", StreamingBuiltin::Email),
+			("phoneNumber", StreamingBuiltin::Phone),
 		] {
 			for (action, expected) in [
 				("reject", VerifiedAction::Reject),

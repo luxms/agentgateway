@@ -97,6 +97,7 @@ mod streaming_email;
 mod streaming_finite;
 pub mod streaming_guardrails;
 mod streaming_json;
+mod streaming_phone;
 mod streaming_replay;
 pub(crate) use streaming_channel::StreamingBuiltin;
 pub(crate) use streaming_committed_chat::VerifiedAction;
@@ -379,7 +380,7 @@ impl PromptGuard {
 					})
 				) {
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN, credit-card or email Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN, credit-card, email or phone Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -2097,7 +2098,7 @@ impl Policy {
 					let rec: &dyn pii::Recognizer = match builtin {
 						Builtin::Ssn => &*pii::SSN,
 						Builtin::CreditCard => &*pii::CC,
-						Builtin::PhoneNumber => &**pii::PHONE,
+						Builtin::PhoneNumber => &*pii::PHONE,
 						Builtin::Email => &**pii::EMAIL,
 						Builtin::CaSin => &*pii::CA_SIN,
 					};
@@ -3004,7 +3005,7 @@ impl ResponseGuard {
 			Builtin::CaSin => StreamingBuiltin::CaSin,
 			Builtin::CreditCard => StreamingBuiltin::CreditCard,
 			Builtin::Email => StreamingBuiltin::Email,
-			_ => return None,
+			Builtin::PhoneNumber => StreamingBuiltin::Phone,
 		};
 		let action = match action {
 			Action::Reject => VerifiedAction::Reject,

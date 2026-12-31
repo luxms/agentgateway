@@ -16,6 +16,7 @@ pub(super) fn guard(detector: StreamingBuiltin, action: VerifiedAction) -> Respo
 		StreamingBuiltin::CaSin => Builtin::CaSin,
 		StreamingBuiltin::CreditCard => Builtin::CreditCard,
 		StreamingBuiltin::Email => Builtin::Email,
+		StreamingBuiltin::Phone => Builtin::PhoneNumber,
 	};
 	let action = match action {
 		VerifiedAction::Reject => "reject",

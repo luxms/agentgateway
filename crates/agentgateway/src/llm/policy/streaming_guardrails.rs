@@ -44,7 +44,7 @@ use tokio_util::codec::Decoder;
 use tracing::warn;
 
 use super::streaming_chat::{self, ChatTextField};
-use super::streaming_committed_chat::{CommittedChatInspection, PreparedRelease};
+use super::streaming_committed_chat::{Advance, CommittedChatInspection, PreparedRelease};
 use super::{
 	FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinGuard,
 };
@@ -931,8 +931,12 @@ impl http_body::Body for GuardedSseBody {
 						if chat.inspection.has_active() {
 							match chat.inspection.advance() {
 								Err(error) => *this.state = GuardedBodyState::Failed(error),
-								Ok(true) => *this.state = GuardedBodyState::Blocked(chat.blocked()),
-								Ok(false) => {},
+								Ok(Advance::Rejected) => *this.state = GuardedBodyState::Blocked(chat.blocked()),
+								Ok(Advance::Continue) => {},
+								Ok(Advance::WorkYield) => {
+									cx.waker().wake_by_ref();
+									return Poll::Pending;
+								},
 							}
 							continue;
 						}
@@ -2552,3 +2556,6 @@ mod tests {
 		assert!(evaluate_window(&mut evs, "some text").await.is_none());
 	}
 }
+
+#[cfg(test)]
+mod phone_tests;

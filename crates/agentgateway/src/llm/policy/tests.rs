@@ -5289,7 +5289,7 @@ mod rejection_body_expression {
 fn streaming_response_mask_validation() {
 	for streaming in ["Enabled", "Disabled"] {
 		for action in [None, Some("mask"), Some("reject"), Some("audit")] {
-			let mut regex = serde_json::json!({"rules": [{"builtin": "phoneNumber"}]});
+			let mut regex = serde_json::json!({"rules": [{"pattern": "secret"}]});
 			if let Some(action) = action {
 				regex["action"] = action.into();
 			}
@@ -5347,6 +5347,7 @@ fn verified_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() 
 		("caSin", StreamingBuiltin::CaSin),
 		("creditCard", StreamingBuiltin::CreditCard),
 		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
 	] {
 		for action in [None, Some("reject"), Some("mask"), Some("audit")] {
 			let mut regex = serde_json::json!({"rules":[{"builtin":builtin}]});
@@ -5384,7 +5385,7 @@ fn verified_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() 
 			assert!(guard.validate().is_err());
 		}
 	}
-	let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"phoneNumber"}]}}]})).unwrap();
+	let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"pattern":"secret"}]}}]})).unwrap();
 	assert_eq!(guard.verified_builtin(), None);
 	assert!(guard.validate().is_err());
 }
