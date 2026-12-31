@@ -4,7 +4,10 @@ mod idle_timeout;
 mod peekbody;
 mod recordbody;
 
-pub use body::{Body, BodyContent, BodyExtension, BodyObserver, BodyTimeoutError, ReplayBodyState};
+pub use body::{
+	Body, BodyContent, BodyExtension, BodyObserver, BodyTimeoutError, ReplayBodyState,
+	SemanticErrorReporter,
+};
 pub use buflist::BufList;
 pub use recordbody::{RecordedBody, RecordedBodyHandle};
 

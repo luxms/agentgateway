@@ -495,3 +495,259 @@ async fn empty_frames_keep_polling_and_inspection_alive_until_the_stream_stalls(
 		assert_eq!(Instant::now() - start, Duration::from_millis(3250));
 	}
 }
+
+#[derive(Clone)]
+struct SemanticEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl SemanticEvents {
+	fn new() -> Self {
+		Self(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+	}
+	fn push(&self, value: String) {
+		self.0.lock().unwrap().push(value);
+	}
+	fn values(&self) -> Vec<String> {
+		self.0.lock().unwrap().clone()
+	}
+	fn errors(&self, name: &str) -> usize {
+		self
+			.values()
+			.iter()
+			.filter(|v| v.starts_with(&format!("{name}:error:")))
+			.count()
+	}
+}
+struct SemanticObserver {
+	name: &'static str,
+	events: SemanticEvents,
+	report_again: Option<crate::SemanticErrorReporter>,
+}
+impl crate::BodyObserver for SemanticObserver {
+	fn on_error(&mut self, error: &crate::Error) {
+		self.events.push(format!("{}:error:{error}", self.name));
+		if let Some(reporter) = &self.report_again {
+			reporter.report(crate::Error::new(std::io::Error::other(
+				"ignored second failure",
+			)));
+		}
+	}
+	fn on_frame(&mut self, _: &http_body::Frame<Bytes>) {
+		self.events.push(format!("{}:frame", self.name));
+	}
+}
+impl Drop for SemanticObserver {
+	fn drop(&mut self) {
+		self.events.push(format!("{}:drop", self.name));
+	}
+}
+fn semantic_observer(name: &'static str, events: &SemanticEvents) -> SemanticObserver {
+	SemanticObserver {
+		name,
+		events: events.clone(),
+		report_again: None,
+	}
+}
+fn semantic_error(message: &'static str) -> crate::Error {
+	crate::Error::new(std::io::Error::other(message))
+}
+
+#[tokio::test]
+async fn semantic_error_is_observed_before_terminal_frame_without_transport_error() {
+	let events = SemanticEvents::new();
+	let mut body = Body::from("old");
+	let reporter = body.semantic_error_reporter();
+	let reentrant = reporter.clone();
+	let mut body = body
+		.transform_stream(move |_| {
+			crate::RawBody::from_stream(futures_util::stream::once(async move {
+				reporter.report(semantic_error("inspection failed"));
+				Ok::<_, std::convert::Infallible>(Bytes::from_static(b"event: error\ndata: {}\n\n"))
+			}))
+		})
+		.with_observer(SemanticObserver {
+			name: "late",
+			events: events.clone(),
+			report_again: Some(reentrant),
+		});
+	body.record(1024);
+	let recorded = body.recorded().unwrap().clone();
+	let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+	assert_eq!(frame, "event: error\ndata: {}\n\n");
+	assert_eq!(
+		events.values(),
+		["late:error:inspection failed", "late:frame"]
+	);
+	assert!(body.frame().await.is_none());
+	assert!(body.frame().await.is_none());
+	assert_eq!(events.errors("late"), 1);
+	assert_eq!(recorded.bytes(), frame);
+	assert!(
+		recorded.is_complete(),
+		"recorded bytes completed; semantic inspection still failed"
+	);
+	drop(body);
+	assert_eq!(events.values().last().unwrap(), "late:drop");
+}
+
+#[test]
+fn semantic_error_flushes_on_pending_and_late_observer_attachment() {
+	let events = SemanticEvents::new();
+	let mut body =
+		Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+			.with_observer(semantic_observer("first", &events));
+	let reporter = body.semantic_error_reporter();
+	reporter.report(semantic_error("pending failure"));
+	let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+	assert!(
+		std::pin::Pin::new(&mut body)
+			.poll_frame(&mut cx)
+			.is_pending()
+	);
+	assert_eq!(events.errors("first"), 1);
+	let body = body.with_observer(semantic_observer("second", &events));
+	assert_eq!(events.errors("second"), 1);
+	reporter.report(semantic_error("must not replace first"));
+	drop(body);
+	assert_eq!(events.errors("first"), 1);
+	assert_eq!(events.errors("second"), 1);
+	assert!(
+		events
+			.values()
+			.iter()
+			.all(|event| !event.contains("must not replace"))
+	);
+}
+
+#[tokio::test]
+async fn semantic_error_follows_owner_through_extract_restore_and_replacement() {
+	let events = SemanticEvents::new();
+	let mut body = Body::from("original").with_observer(semantic_observer("owner", &events));
+	let reporter = body.semantic_error_reporter();
+	let content = body.take_content();
+	reporter.report(semantic_error("extracted failure"));
+	assert!(events.values().is_empty());
+	body.restore_content(content);
+	body.replace_bytes(Bytes::from_static(b"replacement"));
+	let body = body.with_observer(semantic_observer("attached after report", &events));
+	assert_eq!(events.errors("owner"), 1);
+	assert_eq!(events.errors("attached after report"), 1);
+	assert_eq!(body.into_bytes(128).await.unwrap(), "replacement");
+	assert_eq!(events.errors("owner"), 1);
+	assert_eq!(events.errors("attached after report"), 1);
+}
+
+struct ReportWhenDropped(crate::SemanticErrorReporter);
+impl Drop for ReportWhenDropped {
+	fn drop(&mut self) {
+		self.0.report(semantic_error("representation dropped"));
+	}
+}
+impl http_body::Body for ReportWhenDropped {
+	type Data = Bytes;
+	type Error = crate::Error;
+	fn poll_frame(
+		self: std::pin::Pin<&mut Self>,
+		_: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, crate::Error>>> {
+		std::task::Poll::Pending
+	}
+}
+#[test]
+fn semantic_error_reported_while_representation_drops_precedes_observer_drop() {
+	let events = SemanticEvents::new();
+	let mut body = Body::empty();
+	let reporter = body.semantic_error_reporter();
+	let reporter_in_body = reporter.clone();
+	let body = body
+		.transform_stream(move |_| crate::RawBody::new(ReportWhenDropped(reporter_in_body)))
+		.with_observer(semantic_observer("owner", &events));
+	drop(body);
+	assert_eq!(
+		events.values(),
+		["owner:error:representation dropped", "owner:drop"]
+	);
+	assert!(
+		reporter.0.upgrade().is_none(),
+		"weak reporter must not retain the owner"
+	);
+	reporter.report(semantic_error("after owner drop"));
+	assert_eq!(events.values().len(), 2);
+
+	let events = SemanticEvents::new();
+	let mut body = Body::empty().with_observer(semantic_observer("cancelled", &events));
+	let _reporter = body.semantic_error_reporter();
+	drop(body);
+	assert_eq!(
+		events.values(),
+		["cancelled:drop"],
+		"cancellation alone is not a semantic failure"
+	);
+}
+
+#[tokio::test]
+async fn semantic_error_replay_deduplicates_shared_observer_but_not_local_observers() {
+	let events = SemanticEvents::new();
+	let mut original = Body::from("original").with_observer(semantic_observer("shared", &events));
+	let reporter = original.semantic_error_reporter();
+	let (input, state) = original.into_replay_parts();
+	reporter.report(semantic_error("original failure"));
+	drop(input);
+	assert!(
+		events.values().is_empty(),
+		"input-only body owns no delivery observers or mailbox"
+	);
+	for name in ["attempt one", "attempt two"] {
+		let body = state
+			.wrap(crate::RawBody::from("original"))
+			.with_observer(semantic_observer(name, &events));
+		assert_eq!(body.collect().await.unwrap().to_bytes(), "original");
+		assert_eq!(events.errors(name), 1);
+		assert_eq!(events.errors("shared"), 1);
+	}
+	drop(state);
+	assert_eq!(events.errors("shared"), 1);
+	assert_eq!(events.values().last().unwrap(), "shared:drop");
+	assert!(reporter.0.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn semantic_error_attempt_local_reporters_do_not_poison_other_replays_or_accumulate() {
+	let events = SemanticEvents::new();
+	let original = Body::from("original").with_observer(semantic_observer("shared", &events));
+	let (input, state) = original.into_replay_parts();
+	drop(input);
+	for attempt in 0..16 {
+		let mut body = state.wrap(crate::RawBody::from("original"));
+		let reporter = body.semantic_error_reporter();
+		reporter.report(semantic_error("attempt failure"));
+		assert_eq!(body.collect().await.unwrap().to_bytes(), "original");
+		assert_eq!(events.errors("shared"), attempt + 1);
+		assert!(reporter.0.upgrade().is_none());
+		assert_eq!(
+			state.observers.lock().semantic_seen.len(),
+			1,
+			"expired identities must not grow with sequential attempts"
+		);
+		let body = state
+			.wrap(crate::RawBody::from("original"))
+			.with_observer(semantic_observer("healthy", &events));
+		assert_eq!(body.collect().await.unwrap().to_bytes(), "original");
+		assert_eq!(events.errors("healthy"), 0);
+		assert_eq!(events.errors("shared"), attempt + 1);
+	}
+}
+
+#[test]
+fn semantic_error_replay_state_flushes_without_any_delivery_attempt() {
+	let events = SemanticEvents::new();
+	let mut original = Body::from("original").with_observer(semantic_observer("shared", &events));
+	let reporter = original.semantic_error_reporter();
+	let (input, state) = original.into_replay_parts();
+	drop(input);
+	reporter.report(semantic_error("undelivered failure"));
+	drop(state);
+	assert_eq!(
+		events.values(),
+		["shared:error:undelivered failure", "shared:drop"]
+	);
+	assert!(reporter.0.upgrade().is_none());
+}
