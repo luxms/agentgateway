@@ -24,7 +24,7 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
 | S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card Reject and content/refusal Mask Chat capabilities implemented; progressive connected-card masking, other detectors, reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card Reject and content/refusal Mask, including progressive connected-card lists, implemented; other detectors, reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -362,10 +362,10 @@ The 23 new Rust cases comprise nine frontier cases, nine body cases and five HTT
 
 PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible. Browser configuration APIs are mocked. GitHub CI is unreported, and these local checks are not remote CI certification. No upstream publication, release merge, deployment or production configuration change was performed.
 
-Independent review found a practical distinction: routine repeated formatted cards can form checksum-valid Visa/Diners overlap chains, so complete Mask coalesces the entire list. Reject now has a separately proven early stable-match decision; it need not wait for that chain to end. Mask still fails safely if a connected component exceeds its working budget. Its progressive open-component lifecycle is remaining work, with an explicit real-example regression and operator warning rather than a claim of complete card-list support.
+Independent review found a practical distinction: routine repeated formatted cards can form checksum-valid Visa/Diners overlap chains, so complete Mask coalesces the entire list. Reject now has a separately proven early stable-match decision; it need not wait for that chain to end. At SG-15, Mask still failed safely if a connected component exceeded its working budget. The progressive open-component lifecycle below addresses that demonstrated limitation; this historical gate did not claim complete card-list support.
 
 
-### Next card increment — progressive connected components (planned)
+### Card connected-component design (implemented by SG-16 below)
 
 The architect's follow-up design removes unnecessary raw-chain retention and allows a mask component to grow after its one marker has been emitted:
 
@@ -374,4 +374,33 @@ The architect's follow-up design removes unnecessary raw-chain retention and all
 3. Merge newly settled accepted spans into the last retained channel edit when they strictly overlap. Preserve its original start so the existing projector emits the marker once, then suppresses subsequent covered fields. Adjacent components remain separate. Retire only after source release and the stable frontier pass its end.
 4. Keep existing aggregate context/event/edit/output quotas and terminal ownership. A long connected component should occupy one interval; a pattern cursor must not require retaining all invalid source bytes. No new transport wrapper or public mode is needed.
 
-Acceptance must replace the current routine-list exhaustion cases with progressive HTTP and Buffered-equivalent one-marker output far beyond the working budget. Long invalid raw chains must finish unchanged. Include late component extension, adjacent components, per-prefix coverage rather than a ban on committing inside an already-covered match, Unicode/provisional candidates, per-pattern skipped overlaps and all shared lifecycle tests. This design is not yet implemented or certified by SG-15.
+Acceptance must replace the current routine-list exhaustion cases with progressive HTTP and Buffered-equivalent one-marker output far beyond the working budget. Long invalid raw chains must finish unchanged. Include late component extension, adjacent components, per-prefix coverage rather than a ban on committing inside an already-covered match, Unicode/provisional candidates, per-pattern skipped overlaps and all shared lifecycle tests. SG-15 did not implement or certify this design; the SG-16 evidence below covers its implementation.
+
+
+## S4 follow-up — Persistent card scans and open mask components
+
+**SG-16** is implemented in signed-off commit [d0bd4e81](https://github.com/luxms/agentgateway/commit/d0bd4e81). This increment corrects the demonstrated card-list limitation while retaining the existing single-rule admission and complete recognizer behavior. The architect and test engineer independently reviewed the source and regression contract.
+
+The scanner preserves one source cursor per stored pattern and advances it through stable raw matches before checksum filtering. It publishes the stable-start frontier without retaining prior raw-match chains. Newly accepted source spans may extend beyond that frontier. The channel merges strict overlaps into the last retained component, preserves its original start for marker placement and retires only after source release and component closure. This reuses the existing wire projector and scheduler.
+
+Raw candidates per scan and retained mask components have distinct quotas. An extension does not consume another component slot; new disjoint components are checked before insertion. Exact limits, genuine candidate/working exhaustion, full queues and head-of-line retention remain test obligations. No privacy or protocol guarantee is inferred from an internal helper alone.
+
+The card scan quantum is also constrained by the existing raw-candidate budget. With five patterns whose non-overlapping raw matches are at least 13 bytes long, a stable-frontier advance of `D` bytes admits at most `5 * ceil(D / 13)` newly settled raw matches. UTF-8 alignment can add at most three bytes to the frontier advance. The implementation therefore limits an ordinary scan's input to `13 * floor(K / pattern_count) - 3` where positive, in addition to existing context and 4 KiB limits. This prevents a gateway-selected batch from exhausting `K` when smaller batches of the same admitted delta would pass. Deliberately tiny quotas and terminal candidate bursts retain explicit budget errors; they are not silently increased.
+
+The regression gate must compare one admissible approximately 2,000-byte card-list delta against many smaller deltas at the same `B = 4096`, as well as long lists exceeding total working storage. Tests must demonstrate the distinction between genuine quotas and avoidable batching artifacts rather than accepting the latter as the feature's limit.
+
+
+Final local validation used Rust 1.100.0 with its compiler and Clippy directory explicitly first in `PATH`:
+
+| Gate | Result |
+| --- | --- |
+| Full locked CI-profile tests, benches and examples | **4,986 passed, 0 failed, 6 ignored**, across 19 standard test harnesses; includes 3,058 gateway unit and 475 integration tests |
+| Repository format and Clippy | Passed; final Clippy emitted no lint warnings |
+| New regression cases | Eight added: persistent scanner/frontier, long raw/accepted chains, component lifecycle and progressive HTTP |
+| UI and public schema | Unchanged in SG-16; prior SG-15 checks (53 UI unit tests, 18 relevant browser tests and production build) were not rerun |
+
+The HTTP addition requires the client to observe the first marker before its provider can send another 600 events, far beyond the configured 4 KiB working budget. It then asserts the same one-marker result as complete masking. Body fixtures compare large and small deltas at identical limits, unchanged invalid-list wire, late extension, full component quotas and exact failure diagnostics. These gates also reran the existing SSN/SIN, Buffered and shared lifecycle tests.
+
+The first full run exposed a fixture-size assertion: 400 repetitions produced 40,814 wire bytes, just below the intended 40,960-byte threshold. The fixture now uses 600 repetitions (61,214 bytes), preserving the threshold, matching patterns, delta grouping and oracle assertions. The test engineer independently checked this correction; production code was unchanged. The final full run above passed after that correction and repository import formatting.
+
+PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible beyond the six ignored tests. Earlier browser configuration APIs were mocked. GitHub CI remains unreported; these results are local validation. No upstream publication, release merge, deployment or production configuration change was performed. S2–S5 remain open for their separately listed capabilities.

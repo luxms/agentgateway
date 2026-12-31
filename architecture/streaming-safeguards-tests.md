@@ -263,9 +263,21 @@ The exact single-rule Chat credit-card cell must preserve the existing regex sel
 - All current prefix patterns, group-width combinations and supported separator forms, with checksum-valid and checksum-invalid values, compared with the complete recognizer. Do not replace current detector semantics with card-brand standards.
 - Provisional valid prefixes that become invalid after another digit; Unicode word boundaries and four-byte decimal digits reaching the 68-byte raw match bound.
 - Actual invalid-raw overlap suppression (`4000 4000 4000 4000 4008` and formatted/Unicode variants), accepted cross-pattern overlap, repeated compaction and source offsets. Compare complete Mask output with the production policy implementation.
-- Before every release frontier, no accepted oracle match may cross committed text without its complete edit. Final output equality alone cannot prove this privacy invariant.
+- Before every release frontier, coverage of every committed source byte must equal the complete oracle. A card component may remain open beyond that frontier, but all covered emitted bytes must be suppressed under its single marker. Final output equality alone cannot prove this privacy invariant.
 - Working-context and raw-candidate quotas for both actions, including invalid candidates and completion; bounded failure must not become a detector finding or release held originals.
 - Body tests compare logical fields with Buffered across tested delta/HTTP splits, retain exact original wire for unchanged content, isolate channels and verify truthful metrics. Malformed/unsupported/lifecycle failures must remain terminal.
-- Real HTTP tests require harmless Reject output and spanning Mask output before provider completion. A connected accepted-card list must Reject before provider completion; its currently unsupported progressive Mask must fail without original replay or fabricated verdict, with its complete one-marker oracle documented. A paused provider holding a checksum-valid provisional prefix must produce no premature release or rejection; an invalid extension then completes unchanged.
+- Real HTTP tests require harmless Reject output and spanning Mask output before provider completion. A connected accepted-card list must Reject before provider completion; Mask must emit one marker before a paused provider is allowed to continue the same component far beyond the working budget, then preserve the complete one-marker oracle. A paused provider holding a checksum-valid provisional prefix must produce no premature release or rejection; an invalid extension then completes unchanged.
 
 These tests certify only the admitted Chat cell. They do not complete mixed-rule pipelines, email/phone frontiers, reasoning mutation or other protocols.
+
+
+### Persistent card scanner and open-component gate (SG-16)
+
+- Convert the prior invalid-chain and connected-list exhaustion regressions to progressive success, preserving the actual complete-recognizer assertions that established those cases.
+- Preserve invalid per-pattern cursor positions beyond compaction; reject mismatched cursor cardinality, non-UTF-8 cursor positions, invalid frontiers and source arithmetic overflow. Raw candidate limits still apply before checksum filtering.
+- Compare the same approximately 2,000-byte connected list at `B = 4096` in one, medium and small deltas; all must succeed. Repeat long-component output with per-event, whole-wire and bytewise HTTP delivery.
+- Extend a component after its marker was released, then close it and emit a second independent marker. Strict overlaps share a marker; adjacent source edits keep separate markers in the actual insertion/projector test.
+- At a full component quota, extension must succeed while adding a new disjoint component fails with the retained-edit diagnostic. Use head-of-line blocking to keep the quota occupied and assert no original replay or fabricated verdict on failure.
+- Test cancellation, terminal quota errors, exact output limits and unchanged invalid-list wire. Keep distinct scanner-candidate and component budgets; do not preserve an avoidable batching error as the required outcome.
+
+No UI or public schema changes are required for this correction. Existing SSN/SIN, Buffered and shared protocol/lifecycle regressions remain required.
