@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::sync::Arc;
 
 use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use tokio_util::codec::Decoder;
 
 use super::pii;
+use super::streaming_replay::{LimitedWriter, replace_data};
 use crate::llm::AIError;
 use crate::llm::types::{RequestType, ResponseType};
 use crate::*;
@@ -176,7 +178,7 @@ impl EmailTokens {
 									.map_err(|_| stream_error())?
 									.into()
 							};
-							let encoded = replace_sse_data(&wire, &data, state.eof);
+							let encoded = replace_sse_data(&wire, &data, state.eof)?;
 							return Ok(Some((encoded, state)));
 						},
 						None if !wire.is_empty() => return Ok(Some((wire, state))),
@@ -209,41 +211,20 @@ struct SseRestorer {
 	eof: bool,
 }
 
-fn replace_sse_data(mut wire: &[u8], data: &[u8], eof: bool) -> Bytes {
-	let mut output = BytesMut::new();
-	if let Some(rest) = wire.strip_prefix(b"\xEF\xBB\xBF") {
-		output.extend_from_slice(b"\xEF\xBB\xBF");
-		wire = rest;
-	}
-	let mut replaced = false;
-	while !wire.is_empty() {
-		let end = wire
-			.iter()
-			.position(|b| matches!(*b, b'\r' | b'\n'))
-			.unwrap_or(wire.len());
-		let ending = &wire[end..];
-		let length = if ending.starts_with(b"\r\n") {
-			2
-		} else {
-			usize::from(!ending.is_empty())
-		};
-		let next = end + length;
-		if wire[..end] == *b"data" || wire[..end].starts_with(b"data:") {
-			if !replaced {
-				output.extend_from_slice(b"data: ");
-				output.extend_from_slice(data);
-				output.extend_from_slice(&wire[end..next]);
-				replaced = true;
-			}
-		} else {
-			output.extend_from_slice(&wire[..next]);
-		}
-		wire = &wire[next..];
-	}
+fn replace_sse_data(wire: &[u8], data: &[u8], eof: bool) -> Result<Bytes, std::io::Error> {
+	// The decoder has confirmed a data event. Preserve its framing through the
+	// same helper as guard replay, retaining the restorer's EOF delimiter.
+	let limit = wire
+		.len()
+		.checked_add(data.len())
+		.and_then(|n| n.checked_add(8))
+		.ok_or_else(stream_error)?;
+	let mut output = LimitedWriter::new(limit);
+	replace_data(wire, data, &mut output).map_err(|_| stream_error())?;
 	if eof {
-		output.extend_from_slice(b"\n\n");
+		output.write_all(b"\n\n").map_err(|_| stream_error())?;
 	}
-	output.freeze()
+	Ok(output.into_bytes().into())
 }
 
 fn stream_error() -> std::io::Error {

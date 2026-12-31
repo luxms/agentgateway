@@ -700,3 +700,100 @@ async fn stream_preserves_upstream_error_after_a_partial_token() {
 	assert_eq!(serde_json::from_str::<Value>(events[1]).unwrap(), error);
 	assert_eq!(events[2], "[DONE]");
 }
+
+#[test]
+fn tokenization_shared_replay_helper_preserves_literal_framing_contract() {
+	for ending in ["\n", "\r\n", "\r"] {
+		let raw = format!(
+			"\u{feff}: heartbeat{ending}{ending}id: 9{ending}event: message{ending}retry: 5{ending}data{ending}data: old{ending}x-extra: yes{ending}{ending}"
+		);
+		for replacement in ["", "{\"text\":\"Привет 世界\"}", "[DONE]"] {
+			let expected = format!(
+				"\u{feff}: heartbeat{ending}{ending}id: 9{ending}event: message{ending}retry: 5{ending}data: {replacement}{ending}x-extra: yes{ending}{ending}"
+			);
+			assert_eq!(
+				replace_sse_data(raw.as_bytes(), replacement.as_bytes(), false)
+					.unwrap()
+					.as_ref(),
+				expected.as_bytes()
+			);
+			assert_eq!(
+				replace_sse_data(raw.as_bytes(), replacement.as_bytes(), true)
+					.unwrap()
+					.as_ref(),
+				format!("{expected}\n\n").as_bytes()
+			);
+		}
+	}
+	assert_eq!(
+		replace_sse_data(b"data: old", b"new", false)
+			.unwrap()
+			.as_ref(),
+		b"data: new"
+	);
+	assert_eq!(
+		replace_sse_data(b"data: old", b"new", true)
+			.unwrap()
+			.as_ref(),
+		b"data: new\n\n"
+	);
+	assert_eq!(
+		replace_sse_data(b"data: old\n\n", b"new", true)
+			.unwrap()
+			.as_ref(),
+		b"data: new\n\n\n\n"
+	);
+	assert!(replace_sse_data(b": control only\nid: 9\n\n", b"new", false).is_err());
+}
+
+#[tokio::test]
+async fn tokenization_unicode_restoration_survives_every_transport_byte_cut() {
+	let (tokens, marker) = tokenize("alice@example.org");
+	let split = marker.len() / 2;
+	let wire = format!(
+		"data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+		json!({"choices":[{"index":0,"delta":{"content":format!("Привет {}", &marker[..split])},"finish_reason":null}]}),
+		json!({"choices":[{"index":0,"delta":{"content":format!("{} 世界", &marker[split..])},"finish_reason":"stop"}]})
+	);
+	let mut partitions: Vec<Vec<Bytes>> = (0..=wire.len())
+		.map(|cut| {
+			vec![
+				Bytes::copy_from_slice(&wire.as_bytes()[..cut]),
+				Bytes::copy_from_slice(&wire.as_bytes()[cut..]),
+			]
+		})
+		.collect();
+	partitions.push(
+		wire
+			.as_bytes()
+			.iter()
+			.map(|byte| Bytes::copy_from_slice(&[*byte]))
+			.collect(),
+	);
+	for chunks in partitions {
+		let body = agent_http::RawBody::from_stream(futures_util::stream::iter(
+			chunks.into_iter().map(Ok::<_, std::io::Error>),
+		));
+		let output = tokens
+			.clone()
+			.restore_stream(body, 65536)
+			.collect()
+			.await
+			.unwrap()
+			.to_bytes();
+		let output = std::str::from_utf8(&output).unwrap();
+		let restored: String = output
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter(|line| *line != "[DONE]")
+			.map(|line| {
+				serde_json::from_str::<Value>(line).unwrap()["choices"][0]["delta"]["content"]
+					.as_str()
+					.unwrap()
+					.to_owned()
+			})
+			.collect();
+		assert_eq!(restored, "Привет alice@example.org 世界");
+		assert!(!output.contains("AGW_EMAIL"));
+	}
+}

@@ -60,3 +60,5 @@ mod llm_streaming_scoped_chat;
 
 mod llm_realtime;
 mod llm_realtime_incremental;
+
+mod llm_tokenization_safeguards;
