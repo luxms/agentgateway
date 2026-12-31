@@ -87,6 +87,7 @@ pub mod webhook;
 mod azure_content_safety;
 mod bedrock_guardrails;
 pub(crate) mod buffered_chat;
+mod buffered_sse;
 mod chat_events;
 mod google_model_armor;
 mod moderation;

@@ -2,27 +2,20 @@
 //! The caller retains the upstream owner and enforces the absolute deadline.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::ops::Range;
 
 use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
 use agent_llm::types::completions;
 use agent_llm::{LLMResponse, LogContentFields, ResponseText, ResponseType};
 use bytes::{Bytes, BytesMut};
-use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use tokio_util::codec::Decoder;
 
+use super::buffered_sse::{Event, Replay, collect_wire, replay};
 use super::chat_events::{ChatEventState, FIELDS, SIGNATURES};
-use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
+use super::streaming_replay::bounded_json;
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
-}
-
-struct Event {
-	wire: Range<usize>,
-	value: Value,
 }
 
 struct FieldPosition {
@@ -42,11 +35,6 @@ pub(crate) struct BufferedChat {
 	trailers: Option<::http::HeaderMap>,
 }
 
-pub(crate) struct Replay {
-	pub bytes: Bytes,
-	pub trailers: Option<::http::HeaderMap>,
-}
-
 /// Collect through a borrowed owner so EOF does not finalize its accounting before guards run.
 pub(crate) async fn collect<B>(
 	body: &mut B,
@@ -55,30 +43,8 @@ pub(crate) async fn collect<B>(
 where
 	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
 {
-	let mut wire = BytesMut::new();
-	let mut trailers = None;
-	let mut steps = 0;
-	while let Some(frame) = body.frame().await {
-		match frame?.into_data() {
-			Ok(data) => {
-				if data.len() > limit.saturating_sub(wire.len()) {
-					return Err(error(
-						"buffered Chat response exceeds the total wire budget",
-					));
-				}
-				wire.extend_from_slice(&data);
-			},
-			Err(frame) => {
-				trailers = Some(frame.into_trailers().expect("non-data frame is trailers"));
-				break;
-			},
-		}
-		steps += 1;
-		if steps % 32 == 0 {
-			tokio::task::yield_now().await;
-		}
-	}
-	assemble(wire.freeze(), trailers, limit).await
+	let (wire, trailers) = collect_wire(body, limit).await?;
+	assemble(wire, trailers, limit).await
 }
 
 async fn assemble(
@@ -217,28 +183,8 @@ impl BufferedChat {
 		if applied.len() != changes.len() {
 			return Err(error("buffered Chat mutation cannot be projected"));
 		}
-		let mut output = LimitedWriter::new(self.limit);
-		let mut offset = 0;
-		for (index, event) in self.events.iter().enumerate() {
-			output
-				.write_all(&self.wire[offset..event.wire.start])
-				.map_err(|_| error("buffered Chat replay exceeds output budget"))?;
-			let raw = &self.wire[event.wire.clone()];
-			if changed_events.contains(&index) {
-				let data = bounded_json(&event.value, self.limit)?;
-				replace_data(raw, &data, &mut output)?;
-			} else {
-				output
-					.write_all(raw)
-					.map_err(|_| error("buffered Chat replay exceeds output budget"))?;
-			}
-			offset = event.wire.end;
-		}
-		output
-			.write_all(&self.wire[offset..])
-			.map_err(|_| error("buffered Chat replay exceeds output budget"))?;
 		Ok(Replay {
-			bytes: output.into_bytes().into(),
+			bytes: replay(&self.wire, &self.events, &changed_events, self.limit)?,
 			trailers: self.trailers,
 		})
 	}

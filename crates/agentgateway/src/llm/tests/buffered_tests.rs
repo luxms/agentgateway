@@ -221,3 +221,67 @@ async fn buffered_expired_deadline_is_typed_and_does_not_record_allow(#[case] ea
 	assert_eq!(checks(&client, GuardrailAction::Mask), 0);
 	assert!(guard_log.load_clone().unwrap_or_default().is_empty());
 }
+
+#[rstest::rstest]
+#[case::source_error(false)]
+#[case::late_data(true)]
+#[tokio::test]
+async fn buffered_chat_trailers_do_not_hide_a_failed_transport_tail(#[case] late_data: bool) {
+	let client = crate::test_helpers::policy_client();
+	let guard_log = GuardrailLog::default();
+	let drops = Arc::new(AtomicUsize::new(0));
+	let observed = Arc::new(Mutex::new(Vec::new()));
+	let tail = if late_data {
+		Ok(http_body::Frame::data(Bytes::from_static(
+			b"late original content",
+		)))
+	} else {
+		Err(std::io::Error::other("source failed after trailers"))
+	};
+	let body = Body::new(crate::http::RawBody::new(http_body_util::StreamBody::new(
+		futures_util::stream::iter([
+			Ok(http_body::Frame::data(Bytes::from(wire()))),
+			Ok(http_body::Frame::trailers(::http::HeaderMap::new())),
+			tail,
+		]),
+	)))
+	.with_drop_guard(ObserveDrop {
+		count: drops.clone(),
+		guard_log: guard_log.clone(),
+		observed: observed.clone(),
+	});
+	let result = AIProvider::OpenAI(openai::Provider {
+		model_override: None,
+		moderation: None,
+	})
+	.process_streaming(
+		client.clone(),
+		llm_request_with_tokens(Some(5)),
+		LLMResponsePolicies {
+			prompt_guard: vec![guard("mask")],
+			streaming_prompt_guard: StreamingResponseGuardPlan::Buffered {
+				deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+			},
+			..Default::default()
+		},
+		None,
+		LLMLogging {
+			guardrails: guard_log.clone(),
+			..Default::default()
+		},
+		None,
+		response(body),
+	)
+	.await;
+	assert!(
+		result.is_err(),
+		"no response headers or replay before the real transport completion"
+	);
+	assert_eq!(drops.load(Ordering::Relaxed), 1);
+	assert_eq!(
+		*observed.lock().unwrap(),
+		vec![Vec::<GuardrailAction>::new()]
+	);
+	assert_eq!(checks(&client, GuardrailAction::Allow), 0);
+	assert_eq!(checks(&client, GuardrailAction::Mask), 0);
+}
