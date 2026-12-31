@@ -28,13 +28,16 @@ use super::{
 enum Key {
 	Chat(u64, &'static str),
 	Responses(super::responses_events::Key),
+	Messages(u64),
 }
 enum Protocol {
 	Chat(ChatEventState),
 	Responses(Box<super::streaming_responses::ResponsesInspection>),
+	Messages(Box<super::streaming_messages::MessagesInspection>),
 }
 #[derive(Clone, Copy)]
 enum FieldLocation {
+	Messages(super::messages_events::Destination),
 	Chat {
 		choice: usize,
 		field: &'static str,
@@ -51,6 +54,7 @@ impl FieldLocation {
 				.as_str()
 				.expect("classified Chat field"),
 			Self::Responses { destination, .. } => destination.text(value),
+			Self::Messages(destination) => destination.text(value),
 		}
 	}
 	fn set(&self, value: &mut Value, text: String) {
@@ -59,6 +63,7 @@ impl FieldLocation {
 				value["choices"][*choice]["delta"][*field] = Value::String(text)
 			},
 			Self::Responses { destination, .. } => destination.set(value, text),
+			Self::Messages(destination) => destination.set(value, text),
 		}
 	}
 }
@@ -488,6 +493,31 @@ impl CommittedChatInspection {
 		limit: usize,
 		capability: VerifiedBuiltinSequence,
 	) -> Result<Self, crate::http::Error> {
+		Self::new_native_sequence(
+			limit,
+			capability,
+			Protocol::Responses(Box::new(
+				super::streaming_responses::ResponsesInspection::new(limit),
+			)),
+		)
+	}
+	pub(super) fn new_messages_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+	) -> Result<Self, crate::http::Error> {
+		Self::new_native_sequence(
+			limit,
+			capability,
+			Protocol::Messages(Box::new(
+				super::streaming_messages::MessagesInspection::new(limit),
+			)),
+		)
+	}
+	fn new_native_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+		protocol: Protocol,
+	) -> Result<Self, crate::http::Error> {
 		let mut inspection = Self::new_sequence(limit, capability)?;
 		let ledger = inspection.sequence.as_mut().expect("sequence constructor");
 		// A native Mask may still reject a future immutable field. This is the
@@ -497,17 +527,14 @@ impl CommittedChatInspection {
 			.actions
 			.iter()
 			.position(|action| *action != BuiltinGuardAction::Audit);
-
-		inspection.protocol = Protocol::Responses(Box::new(
-			super::streaming_responses::ResponsesInspection::new(limit),
-		));
+		inspection.protocol = protocol;
 		Ok(inspection)
 	}
 
 	pub(super) fn native_error_sequence(&self) -> Option<u64> {
 		match &self.protocol {
 			Protocol::Responses(native) => native.next_sequence(),
-			Protocol::Chat(_) => None,
+			Protocol::Chat(_) | Protocol::Messages(_) => None,
 		}
 	}
 
@@ -541,7 +568,7 @@ impl CommittedChatInspection {
 		if ledger.first_reject.is_some_and(|first| {
 			index > first
 				|| (index == first
-					&& (!matches!(self.protocol, Protocol::Responses(_))
+					&& (matches!(self.protocol, Protocol::Chat(_))
 						|| ledger.capability.actions[index] != BuiltinGuardAction::Mask))
 		}) {
 			return None;
@@ -725,7 +752,9 @@ impl CommittedChatInspection {
 					completed
 						|| (ledger.evidence[index].hit
 							&& match self.protocol {
-								Protocol::Responses(_) => *action == BuiltinGuardAction::Audit,
+								Protocol::Responses(_) | Protocol::Messages(_) => {
+									*action == BuiltinGuardAction::Audit
+								},
 								Protocol::Chat(_) => *action != BuiltinGuardAction::Reject,
 							})
 				})
@@ -838,6 +867,7 @@ impl CommittedChatInspection {
 			match &self.protocol {
 				Protocol::Chat(protocol) => protocol.validate_eof()?,
 				Protocol::Responses(protocol) => protocol.validate_eof()?,
+				Protocol::Messages(protocol) => protocol.validate_eof()?,
 			}
 			self.eof_validated = true;
 		}
@@ -866,6 +896,7 @@ impl CommittedChatInspection {
 					protocol.observe_done()?;
 					terminal = true;
 				},
+				Protocol::Messages(_) => return Err(error("Messages does not support DONE")),
 				Protocol::Responses(protocol) => {
 					protocol.observe_done(event_type)?;
 					terminal = true;
@@ -908,6 +939,37 @@ impl CommittedChatInspection {
 								.into_iter()
 								.flat_map(|choice| FIELDS.map(|field| Key::Chat(choice, field))),
 						);
+					},
+					Protocol::Messages(protocol) => {
+						let observation = protocol.observe(&parsed, id, event_type)?;
+						terminal = observation.terminal;
+						for index in protocol.newly_immutable() {
+							if let Some(channel) = self.channels.get_mut(&Key::Messages(*index)) {
+								if let Some(guard) = channel.first_mask_hit {
+									self.sequence.as_mut().expect("native sequence").observe(
+										guard,
+										None,
+										BuiltinGuardAction::Reject,
+									)?;
+								}
+								if let Some(pipeline) = channel.text.ordered_mask_mut() {
+									pipeline.reject_masking();
+								}
+							}
+						}
+						finished.extend(observation.finished.into_iter().map(Key::Messages));
+						for field in observation.fields {
+							if field.source.is_empty() {
+								continue;
+							}
+							let len = field.destination.text(&parsed).len();
+							classified.push(ClassifiedField {
+								key: Key::Messages(field.index),
+								location: FieldLocation::Messages(field.destination),
+								fresh: 0..len,
+								source: Some(field.source),
+							});
+						}
 					},
 					Protocol::Responses(protocol) => {
 						let (copies, is_terminal) = protocol.observe(&parsed, id, event_type)?;
@@ -955,6 +1017,7 @@ impl CommittedChatInspection {
 						return Err(error(match self.protocol {
 							Protocol::Chat(_) => "verified Chat field association limit exceeded",
 							Protocol::Responses(_) => "verified Responses field association limit exceeded",
+							Protocol::Messages(_) => "verified Messages field association limit exceeded",
 						}));
 					}
 					let suppressed = self.suppressing();
@@ -990,10 +1053,12 @@ impl CommittedChatInspection {
 							entry.insert(channel)
 						},
 					};
-					if let (Key::Responses(native_key), Protocol::Responses(native)) = (key, &self.protocol)
-						&& native.immutable(native_key)
-						&& let Some(pipeline) = channel.text.ordered_mask_mut()
-					{
+					let immutable = match (key, &self.protocol) {
+						(Key::Responses(key), Protocol::Responses(native)) => native.immutable(key),
+						(Key::Messages(index), Protocol::Messages(native)) => native.immutable(index),
+						_ => false,
+					};
+					if immutable && let Some(pipeline) = channel.text.ordered_mask_mut() {
 						pipeline.reject_masking();
 					}
 					let start = channel.text.observed();
@@ -1005,7 +1070,7 @@ impl CommittedChatInspection {
 						.as_ref()
 						.is_some_and(|source| source.start != start || source.end != end)
 					{
-						return Err(error("Responses fresh source disagrees with scanner"));
+						return Err(error("native fresh source disagrees with scanner"));
 					}
 					if !text.is_empty()
 						&& let Some(pipeline) = channel.text.ordered_mask_mut()
@@ -1708,6 +1773,15 @@ impl CommittedChatInspection {
 							(!field.fresh.is_empty()).then(|| fresh_projection.as_deref().unwrap_or(text)),
 							self.limit.saturating_sub(projected_bytes),
 						)?,
+						(Protocol::Messages(native), FieldLocation::Messages(_)) => {
+							if fresh_projection.is_some() {
+								let Key::Messages(index) = field.key else {
+									unreachable!()
+								};
+								native.record_projection(index)?;
+							}
+							fresh_projection
+						},
 						_ => fresh_projection,
 					};
 					if let Some(projected) = projected {

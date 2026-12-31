@@ -107,6 +107,7 @@ mod streaming_finite;
 pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_mask_pipeline;
+mod streaming_messages;
 mod streaming_phone;
 mod streaming_projection;
 mod streaming_replay;
@@ -597,6 +598,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
 	/// Native Responses message fields, using the same ordered built-in engine.
 	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native Messages text and visible thinking, using the ordered built-in engine.
+	VerifiedMessagesBuiltinSequence(VerifiedBuiltinSequence),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},

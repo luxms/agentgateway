@@ -43,7 +43,7 @@ pub mod catalog;
 pub mod discovery;
 pub mod policy;
 
-use policy::streaming_guardrails::GuardedSseBody;
+use policy::streaming_guardrails::{GuardedSseBody, NativeStreamFormat};
 pub use types::{OutputMessage, OutputMessagePart, ToolCall};
 
 use crate::cel::{Executor, LLMContext, RequestSnapshot};
@@ -3612,7 +3612,8 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
-			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_) => false,
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
 		let verified_builtin = match &response_policies.streaming_prompt_guard {
@@ -3620,7 +3621,8 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
-			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)) => {
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)) => {
 				let matches_policy = match plan {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
@@ -3635,19 +3637,21 @@ impl AIProvider {
 							== Some(capability)
 					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability)
-					| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
+					| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(capability) => {
 						policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
 					_ => unreachable!(),
 				};
-				let format_matches = if matches!(
-					plan,
-					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
-				) {
-					input_format == InputFormat::Responses
-				} else {
-					input_format == InputFormat::Completions
+				let format_matches = match plan {
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_) => {
+						input_format == InputFormat::Responses
+					},
+					policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_) => {
+						input_format == InputFormat::Messages
+					},
+					_ => input_format == InputFormat::Completions,
 				};
 				if !format_matches || !streaming || !matches_policy {
 					return Err(AIError::UnsupportedConversion(strng::literal!(
@@ -3737,6 +3741,7 @@ impl AIProvider {
 				let error_reporter = matches!(
 					&plan,
 					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+						| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
 				)
 				.then(|| body.semantic_error_reporter());
 				body.transform_stream(|body| match plan {
@@ -3795,8 +3800,9 @@ impl AIProvider {
 							None,
 						)
 					},
-					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
-						GuardedSseBody::verified_responses_sequence(
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(capability) => {
+						GuardedSseBody::verified_native_sequence(
 							body,
 							guards,
 							capability,
@@ -3807,6 +3813,11 @@ impl AIProvider {
 							buffer,
 							None,
 							error_reporter.expect("native response error reporter installed"),
+							if input_format == InputFormat::Messages {
+								NativeStreamFormat::Messages
+							} else {
+								NativeStreamFormat::Responses
+							},
 						)
 					},
 					_ => unreachable!(),

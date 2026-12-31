@@ -98,7 +98,7 @@ fn configured(
 		None,
 		budget,
 		None,
-		true,
+		Some(super::NativeStreamFormat::Responses),
 	)
 }
 

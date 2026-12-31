@@ -14,14 +14,14 @@ use crate::store::LLMResponsePolicies;
 use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
-const B: usize = 65_536;
-fn message(content: Vec<Value>) -> Value {
+pub(super) const B: usize = 65_536;
+pub(super) fn message(content: Vec<Value>) -> Value {
 	json!({"id":"msg_test","type":"message","role":"assistant","model":"test-model","content":content,"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":5},"vendor":{"kept":true}})
 }
-fn block(kind: &str, text: &str) -> Value {
+pub(super) fn block(kind: &str, text: &str) -> Value {
 	json!({"type":kind,kind:text})
 }
-fn transcript(kind: &str, text: &str, cut: usize, added: bool) -> (Vec<Value>, Value) {
+pub(super) fn transcript(kind: &str, text: &str, cut: usize, added: bool) -> (Vec<Value>, Value) {
 	let canonical = message(vec![block(kind, text)]);
 	let mut start = message(vec![]);
 	start["stop_reason"] = Value::Null;
@@ -43,7 +43,7 @@ fn transcript(kind: &str, text: &str, cut: usize, added: bool) -> (Vec<Value>, V
 	values.push(json!({"type":"message_stop"}));
 	(values, canonical)
 }
-fn wire(values: &[Value], name: &str) -> Bytes {
+pub(super) fn wire(values: &[Value], name: &str) -> Bytes {
 	let mut bytes = String::from("\u{feff}: preserved\r\n\r\n");
 	for value in values {
 		if name == "typed" {
@@ -55,21 +55,21 @@ fn wire(values: &[Value], name: &str) -> Bytes {
 	}
 	Bytes::from(bytes)
 }
-fn input(parts: Vec<Bytes>) -> crate::http::RawBody {
+pub(super) fn input(parts: Vec<Bytes>) -> crate::http::RawBody {
 	crate::http::RawBody::from_stream(futures_util::stream::iter(
 		parts.into_iter().map(Ok::<_, std::io::Error>),
 	))
 }
-async fn collect(
+pub(super) async fn collect(
 	parts: Vec<Bytes>,
 	limit: usize,
 ) -> Result<buffered_messages::BufferedMessages, crate::http::Error> {
 	buffered_messages::collect(&mut input(parts), limit).await
 }
-fn bytewise(bytes: &Bytes) -> Vec<Bytes> {
+pub(super) fn bytewise(bytes: &Bytes) -> Vec<Bytes> {
 	(0..bytes.len()).map(|i| bytes.slice(i..i + 1)).collect()
 }
-fn parsed(bytes: &Bytes) -> Vec<Value> {
+pub(super) fn parsed(bytes: &Bytes) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
@@ -77,7 +77,7 @@ fn parsed(bytes: &Bytes) -> Vec<Value> {
 		.map(|line| serde_json::from_str(line).unwrap())
 		.collect()
 }
-fn appended(bytes: &Bytes, kind: &str, index: u64) -> String {
+pub(super) fn appended(bytes: &Bytes, kind: &str, index: u64) -> String {
 	let mut text = String::new();
 	for value in parsed(bytes) {
 		if value["index"] != index {
@@ -92,7 +92,7 @@ fn appended(bytes: &Bytes, kind: &str, index: u64) -> String {
 	}
 	text
 }
-async fn oracle(
+pub(super) async fn oracle(
 	guards: &[ResponseGuard],
 	canonical: Value,
 ) -> (Value, Vec<GuardrailAction>, Option<u16>) {
@@ -134,7 +134,7 @@ impl Drop for Owner {
 		self.seen.lock().unwrap().push(actions(&self.log));
 	}
 }
-async fn run(
+pub(super) async fn run(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	source: crate::http::RawBody,
@@ -512,7 +512,7 @@ async fn buffered_messages_known_and_late_signatures_and_citations_are_immutable
 	}
 }
 
-fn opaque_transcript() -> Vec<Value> {
+pub(super) fn opaque_transcript() -> Vec<Value> {
 	let (mut values, _) = transcript("text", "", 0, false);
 	values.truncate(1);
 	values.extend([
@@ -804,8 +804,11 @@ async fn buffered_messages_tool_json_uses_strict_object_and_initial_payload_vali
 	}
 }
 
-#[tokio::test]
-async fn buffered_messages_bedrock_binary_conversion_passes_same_native_collector_and_guards() {
+pub(super) async fn bedrock_messages_response(
+	guards: Vec<ResponseGuard>,
+	plan: StreamingResponseGuardPlan,
+	log: GuardrailLog,
+) -> Response {
 	let provider = AIProvider::bedrock(bedrock::Provider {
 		model_override: Some(strng::new("openai.gpt-oss-120b-1:0")),
 		region: strng::new("us-east-1"),
@@ -814,54 +817,58 @@ async fn buffered_messages_bedrock_binary_conversion_passes_same_native_collecto
 		endpoint_preference: Default::default(),
 	});
 	let binary = fs::read(fixture_path("response/bedrock/basic.bin")).unwrap();
-	let client = crate::test_helpers::policy_client();
+	let mut response = Response::new(Body::from(binary));
+	response.headers_mut().insert(
+		::http::header::CONTENT_TYPE,
+		"application/vnd.amazon.eventstream".parse().unwrap(),
+	);
+	response
+		.extensions_mut()
+		.insert(crate::http::BufferLimit::new(B));
+	provider
+		.process_streaming(
+			crate::test_helpers::policy_client(),
+			LLMRequest {
+				input_format: InputFormat::Messages,
+				request_model: "input-model".into(),
+				streaming: true,
+				..Default::default()
+			},
+			LLMResponsePolicies {
+				prompt_guard: guards,
+				streaming_prompt_guard: plan,
+				..Default::default()
+			},
+			None,
+			LLMLogging {
+				guardrails: log,
+				..Default::default()
+			},
+			None,
+			response,
+		)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn buffered_messages_bedrock_binary_conversion_passes_same_native_collector_and_guards() {
 	let mut baseline = None;
 	for protected in [false, true] {
-		let mut response = Response::new(Body::from(binary.clone()));
-		response.headers_mut().insert(
-			::http::header::CONTENT_TYPE,
-			"application/vnd.amazon.eventstream".parse().unwrap(),
-		);
-		response
-			.extensions_mut()
-			.insert(crate::http::BufferLimit::new(B));
-		let request = LLMRequest {
-			input_format: InputFormat::Messages,
-			request_model: "input-model".into(),
-			streaming: true,
-			..Default::default()
-		};
 		let log = GuardrailLog::default();
 		let guards = if protected {
 			vec![rule("audit", "email")]
 		} else {
 			vec![]
 		};
-		let response = provider
-			.process_streaming(
-				client.clone(),
-				request,
-				LLMResponsePolicies {
-					prompt_guard: guards.clone(),
-					streaming_prompt_guard: if protected {
-						StreamingResponseGuardPlan::Buffered {
-							deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-						}
-					} else {
-						StreamingResponseGuardPlan::Disabled
-					},
-					..Default::default()
-				},
-				None,
-				LLMLogging {
-					guardrails: log.clone(),
-					..Default::default()
-				},
-				None,
-				response,
-			)
-			.await
-			.unwrap();
+		let plan = if protected {
+			StreamingResponseGuardPlan::Buffered {
+				deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+			}
+		} else {
+			StreamingResponseGuardPlan::Disabled
+		};
+		let response = bedrock_messages_response(guards.clone(), plan, log.clone()).await;
 		let bytes = response.into_body().collect().await.unwrap().to_bytes();
 		let start_id = parsed(&bytes)
 			.into_iter()
@@ -875,8 +882,7 @@ async fn buffered_messages_bedrock_binary_conversion_passes_same_native_collecto
 		assert_eq!(collected.replay().unwrap().bytes, bytes);
 		if protected {
 			let (mut expected, wanted, _) = oracle(&guards, baseline.clone().unwrap()).await;
-			// Each independent Bedrock conversion generates its own Messages ID.
-			// Preserve it within that stream; compare all other canonical fields.
+			// Preserve the generated ID within each independent conversion.
 			expected["id"] = start_id;
 			assert_eq!(canonical, expected);
 			assert_eq!(actions(&log), wanted);

@@ -33,20 +33,44 @@ pub(super) enum Location {
 	Start,
 	Delta,
 }
+#[derive(Clone, Copy)]
+pub(super) struct Destination {
+	location: Location,
+	field: &'static str,
+}
+impl Destination {
+	fn parent(self) -> &'static str {
+		match self.location {
+			Location::Start => "content_block",
+			Location::Delta => "delta",
+		}
+	}
+	pub(super) fn text(self, value: &Value) -> &str {
+		value[self.parent()][self.field]
+			.as_str()
+			.expect("classified Messages text")
+	}
+	pub(super) fn set(self, value: &mut Value, text: String) {
+		value[self.parent()][self.field] = Value::String(text);
+	}
+}
 #[derive(Clone)]
 pub(super) struct Copy {
 	pub event: usize,
 	pub index: u64,
 	pub location: Location,
 	pub field: &'static str,
+	pub source: std::ops::Range<u64>,
 }
 impl Copy {
+	pub(super) fn destination(&self) -> Destination {
+		Destination {
+			location: self.location,
+			field: self.field,
+		}
+	}
 	pub(super) fn set(&self, value: &mut Value, text: String) {
-		let parent = match self.location {
-			Location::Start => "content_block",
-			Location::Delta => "delta",
-		};
-		value[parent][self.field] = Value::String(text);
+		self.destination().set(value, text);
 	}
 }
 pub(super) struct Block {
@@ -56,10 +80,19 @@ pub(super) struct Block {
 	pub closed: bool,
 	pub first_copy: Option<usize>,
 	tool_json: Option<String>,
+	observed_source: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retention {
+	Buffered,
+	Incremental,
 }
 pub(super) struct MessagesEventState {
 	pub blocks: BTreeMap<u64, Block>,
 	pub copies: Vec<Copy>,
+	pub newly_immutable: Vec<u64>,
+	finished: Vec<u64>,
+	retention: Retention,
 	message: Option<Value>,
 	delta_seen: bool,
 	stopped: bool,
@@ -72,6 +105,9 @@ impl MessagesEventState {
 		Self {
 			blocks: BTreeMap::new(),
 			copies: Vec::new(),
+			newly_immutable: Vec::new(),
+			finished: Vec::new(),
+			retention: Retention::Buffered,
 			message: None,
 			delta_seen: false,
 			stopped: false,
@@ -79,6 +115,18 @@ impl MessagesEventState {
 			retained_bytes: 0,
 			semantic_bytes: 0,
 		}
+	}
+	pub(super) fn new_incremental(limit: usize) -> Self {
+		Self {
+			retention: Retention::Incremental,
+			..Self::new(limit)
+		}
+	}
+	pub(super) fn take_copies(&mut self) -> Vec<Copy> {
+		std::mem::take(&mut self.copies)
+	}
+	pub(super) fn take_finished(&mut self) -> Vec<u64> {
+		std::mem::take(&mut self.finished)
 	}
 	fn charge(&mut self, bytes: usize) -> Result<(), Error> {
 		self.retained_bytes = self
@@ -102,21 +150,33 @@ impl MessagesEventState {
 		event: usize,
 		location: Location,
 		field: &'static str,
+		bytes: usize,
 	) -> Result<(), Error> {
 		if self.copies.len() >= (self.limit / 64).max(1) {
 			return Err(error("Messages text-copy count exceeds budget"));
 		}
 		let block = self.blocks.get_mut(&index).expect("registered block");
-		block.first_copy.get_or_insert(self.copies.len());
+		let start = block.observed_source;
+		let end = u64::try_from(bytes)
+			.ok()
+			.and_then(|bytes| start.checked_add(bytes))
+			.ok_or_else(|| error("Messages source offset overflow"))?;
+		block.observed_source = end;
+		if self.retention == Retention::Buffered {
+			block.first_copy.get_or_insert(self.copies.len());
+		}
 		self.copies.push(Copy {
 			event,
 			index,
 			location,
 			field,
+			source: start..end,
 		});
 		Ok(())
 	}
 	pub(super) fn observe(&mut self, value: &Value, event: usize) -> Result<(), Error> {
+		self.newly_immutable.clear();
+		self.finished.clear();
 		let object = value
 			.as_object()
 			.ok_or_else(|| error("Messages event must be an object"))?;
@@ -258,27 +318,57 @@ impl MessagesEventState {
 			}
 			immutable |= !citations.is_empty();
 		}
-		self.charge(bounded_json(block, self.limit)?.len())?;
-		if let Some(text) = text {
+		// Incremental state owns only metadata and an empty protected placeholder.
+		// Never clone/append the complete text merely to discard it afterward.
+		let retained = if self.retention == Retention::Incremental {
+			Value::Object(
+				block
+					.as_object()
+					.expect("validated block")
+					.iter()
+					.map(|(key, value)| {
+						(
+							key.clone(),
+							if kind.field() == Some(key.as_str()) {
+								Value::String(String::new())
+							} else {
+								value.clone()
+							},
+						)
+					})
+					.collect(),
+			)
+		} else {
+			block.clone()
+		};
+		self.charge(bounded_json(&retained, self.limit)?.len())?;
+		if self.retention == Retention::Buffered
+			&& let Some(text) = text
+		{
 			self.text_charge(text.len())?;
 		}
 		self.blocks.insert(
 			index,
 			Block {
 				kind,
-				value: block.clone(),
+				value: retained,
 				immutable,
 				closed: false,
 				first_copy: None,
 				tool_json: None,
+				observed_source: 0,
 			},
 		);
-		if text.is_some() {
+		if immutable {
+			self.newly_immutable.push(index);
+		}
+		if let Some(text) = text {
 			self.record(
 				index,
 				event,
 				Location::Start,
 				kind.field().expect("protected field"),
+				text.len(),
 			)?;
 		}
 		Ok(())
@@ -326,13 +416,15 @@ impl MessagesEventState {
 			(Kind::Text, "text_delta") | (Kind::Thinking, "thinking_delta") => {
 				let field = block.kind.field().expect("protected field");
 				let text = string(delta, field)?;
-				self.text_charge(text.len())?;
-				self.charge(text.len())?;
-				self.record(index, event, Location::Delta, field)?;
-				if let Value::String(old) =
-					&mut self.blocks.get_mut(&index).expect("open block").value[field]
-				{
-					old.push_str(text);
+				self.record(index, event, Location::Delta, field, text.len())?;
+				if self.retention == Retention::Buffered {
+					self.text_charge(text.len())?;
+					self.charge(text.len())?;
+					if let Value::String(old) =
+						&mut self.blocks.get_mut(&index).expect("open block").value[field]
+					{
+						old.push_str(text);
+					}
 				}
 			},
 			(Kind::Thinking, "signature_delta") => {
@@ -346,6 +438,9 @@ impl MessagesEventState {
 					return Err(error("invalid Messages signature"));
 				};
 				old.push_str(signature);
+				if !block.immutable && !signature.is_empty() {
+					self.newly_immutable.push(index);
+				}
 				block.immutable |= !signature.is_empty();
 			},
 			(Kind::Text, "citations_delta") => {
@@ -366,6 +461,9 @@ impl MessagesEventState {
 					.as_array_mut()
 					.expect("validated citations")
 					.push(citation.clone());
+				if !block.immutable {
+					self.newly_immutable.push(index);
+				}
 				block.immutable = true;
 			},
 			(Kind::Tool, "input_json_delta") => {
@@ -393,9 +491,10 @@ impl MessagesEventState {
 		Ok(())
 	}
 	fn stop_block(&mut self, value: &Value) -> Result<(), Error> {
+		let index = index(value)?;
 		let block = self
 			.blocks
-			.get_mut(&index(value)?)
+			.get_mut(&index)
 			.filter(|b| !b.closed)
 			.ok_or_else(|| error("Messages stop has no open block"))?;
 		if let Some(json) = block.tool_json.take() {
@@ -407,6 +506,9 @@ impl MessagesEventState {
 			block.value["input"] = input;
 		}
 		block.closed = true;
+		if block.kind.field().is_some() {
+			self.finished.push(index);
+		}
 		Ok(())
 	}
 	fn message_delta(&mut self, value: &Value) -> Result<(), Error> {
@@ -470,6 +572,22 @@ impl MessagesEventState {
 		Ok(())
 	}
 	pub(super) fn canonical(&self) -> Result<(agent_llm::types::messages::Response, Value), Error> {
+		if self.retention != Retention::Buffered {
+			return Err(error("incremental Messages has no complete text response"));
+		}
+		let response = self.typed_response()?;
+		let original = serde_json::from_slice(&bounded_json(&response, self.limit)?)
+			.map_err(|_| error("invalid canonical Messages serialization"))?;
+		Ok((response, original))
+	}
+	/// Validate the same native metadata types without exposing placeholder text as
+	/// a complete semantic response or guard context.
+	pub(super) fn validate_terminal(&self) -> Result<(), Error> {
+		let response = self.typed_response()?;
+		bounded_json(&response, self.limit)?;
+		Ok(())
+	}
+	fn typed_response(&self) -> Result<agent_llm::types::messages::Response, Error> {
 		self.finish()?;
 		let mut message = self
 			.message
@@ -479,9 +597,7 @@ impl MessagesEventState {
 		let response: agent_llm::types::messages::Response =
 			serde_json::from_slice(&bounded_json(&message, self.limit)?)
 				.map_err(|_| error("invalid canonical Messages response"))?;
-		let original = serde_json::from_slice(&bounded_json(&response, self.limit)?)
-			.map_err(|_| error("invalid canonical Messages serialization"))?;
-		Ok((response, original))
+		Ok(response)
 	}
 }
 fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, Error> {
@@ -581,4 +697,102 @@ fn merge_usage(target: &mut Value, update: &Value) -> Result<(), Error> {
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::*;
+
+	fn started(kind: &str, text: &str) -> MessagesEventState {
+		let mut state = MessagesEventState::new_incremental(1024);
+		state.observe(&json!({"type":"message_start","message":{"type":"message","id":"m","role":"assistant","model":"test","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),0).unwrap();
+		let mut block = json!({"type":kind});
+		block[kind] = json!(text);
+		state
+			.observe(
+				&json!({"type":"content_block_start","index":42,"content_block":block}),
+				1,
+			)
+			.unwrap();
+		state
+	}
+
+	#[test]
+	fn incremental_messages_offsets_outlive_text_and_copy_retention() {
+		let mut state = started("text", "é");
+		assert_eq!(state.take_copies()[0].source, 0..2);
+		let retained = state.retained_bytes;
+		let fragment = "é".repeat(64);
+		for ordinal in 2..258 {
+			state.observe(&json!({"type":"content_block_delta","index":42,"delta":{"type":"text_delta","text":fragment}}),ordinal).unwrap();
+			let copies = state.take_copies();
+			assert_eq!(copies.len(), 1);
+			assert_eq!(
+				copies[0].source,
+				2 + (ordinal as u64 - 2) * 128..2 + (ordinal as u64 - 1) * 128
+			);
+			assert_eq!(state.retained_bytes, retained);
+			assert_eq!(state.semantic_bytes, 0);
+			assert_eq!(state.blocks[&42].value["text"], "");
+			assert!(state.copies.is_empty());
+		}
+		state
+			.observe(&json!({"type":"content_block_stop","index":42}), 258)
+			.unwrap();
+		assert_eq!(state.take_finished(), [42]);
+		assert!(state.take_copies().is_empty());
+		state
+			.observe(
+				&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+				259,
+			)
+			.unwrap();
+		state.observe(&json!({"type":"message_stop"}), 260).unwrap();
+		state.validate_terminal().unwrap();
+		assert!(
+			state.canonical().is_err(),
+			"placeholder metadata is not a complete response"
+		);
+	}
+
+	#[test]
+	fn incremental_messages_offset_overflow_precedes_descriptor_publication() {
+		let mut state = started("text", "");
+		state.take_copies();
+		state.blocks.get_mut(&42).unwrap().observed_source = u64::MAX - 1;
+		let retained = state.retained_bytes;
+		assert!(
+			state
+				.observe(
+					&json!({"type":"content_block_delta","index":42,"delta":{"type":"text_delta","text":"é"}}),
+					2
+				)
+				.is_err()
+		);
+		assert!(state.copies.is_empty());
+		assert_eq!(state.blocks[&42].observed_source, u64::MAX - 1);
+		assert_eq!(state.retained_bytes, retained);
+	}
+
+	#[test]
+	fn incremental_messages_signature_budget_and_notifications_are_bounded() {
+		let mut state = started("thinking", "");
+		state.take_copies();
+		let remaining = state.limit - state.retained_bytes;
+		state.observe(&json!({"type":"content_block_delta","index":42,"delta":{"type":"signature_delta","signature":"s".repeat(remaining)}}),2).unwrap();
+		assert_eq!(state.retained_bytes, state.limit);
+		assert_eq!(state.newly_immutable, [42]);
+		assert!(state.blocks[&42].immutable);
+		state.observe(&json!({"type":"ping"}), 3).unwrap();
+		assert!(state.newly_immutable.is_empty());
+		assert!(state.take_finished().is_empty());
+		assert!(state.observe(&json!({"type":"content_block_delta","index":42,"delta":{"type":"signature_delta","signature":"x"}}),4).is_err());
+		assert_eq!(
+			state.blocks[&42].value["signature"].as_str().unwrap().len(),
+			remaining
+		);
+		assert_eq!(state.retained_bytes, state.limit);
+	}
 }

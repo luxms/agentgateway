@@ -4,16 +4,16 @@ use agentgateway::llm::{AIProvider, anthropic, custom, vertex};
 use super::llm_streaming_ssn::{event as chat_event, provider};
 use crate::common::prelude::*;
 
-fn request() -> Vec<u8> {
+pub(super) fn request() -> Vec<u8> {
 	serde_json::to_vec(&json!({"model":"claude-test","stream":true,"max_tokens":256,"messages":[{"role":"user","content":"contact"}]})).unwrap()
 }
-fn event(value: Value) -> bytes::Bytes {
+pub(super) fn event(value: Value) -> bytes::Bytes {
 	bytes::Bytes::from(format!(
 		"event: {}\ndata: {value}\n\n",
 		value["type"].as_str().unwrap()
 	))
 }
-fn transcript() -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn transcript() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	let before = vec![
 		event(
 			json!({"type":"message_start","message":{"id":"msg_http","type":"message","role":"assistant","model":"served-model","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":0}}}),
@@ -55,7 +55,7 @@ async fn gateway(
 	let io = bind.serve_http(BIND_KEY);
 	(bind, io)
 }
-fn parsed(bytes: &[u8]) -> Vec<Value> {
+pub(super) fn parsed(bytes: &[u8]) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
