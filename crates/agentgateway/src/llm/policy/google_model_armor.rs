@@ -121,6 +121,9 @@ pub struct FilterResultEntry {
 	pub rai_filter_result: Option<RaiFilterResult>,
 	pub pi_and_jailbreak_filter_result: Option<PiAndJailbreakFilterResult>,
 	pub malicious_uri_filter_result: Option<MaliciousUriFilterResult>,
+	// The REST spelling contains two adjacent "Filter" words. Retain the legacy alias.
+	// https://docs.cloud.google.com/model-armor/reference/rest/v1/SanitizationResult
+	#[serde(rename = "csamFilterFilterResult", alias = "csamFilterResult")]
 	pub csam_filter_result: Option<CsamFilterResult>,
 	pub virus_scan_filter_result: Option<VirusScanFilterResult>,
 	pub sdp_filter_result: Option<SdpFilterResult>,
@@ -399,4 +402,32 @@ async fn send_model_armor_request<T: Serialize>(
 	}
 	let resp: SanitizeResponse = json::from_response_body(resp).await?;
 	Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SanitizeResponse;
+
+	#[test]
+	fn documented_csam_key_preserves_complete_guard_verdict() {
+		for key in ["csamFilterFilterResult", "csamFilterResult"] {
+			for (state, expected) in [("MATCH_FOUND", true), ("NO_MATCH_FOUND", false)] {
+				let response: SanitizeResponse = serde_json::from_value(serde_json::json!({
+						"sanitizationResult": {"filterResults": {"csam": {
+								key: {"executionState": "EXECUTION_SUCCESS", "matchState": state}
+						}}}
+				}))
+				.unwrap();
+				assert_eq!(response.is_blocked(), expected, "{key}: {state}");
+				assert_eq!(
+					response.matched_filters(),
+					if expected {
+						vec!["csamFilterResult"]
+					} else {
+						vec![]
+					}
+				);
+			}
+		}
+	}
 }
