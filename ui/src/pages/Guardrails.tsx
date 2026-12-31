@@ -302,7 +302,7 @@ export function GuardrailsPage() {
 										>
 											<p>
 												{policy.streaming === 'Buffered'
-													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
+													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
 														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions. Multiple Reject guards keep configuration-order precedence. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
@@ -406,14 +406,20 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 		const index = (policy.response ?? []).findIndex(guard => {
 			const scope = valueRecord(guard).scope;
 			return (
-				!('regex' in guard) ||
-				!guard.regex ||
+				!['regex', 'webhook', 'bedrockGuardrails', 'googleModelArmor', 'azureContentSafety'].some(
+					key => valueRecord(guard)[key]
+				) ||
 				(Array.isArray(scope) && scope.some(item => item !== 'messages'))
 			);
 		});
-		return index < 0
+		if (index >= 0)
+			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope.`;
+		const azureIndex = (policy.response ?? []).findIndex(
+			guard => 'azureContentSafety' in guard && !valueRecord(guard.azureContentSafety).analyzeText
+		);
+		return azureIndex < 0
 			? null
-			: `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports only local regex and built-in detectors in the messages scope.`;
+			: `Response guard ${azureIndex + 1}: Azure Buffered response inspection requires analyzeText; detectJailbreak applies only to requests.`;
 	}
 	if (policy.streaming !== 'Enabled') return null;
 	// The backend validates complete merged attachments and the selected API.
@@ -539,11 +545,14 @@ function StreamingGuardDrawer(props: {
 							budgets. Exceeding a limit fails the request; it does not switch modes.
 						</p>
 						<p>
-							Supports local regex and built-in Reject, Audit and Mask guards for message content,
-							refusal and simple reasoning fields. Tool arguments are excluded. Reasoning details,
-							audio, content arrays, snapshots and token log probabilities are unsupported. Signed
-							reasoning cannot be masked. Changed fields are replayed once in their first delta,
-							with later fragments emptied.
+							Supports local rules and Bedrock guards over message content, refusal and simple
+							reasoning. Webhooks inspect content only; they cannot inspect refusal or reasoning.
+							Google Model Armor and Azure Content Safety can reject or audit. Tool arguments are
+							excluded. Reasoning details, audio, content arrays, snapshots and token log
+							probabilities are unsupported. Signed reasoning cannot be masked. Changed fields are
+							replayed once in their first delta, with later fragments emptied. Remote replies and
+							mutations must fit the response buffer. Malformed or unrepresentable remote results
+							fail even with FailOpen.
 						</p>
 						<p>
 							Protected streaming Responses, Anthropic, Gemini and Realtime operations are rejected

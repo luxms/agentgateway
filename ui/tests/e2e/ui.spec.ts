@@ -2917,7 +2917,6 @@ test('buffered inspection allows existing local masks and explains admission req
 });
 
 for (const [name, guard] of [
-	['remote', { webhook: { target: { host: 'guard.example:80' } } }],
 	[
 		'tool scope',
 		{ scope: ['toolInput'], regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
@@ -3234,4 +3233,59 @@ test('streaming response guard editor appends Mask after an Audit guard', async 
 			response: [first, { regex: { action: 'mask', rules: [{ builtin: 'email' }] } }]
 		}
 	});
+});
+
+for (const [name, guard] of [
+	['webhook', { webhook: { target: { host: 'guard.example:80' } } }],
+	[
+		'bedrock',
+		{
+			bedrockGuardrails: { guardrailIdentifier: 'test', guardrailVersion: '1', region: 'us-east-1' }
+		}
+	],
+	[
+		'google',
+		{ googleModelArmor: { templateId: 'test', projectId: 'project', location: 'us-central1' } }
+	],
+	['azure', { azureContentSafety: { endpoint: 'https://example.test', analyzeText: {} } }]
+] as const) {
+	test(`buffered remote inspection preserves ${name} configuration`, async ({ page }) => {
+		const config = emptyConfig();
+		const original = { response: [guard] };
+		(config.llm as Record<string, unknown>).policies = { guardrails: original };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Buffered', exact: true }).click();
+		await expect(page.getByText(/Webhooks inspect content only/)).toBeVisible();
+		await expect(
+			page.getByText(/Malformed or unrepresentable remote results fail even with FailOpen/)
+		).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { ...original, streaming: 'Buffered' }
+		});
+	});
+}
+
+test('buffered remote inspection rejects request-only Azure detector', async ({ page }) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: {
+			response: [{ azureContentSafety: { endpoint: 'https://example.test', detectJailbreak: {} } }]
+		}
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Buffered', exact: true }).click();
+	await expect(
+		page.getByText(/Azure Buffered response inspection requires analyzeText/)
+	).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(gateway.postedConfigs).toHaveLength(0);
 });
