@@ -858,6 +858,10 @@ async fn apply_llm_request_policies(
 	};
 	rl_resp.apply(response_headers);
 	Ok(store::LLMResponsePolicies {
+		tokenization: req
+			.extensions()
+			.get::<Arc<llm::policy::tokenization::EmailTokens>>()
+			.cloned(),
 		local_rate_limit,
 		remote_rate_limit: response,
 		request_traceparent: req.headers().get(TRACEPARENT).cloned(),
@@ -4545,6 +4549,7 @@ mod tests {
 		rules.action = llm::policy::Action::Reject;
 		let policy = llm::Policy {
 			prompt_guard: Some(PromptGuard {
+				tokenization: None,
 				streaming,
 				request: vec![],
 				response: vec![guard],
@@ -5347,6 +5352,7 @@ mod tests {
 		assert_eq!(
 			super::streaming_response_guard_plan(
 				Some(&PromptGuard {
+					tokenization: None,
 					streaming: PromptGuardStreamingMode::Enabled,
 					request: vec![],
 					response: vec![]
@@ -5364,6 +5370,7 @@ mod tests {
 	fn buffered_native_protocols_require_the_original_future_deadline() {
 		use llm::policy::StreamingResponseGuardPlan as Plan;
 		let guard = PromptGuard {
+			tokenization: None,
 			streaming: PromptGuardStreamingMode::Buffered,
 			request: vec![],
 			response: vec![response_regex_guard()],
@@ -5399,6 +5406,7 @@ mod tests {
 	fn buffered_guard_plan_preserves_nonstreaming_and_rejects_unsupported_streams() {
 		use llm::policy::StreamingResponseGuardPlan as Plan;
 		let guard = PromptGuard {
+			tokenization: None,
 			streaming: PromptGuardStreamingMode::Buffered,
 			request: vec![],
 			response: vec![response_regex_guard()],

@@ -127,6 +127,7 @@ pub(crate) use streaming_committed_chat::VerifiedAction;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+pub mod tokenization;
 
 /// Routes stored in a deterministic order: **longest key to shortest key**, with `"*"` always last.
 ///
@@ -348,7 +349,11 @@ pub struct PromptEnrichment {
 }
 
 #[apply(schema!)]
+#[derive(Default)]
 pub struct PromptGuard {
+	/// Reversible replacement of sensitive text before provider calls.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tokenization: Option<tokenization::Tokenization>,
 	/// Apply prompt guards to streaming responses and realtime websocket messages.
 	#[serde(default, skip_serializing_if = "PromptGuardStreamingMode::is_disabled")]
 	pub streaming: PromptGuardStreamingMode,
@@ -361,6 +366,14 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
+	pub(crate) fn email_tokenization(&self) -> Option<bool> {
+		self.tokenization.as_ref().and_then(|p| p.email)
+	}
+
+	pub fn email_tokenization_enabled(&self) -> bool {
+		self.email_tokenization().unwrap_or_default()
+	}
+
 	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
 		match self.response.as_slice() {
 			[guard] => guard.verified_builtin(),
