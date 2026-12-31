@@ -98,7 +98,7 @@ impl Key {
 		}
 	}
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Location {
 	Scalar(&'static str),
 	Part,
@@ -114,7 +114,7 @@ pub(super) struct Copy {
 	pub source: std::ops::Range<u64>,
 	pub append: bool,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Destination {
 	pub key: Key,
 	location: Location,
@@ -236,6 +236,7 @@ pub(super) struct ResponsesEventState {
 	pub channels: BTreeMap<Key, Channel>,
 	pub copies: Vec<Copy>,
 	pub newly_immutable: Vec<Key>,
+	pub newly_closed_tools: Vec<Key>,
 	items: BTreeMap<usize, Item>,
 	ids: BTreeMap<String, usize>,
 	annotations: BTreeSet<(Key, usize)>,
@@ -258,6 +259,7 @@ impl ResponsesEventState {
 			channels: BTreeMap::new(),
 			copies: Vec::new(),
 			newly_immutable: Vec::new(),
+			newly_closed_tools: Vec::new(),
 			items: BTreeMap::new(),
 			ids: BTreeMap::new(),
 			annotations: BTreeSet::new(),
@@ -281,6 +283,35 @@ impl ResponsesEventState {
 			..Self::new(limit)
 		}
 	}
+	pub(super) fn sealed_tool(&self, key: Key) -> Result<(&str, bool), crate::http::Error> {
+		let item = self
+			.items
+			.get(&key.output)
+			.filter(|item| item.closed)
+			.ok_or_else(|| error("Responses tool item is not closed"))?;
+		if key.kind.protected()
+			|| item.name.as_deref().is_none_or(str::is_empty)
+			|| item.call_id.as_deref().is_none_or(str::is_empty)
+		{
+			return Err(error("incomplete Responses tool identity"));
+		}
+		let field = self
+			.channels
+			.get(&key)
+			.filter(|field| field.finalized)
+			.ok_or_else(|| error("Responses tool field is not finalized"))?;
+		Ok((&field.text, field.immutable))
+	}
+	pub(super) fn is_terminal(&self) -> bool {
+		self.terminal
+	}
+	pub(super) fn retained_source_bytes(&self) -> usize {
+		self.bytes
+	}
+	pub(super) fn retained_metadata_bytes(&self) -> usize {
+		self.metadata_bytes
+	}
+
 	pub(super) fn take_copies(&mut self) -> Vec<Copy> {
 		std::mem::take(&mut self.copies)
 	}
@@ -884,6 +915,20 @@ impl ResponsesEventState {
 			));
 		}
 		if finalize {
+			if self.inspect_tools
+				&& !self.items[&output].closed
+				&& matches!(kind, "function_call" | "custom_tool_call")
+			{
+				self.newly_closed_tools.push(Key {
+					output,
+					part: 0,
+					kind: if kind == "function_call" {
+						Kind::Arguments
+					} else {
+						Kind::ToolInput
+					},
+				});
+			}
 			self.items.get_mut(&output).expect("bound item").closed = true;
 		}
 		Ok(())
@@ -894,6 +939,7 @@ impl ResponsesEventState {
 		event: usize,
 	) -> Result<Option<Value>, crate::http::Error> {
 		self.newly_immutable.clear();
+		self.newly_closed_tools.clear();
 		if self.terminal || self.done {
 			return Err(error("buffered Responses data follows terminal response"));
 		}

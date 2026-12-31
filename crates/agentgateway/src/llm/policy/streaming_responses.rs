@@ -7,6 +7,7 @@ use std::ops::Range;
 use serde_json::Value;
 
 use super::responses_events::{Destination, Key, ResponsesEventState};
+use super::streaming_responses_tools::{Position, ResponsesToolsInspection};
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -37,6 +38,7 @@ pub(super) struct ResponsesInspection {
 	history: BTreeMap<Key, History>,
 	transformed_bytes: usize,
 	limit: usize,
+	tools: Option<ResponsesToolsInspection>,
 }
 impl ResponsesInspection {
 	pub(super) fn new(limit: usize) -> Self {
@@ -45,8 +47,39 @@ impl ResponsesInspection {
 			history: BTreeMap::new(),
 			transformed_bytes: 0,
 			limit,
+			tools: None,
 		}
 	}
+	pub(super) fn new_with_tools(limit: usize) -> Self {
+		Self {
+			protocol: ResponsesEventState::new_with_tools(limit),
+			tools: Some(ResponsesToolsInspection::new(limit)),
+			..Self::new(limit)
+		}
+	}
+	pub(super) fn tool_ref(&self) -> Option<&ResponsesToolsInspection> {
+		self.tools.as_ref()
+	}
+	pub(super) fn tool_parts(
+		&mut self,
+	) -> Option<(&ResponsesEventState, &mut ResponsesToolsInspection)> {
+		let tools = self.tools.as_mut()?;
+		tools.set_other_history_bytes(self.transformed_bytes);
+		Some((&self.protocol, tools))
+	}
+	pub(super) fn take_tool_positions(&mut self) -> Vec<Position> {
+		self
+			.tools
+			.as_mut()
+			.map_or_else(Vec::new, ResponsesToolsInspection::take_positions)
+	}
+	pub(super) fn take_promotions(&mut self) -> Vec<(Key, usize)> {
+		self
+			.tools
+			.as_mut()
+			.map_or_else(Vec::new, ResponsesToolsInspection::take_promotions)
+	}
+
 	pub(super) fn observe(
 		&mut self,
 		value: &Value,
@@ -74,9 +107,11 @@ impl ResponsesInspection {
 				));
 			}
 		}
-		let fields = self
-			.protocol
-			.take_copies()
+		let copies = self.protocol.take_copies();
+		if let Some(tools) = &mut self.tools {
+			tools.observe(&self.protocol, &copies)?;
+		}
+		let fields = copies
 			.into_iter()
 			.filter(|copy| copy.key.kind.protected())
 			.map(|copy| Field {
@@ -148,7 +183,16 @@ impl ResponsesInspection {
 			self.transformed_bytes = self
 				.transformed_bytes
 				.checked_add(text.len())
-				.filter(|bytes| *bytes <= self.limit)
+				.filter(|bytes| {
+					bytes
+						.checked_add(
+							self
+								.tools
+								.as_ref()
+								.map_or(0, ResponsesToolsInspection::archive_bytes),
+						)
+						.is_some_and(|total| total <= self.limit)
+				})
 				.ok_or_else(|| error("Responses transformed history budget exceeded"))?;
 			history.text.push_str(text);
 			history.source_end = source.end;

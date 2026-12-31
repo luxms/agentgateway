@@ -7,7 +7,6 @@ use serde_json::Value;
 
 pub(super) use super::chat_tool_events::{ArgumentPosition, Key};
 use super::chat_tool_events::{ChatToolEvents, SealedTool};
-pub(super) use super::tool_arguments::encoded_string_len;
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -266,6 +265,7 @@ impl ChatToolsInspection {
 mod tests {
 	use serde_json::json;
 
+	use super::super::tool_arguments::encoded_string_len;
 	use super::*;
 
 	fn event(choice: u64, tool: u64, arguments: &str, start: bool, finish: bool) -> Value {

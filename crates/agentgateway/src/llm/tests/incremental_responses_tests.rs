@@ -16,7 +16,10 @@ use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
 #[derive(Clone, Default)]
-struct ErrorEvents(Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<String>>>);
+pub(super) struct ErrorEvents(
+	pub(super) Arc<Mutex<Vec<&'static str>>>,
+	pub(super) Arc<Mutex<Vec<String>>>,
+);
 struct ErrorWitness(ErrorEvents);
 impl agent_http::BodyObserver for ErrorWitness {
 	fn on_error(&mut self, error: &crate::http::Error) {
@@ -75,7 +78,7 @@ async fn run(
 	.await
 	.unwrap()
 }
-async fn run_with_mode(
+pub(super) async fn run_with_mode(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	source: crate::http::RawBody,
@@ -174,7 +177,7 @@ fn assert_single_copies(bytes: &Bytes, kind: &str, expected: &str, emits: bool) 
 		);
 	}
 }
-fn assert_error(output: &Bytes) {
+pub(super) fn assert_error(output: &Bytes) {
 	let parsed = output_events(output);
 	assert!(
 		parsed.iter().any(|v| v["type"] == "error"),
@@ -388,11 +391,11 @@ async fn incremental_responses_late_snapshot_suffix_is_fresh_input_equal_copies_
 	}
 }
 
-fn tail_wire(events: &[Value]) -> Bytes {
+pub(super) fn tail_wire(events: &[Value]) -> Bytes {
 	let bytes = wire(events, "typed");
 	bytes.slice(wire(&[], "typed").len()..)
 }
-fn gated(before: Bytes, after: Bytes) -> (crate::http::RawBody, oneshot::Sender<()>) {
+pub(super) fn gated(before: Bytes, after: Bytes) -> (crate::http::RawBody, oneshot::Sender<()>) {
 	let (send, receive) = oneshot::channel();
 	let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(before)]).chain(
 		futures_util::stream::once(async move {
@@ -402,7 +405,7 @@ fn gated(before: Bytes, after: Bytes) -> (crate::http::RawBody, oneshot::Sender<
 	);
 	(crate::http::RawBody::from_stream(stream), send)
 }
-async fn read_until(body: &mut Body, needle: &str, bytes: &mut Vec<u8>) {
+pub(super) async fn read_until(body: &mut Body, needle: &str, bytes: &mut Vec<u8>) {
 	tokio::time::timeout(Duration::from_secs(5), async {
 		while !String::from_utf8_lossy(bytes).contains(needle) {
 			bytes.extend_from_slice(

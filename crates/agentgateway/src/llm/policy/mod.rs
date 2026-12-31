@@ -117,6 +117,7 @@ mod streaming_phone;
 mod streaming_projection;
 mod streaming_replay;
 mod streaming_responses;
+mod streaming_responses_tools;
 mod tool_arguments;
 pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
@@ -563,7 +564,7 @@ pub struct VerifiedBuiltinSequence {
 	pub(crate) stages: Arc<[VerifiedGuardStage]>,
 	pub(crate) actions: Arc<[BuiltinGuardAction]>,
 	pub(crate) has_mask: bool,
-	// None retains the messages-only paths. Scoped Chat requires a tool attachment.
+	// None retains the messages-only paths. Scoped sequences require a tool attachment.
 	pub(crate) scopes: Option<Arc<[VerifiedGuardScope]>>,
 }
 

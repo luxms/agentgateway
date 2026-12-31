@@ -41,6 +41,7 @@ mod llm_buffered_remote;
 
 mod llm_buffered_responses;
 mod llm_buffered_responses_tools;
+mod llm_streaming_responses_tools;
 
 mod llm_buffered_messages;
 

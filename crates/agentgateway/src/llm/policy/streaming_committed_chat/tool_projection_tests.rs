@@ -59,7 +59,7 @@ fn prepared_call(changed: bool) -> (CommittedChatInspection, ActiveEvent, Prepar
 	let prepared = tools.prepare_call().unwrap();
 	assert_eq!(prepared.positions.len(), 2);
 	active.tool = Some(ActiveTool {
-		info,
+		info: info.into(),
 		next_leaf: info.leaf_count,
 	});
 	(inspection, active, prepared)
@@ -143,7 +143,10 @@ fn streaming_tool_projection_dependency_failure_is_atomic_for_changed_and_noop_c
 		let error = inspection
 			.apply_tool_call(&mut active, prepared)
 			.unwrap_err();
-		assert_eq!(error.to_string(), "Chat tool dependency accounting invalid");
+		assert_eq!(
+			error.to_string(),
+			"streamed tool dependency accounting invalid"
+		);
 		assert_eq!(snapshot(&inspection, &active), before, "changed={changed}");
 	}
 }

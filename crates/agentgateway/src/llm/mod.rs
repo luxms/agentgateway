@@ -3645,8 +3645,15 @@ impl AIProvider {
 						policy::VerifiedBuiltinMaskGuards::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
+						let selected = if capability.scopes.is_some() {
+							policy::VerifiedBuiltinSequence::from_tool_guards(&response_policies.prompt_guard)
+						} else {
+							policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard)
+						};
+						selected.as_ref() == Some(capability)
+					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability)
-					| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability)
 					| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(capability)
 					| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(
 						capability,

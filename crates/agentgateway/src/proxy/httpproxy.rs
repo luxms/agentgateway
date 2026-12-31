@@ -648,14 +648,15 @@ fn streaming_response_guard_plan(
 				if !streaming && input_format != InputFormat::Realtime {
 					return Ok(Plan::Disabled);
 				}
-				if input_format != InputFormat::Completions {
-					return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+				return match input_format {
+					InputFormat::Completions => Ok(Plan::VerifiedChatToolSequence(capability)),
+					InputFormat::Responses => Ok(Plan::VerifiedResponsesBuiltinSequence(capability)),
+					_ => Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 						strng::literal!(
-							"Incremental messages/toolInput built-in guards support Chat Completions only"
+							"Incremental messages/toolInput built-in guards support Chat Completions and Responses only"
 						),
-					)));
-				}
-				return Ok(Plan::VerifiedChatToolSequence(capability));
+					))),
+				};
 			}
 			if (streaming || input_format == InputFormat::Realtime)
 				&& guard.response.iter().any(|guard| {
@@ -5372,7 +5373,7 @@ mod tests {
 	}
 
 	#[test]
-	fn incremental_chat_tools_plan_rejects_other_streaming_formats_for_every_action() {
+	fn incremental_tools_plan_admits_chat_and_responses_for_every_action() {
 		use llm::policy::StreamingResponseGuardPlan as Plan;
 		for action in ["mask", "reject", "audit"] {
 			let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"scope":["toolInput"],"regex":{"action":action,"rules":[{"builtin":"email"}]}}]})).unwrap();
@@ -5383,9 +5384,20 @@ mod tests {
 				llm::InputFormat::Realtime,
 				llm::InputFormat::Detect(None),
 			] {
-				let err =
-					super::streaming_response_guard_plan(Some(&guard), format, true, None).unwrap_err();
-				assert!(err.to_string().contains("Chat Completions only"));
+				let plan = super::streaming_response_guard_plan(Some(&guard), format, true, None);
+				if format == llm::InputFormat::Responses {
+					assert!(matches!(
+						plan.unwrap(),
+						Plan::VerifiedResponsesBuiltinSequence(_)
+					));
+				} else {
+					assert!(
+						plan
+							.unwrap_err()
+							.to_string()
+							.contains("Chat Completions and Responses only")
+					);
+				}
 				if format != llm::InputFormat::Realtime {
 					assert_eq!(
 						super::streaming_response_guard_plan(Some(&guard), format, false, None).unwrap(),

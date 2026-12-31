@@ -12,7 +12,7 @@ async fn gateway(
 ) -> (TestBind, MemoryClient) {
 	gateway_with_protocol(addr, guards, format, false).await
 }
-async fn gateway_with_protocol(
+pub(super) async fn gateway_with_protocol(
 	addr: std::net::SocketAddr,
 	guards: Value,
 	format: custom::ProviderFormat,

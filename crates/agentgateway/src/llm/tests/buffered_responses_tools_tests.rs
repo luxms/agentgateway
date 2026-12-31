@@ -16,10 +16,10 @@ use crate::llm::policy::ResponseGuard;
 use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
-fn tool_item(kind: &str, value: &str) -> Value {
+pub(super) fn tool_item(kind: &str, value: &str) -> Value {
 	json!({"type":kind,"id":"tool0","call_id":"call0","name":"lookup","status":"completed",field(kind):value})
 }
-fn field(kind: &str) -> &'static str {
+pub(super) fn field(kind: &str) -> &'static str {
 	if kind == "function_call" {
 		"arguments"
 	} else {
@@ -33,12 +33,12 @@ fn prefix(kind: &str) -> &'static str {
 		"response.custom_tool_call_input"
 	}
 }
-fn sequence(events: &mut [Value]) {
+pub(super) fn sequence(events: &mut [Value]) {
 	for (index, event) in events.iter_mut().enumerate() {
 		event["sequence_number"] = json!(index + 1);
 	}
 }
-fn transcript(
+pub(super) fn transcript(
 	kind: &str,
 	value: &str,
 	cut: usize,
@@ -72,7 +72,7 @@ fn transcript(
 	sequence(&mut events);
 	events
 }
-fn all_copies(bytes: &Bytes, kind: &str, expected: &str) {
+pub(super) fn all_copies(bytes: &Bytes, kind: &str, expected: &str) {
 	let events = output_events(bytes);
 	let mut appended = String::new();
 	let mut snapshots = 0;
@@ -385,7 +385,7 @@ async fn buffered_responses_tools_final_only_suffix_and_custom_arbitrary_regex_a
 	);
 }
 
-fn final_only(output: Vec<Value>) -> Vec<Value> {
+pub(super) fn final_only(output: Vec<Value>) -> Vec<Value> {
 	let mut initial = terminal(vec![], false);
 	initial["status"] = json!("in_progress");
 	vec![
@@ -393,7 +393,7 @@ fn final_only(output: Vec<Value>) -> Vec<Value> {
 		json!({"type":"response.completed","sequence_number":2,"response":terminal(output,false)}),
 	]
 }
-fn carrier(call_id: &str) -> Value {
+pub(super) fn carrier(call_id: &str) -> Value {
 	json!({"type":"reasoning","id":"signature0","status":"completed","summary":[],"encrypted_content":ToolCallSignatureCarrier::encode(call_id,"opaque-signature")})
 }
 

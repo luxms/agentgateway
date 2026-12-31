@@ -27,7 +27,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
 	Chat(u64, &'static str),
-	ChatTool((u64, u64), usize),
+	Tool(ToolKey, usize),
 	Responses(super::responses_events::Key),
 	Messages(u64),
 	GenerateContent(super::generate_content_events::Key),
@@ -42,6 +42,141 @@ enum Protocol {
 	Messages(Box<super::streaming_messages::MessagesInspection>),
 	GenerateContent(Box<super::streaming_generate_content::GenerateContentInspection>),
 }
+impl Protocol {
+	fn tool_leaf(&self, ordinal: usize) -> Result<&str, crate::http::Error> {
+		match self {
+			Self::ChatTools { tools, .. } => tools.leaf(ordinal),
+			Self::Responses(native) => native.tool_ref().expect("native tool job").leaf(ordinal),
+			_ => Err(error("no active streamed tool protocol")),
+		}
+	}
+	fn tool_leaf_budget(&self, ordinal: usize) -> Result<usize, crate::http::Error> {
+		match self {
+			Self::ChatTools { tools, .. } => tools.leaf_budget(ordinal),
+			Self::Responses(native) => native
+				.tool_ref()
+				.expect("native tool job")
+				.leaf_budget(ordinal),
+			_ => Err(error("no active streamed tool protocol")),
+		}
+	}
+	fn replace_tool_leaf(&mut self, ordinal: usize, text: String) -> Result<(), crate::http::Error> {
+		match self {
+			Self::ChatTools { tools, .. } => tools.replace_leaf(ordinal, text),
+			Self::Responses(native) => native
+				.tool_parts()
+				.expect("native tool job")
+				.1
+				.replace_leaf(ordinal, text),
+			_ => Err(error("no active streamed tool protocol")),
+		}
+	}
+}
+
+enum ToolProjection {
+	Chat(super::streaming_chat_tools::PreparedToolCall),
+	Responses(super::streaming_responses_tools::PreparedToolCall),
+}
+#[derive(Clone, Copy)]
+enum ToolLocation {
+	Chat(super::streaming_chat_tools::ArgumentPosition),
+	Responses(super::responses_events::Destination),
+}
+#[derive(Clone, Copy)]
+enum ToolReplacement {
+	Original,
+	Empty,
+	Full,
+}
+impl ToolLocation {
+	fn text(self, value: &Value) -> Result<&str, crate::http::Error> {
+		match self {
+			Self::Chat(p) => value["choices"][p.choice_position]["delta"]["tool_calls"][p.tool_position]
+				["function"]["arguments"]
+				.as_str()
+				.ok_or_else(|| error("invalid streamed tool argument destination")),
+			Self::Responses(p) => Ok(p.text(value)),
+		}
+	}
+	fn set(self, value: &mut Value, text: String) {
+		match self {
+			Self::Chat(p) => {
+				value["choices"][p.choice_position]["delta"]["tool_calls"][p.tool_position]["function"]["arguments"] =
+					Value::String(text)
+			},
+			Self::Responses(p) => p.set(value, text),
+		}
+	}
+}
+impl ToolProjection {
+	fn key(&self) -> ToolKey {
+		match self {
+			Self::Chat(p) => ToolKey::Chat(p.key),
+			Self::Responses(p) => ToolKey::Responses(p.key),
+		}
+	}
+	fn replacement(&self) -> &Option<String> {
+		match self {
+			Self::Chat(p) => &p.arguments,
+			Self::Responses(p) => &p.replacement,
+		}
+	}
+	fn take_replacement(&mut self) -> Option<String> {
+		match self {
+			Self::Chat(p) => p.arguments.take(),
+			Self::Responses(p) => p.replacement.take(),
+		}
+	}
+	fn len(&self) -> usize {
+		match self {
+			Self::Chat(p) => p.positions.len(),
+			Self::Responses(p) => p.positions.len(),
+		}
+	}
+	fn position(
+		&self,
+		index: usize,
+		started: &mut bool,
+	) -> Result<(u64, ToolLocation, ToolReplacement), crate::http::Error> {
+		Ok(match self {
+			Self::Chat(p) => {
+				let position = p.positions[index];
+				if position.key != p.key {
+					return Err(error("streamed tool prepared identity mismatch"));
+				}
+				(
+					position.event,
+					ToolLocation::Chat(position),
+					if index == 0 {
+						ToolReplacement::Full
+					} else {
+						ToolReplacement::Empty
+					},
+				)
+			},
+			Self::Responses(p) => {
+				let position = p.positions[index];
+				if position.destination.key != p.key || (position.first && *started) {
+					return Err(error("streamed tool prepared identity mismatch"));
+				}
+				*started |= position.first;
+				let replacement = if !*started {
+					ToolReplacement::Original
+				} else if position.append && !position.first {
+					ToolReplacement::Empty
+				} else {
+					ToolReplacement::Full
+				};
+				(
+					position.event,
+					ToolLocation::Responses(position.destination),
+					replacement,
+				)
+			},
+		})
+	}
+}
+
 #[derive(Clone, Copy)]
 enum FieldLocation {
 	Messages(super::messages_events::Destination),
@@ -200,8 +335,40 @@ enum FieldSource {
 	ToolLeaf(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ToolKey {
+	Chat(super::streaming_chat_tools::Key),
+	Responses(super::responses_events::Key),
+}
+#[derive(Clone, Copy)]
+struct ToolJobInfo {
+	key: ToolKey,
+	signed: bool,
+	leaf_count: usize,
+	first_event: u64,
+}
+impl From<super::streaming_chat_tools::ToolJobInfo> for ToolJobInfo {
+	fn from(info: super::streaming_chat_tools::ToolJobInfo) -> Self {
+		Self {
+			key: ToolKey::Chat(info.key),
+			signed: info.signed,
+			leaf_count: info.leaf_count,
+			first_event: info.first_event,
+		}
+	}
+}
+impl From<super::streaming_responses_tools::ToolJobInfo> for ToolJobInfo {
+	fn from(info: super::streaming_responses_tools::ToolJobInfo) -> Self {
+		Self {
+			key: ToolKey::Responses(info.key),
+			signed: info.signed,
+			leaf_count: info.leaf_count,
+			first_event: info.first_event,
+		}
+	}
+}
 struct ActiveTool {
-	info: super::streaming_chat_tools::ToolJobInfo,
+	info: ToolJobInfo,
 	next_leaf: usize,
 }
 
@@ -620,13 +787,12 @@ impl CommittedChatInspection {
 		limit: usize,
 		capability: VerifiedBuiltinSequence,
 	) -> Result<Self, crate::http::Error> {
-		Self::new_native_sequence(
-			limit,
-			capability,
-			Protocol::Responses(Box::new(
-				super::streaming_responses::ResponsesInspection::new(limit),
-			)),
-		)
+		let native = if capability.scopes.is_some() {
+			super::streaming_responses::ResponsesInspection::new_with_tools(limit)
+		} else {
+			super::streaming_responses::ResponsesInspection::new(limit)
+		};
+		Self::new_native_sequence(limit, capability, Protocol::Responses(Box::new(native)))
 	}
 	pub(super) fn new_messages_sequence(
 		limit: usize,
@@ -970,6 +1136,14 @@ impl CommittedChatInspection {
 				.saturating_add(tools.decoded_bytes())
 				.saturating_add(tools.metadata_bytes())
 				.saturating_add(tools.record_count().saturating_mul(16)),
+			Protocol::Responses(native) => native.tool_ref().map_or(0, |tools| {
+				tools
+					.source_bytes()
+					.saturating_add(tools.decoded_bytes())
+					.saturating_add(tools.archive_bytes())
+					.saturating_add(tools.metadata_bytes())
+					.saturating_add(tools.record_count().saturating_mul(16))
+			}),
 			_ => 0,
 		};
 		self
@@ -1237,6 +1411,24 @@ impl CommittedChatInspection {
 					Protocol::Responses(protocol) => {
 						let (copies, is_terminal) = protocol.observe(&parsed, id, event_type)?;
 						terminal = is_terminal;
+						tool_dependencies = protocol.take_tool_positions().len();
+						for (_, guard) in protocol.take_promotions() {
+							self.sequence.as_mut().expect("native sequence").observe(
+								guard,
+								None,
+								BuiltinGuardAction::Reject,
+							)?;
+						}
+						if protocol.tool_ref().is_some()
+							&& let Some(mask) = &mut mask
+						{
+							let canonical = bounded_json(&parsed, self.limit)?.len();
+							self.json_bytes = self.json_bytes - mask.json_charge + canonical;
+							if self.json_bytes > self.wire_limit {
+								return Err(error("Responses tool retained JSON budget exceeded"));
+							}
+							mask.json_charge = canonical;
+						}
 						for native_key in protocol.newly_immutable() {
 							if let Some(channel) = self.channels.get_mut(&Key::Responses(*native_key)) {
 								if let Some(guard) = channel.first_mask_hit {
@@ -1252,6 +1444,9 @@ impl CommittedChatInspection {
 							}
 						}
 						for copy in copies {
+							if !inspect_messages {
+								continue;
+							}
 							if copy.finalized {
 								finished.push_back(Key::Responses(copy.key));
 							}
@@ -1550,6 +1745,13 @@ impl CommittedChatInspection {
 		if let Some(pipeline) = channel.text.ordered_mask_mut() {
 			if let Some(effect) = pipeline.take_guard_effect() {
 				if effect.action == BuiltinGuardAction::Mask {
+					if let Key::Tool(ToolKey::Responses(native_key), _) = key {
+						let Protocol::Responses(native) = &mut self.protocol else {
+							unreachable!("native tool key");
+						};
+						let (_, tools) = native.tool_parts().expect("native tool capability");
+						tools.record_mask_hit(native_key, effect.guard)?;
+					}
 					channel.first_mask_hit = Some(
 						channel
 							.first_mask_hit
@@ -1753,12 +1955,7 @@ impl CommittedChatInspection {
 				FieldSource::Event(location) => {
 					&location.text(active.value.as_ref().expect("data event"))[field.fresh.clone()]
 				},
-				FieldSource::ToolLeaf(ordinal) => {
-					let Protocol::ChatTools { tools, .. } = &self.protocol else {
-						unreachable!()
-					};
-					tools.leaf(ordinal)?
-				},
+				FieldSource::ToolLeaf(ordinal) => self.protocol.tool_leaf(ordinal)?,
 			};
 			let text_len = text.len();
 			let remaining = &text[field.offset..];
@@ -1931,27 +2128,41 @@ impl CommittedChatInspection {
 	/// Tool leaves reuse Text/Finish work. Only the source and atomic projection
 	/// differ from an event-backed message channel.
 	fn advance_tool_job(&mut self, active: &mut ActiveEvent) -> Result<bool, crate::http::Error> {
-		let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
-			return Ok(false);
-		};
+		let suppressed = self.suppressing();
 		if active.tool.is_none() {
-			if !tools.has_work() {
-				return Ok(false);
-			}
-			active.tool = tools
-				.begin_next()?
-				.map(|info| ActiveTool { info, next_leaf: 0 });
+			let info = match &mut self.protocol {
+				Protocol::ChatTools { tools, .. } => {
+					if !tools.has_work() {
+						return Ok(false);
+					}
+					tools.begin_next()?.map(ToolJobInfo::from)
+				},
+				Protocol::Responses(native) => {
+					let Some((protocol, tools)) = native.tool_parts() else {
+						return Ok(false);
+					};
+					if suppressed {
+						tools.suppress();
+					}
+					if !tools.has_work() {
+						return Ok(false);
+					}
+					tools.begin_next(protocol)?.map(ToolJobInfo::from)
+				},
+				_ => return Ok(false),
+			};
+			active.tool = info.map(|info| ActiveTool { info, next_leaf: 0 });
 			return Ok(true);
 		}
 		let job = active.tool.as_mut().expect("active tool job");
 		if job.next_leaf < job.info.leaf_count {
 			let ordinal = job.next_leaf;
 			job.next_leaf += 1;
-			let len = tools.leaf(ordinal)?.len();
+			let len = self.protocol.tool_leaf(ordinal)?.len();
 			if len == 0 {
 				return Ok(true);
 			}
-			let key = Key::ChatTool(job.info.key, ordinal);
+			let key = Key::Tool(job.info.key, ordinal);
 			if self.channels.len() >= self.max_channels {
 				return Err(error("Chat tool scanner channel budget exceeded"));
 			}
@@ -1993,17 +2204,24 @@ impl CommittedChatInspection {
 			});
 			return Ok(true);
 		}
-		if self.suppressing() {
-			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
-				unreachable!()
-			};
-			tools.discard_call()?;
-		} else {
-			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
-				unreachable!()
-			};
-			let prepared = tools.prepare_call()?;
-			self.apply_tool_call(active, prepared)?;
+		match &mut self.protocol {
+			Protocol::ChatTools { tools, .. } => {
+				if suppressed {
+					tools.discard_call()?;
+				} else {
+					let prepared = tools.prepare_call()?;
+					self.apply_tool_call(active, prepared)?;
+				}
+			},
+			Protocol::Responses(native) => {
+				let (protocol, tools) = native.tool_parts().expect("native tool job");
+				if suppressed {
+					tools.discard_call()?;
+				} else if let Some(prepared) = tools.prepare_call(protocol)? {
+					self.apply_responses_tool_call(active, prepared)?;
+				}
+			},
+			_ => unreachable!("active tool protocol"),
 		}
 		active.tool = None;
 		Ok(true)
@@ -2016,15 +2234,12 @@ impl CommittedChatInspection {
 		end: u64,
 	) -> Result<(), crate::http::Error> {
 		if !self.suppressing() {
-			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
-				unreachable!()
-			};
 			let output = self.channels[&key]
 				.text
 				.ordered_mask()
 				.expect("tool pipeline")
-				.field_text(end, tools.leaf_budget(ordinal)?)?;
-			tools.replace_leaf(ordinal, output)?;
+				.field_text(end, self.protocol.tool_leaf_budget(ordinal)?)?;
+			self.protocol.replace_tool_leaf(ordinal, output)?;
 			let before = self.channels[&key].text.retained_len();
 			self
 				.channels
@@ -2054,71 +2269,91 @@ impl CommittedChatInspection {
 		active: &mut ActiveEvent,
 		prepared: super::streaming_chat_tools::PreparedToolCall,
 	) -> Result<(), crate::http::Error> {
-		use super::streaming_chat_tools::encoded_string_len;
+		self.apply_tool_projection(active, ToolProjection::Chat(prepared))
+	}
+	fn apply_responses_tool_call(
+		&mut self,
+		active: &mut ActiveEvent,
+		prepared: super::streaming_responses_tools::PreparedToolCall,
+	) -> Result<(), crate::http::Error> {
+		self.apply_tool_projection(active, ToolProjection::Responses(prepared))
+	}
+	// Both protocols preflight all owners, escaped sizes and dependencies before
+	// changing a single event. Native snapshots reuse a full value; Chat has one.
+	fn apply_tool_projection(
+		&mut self,
+		active: &mut ActiveEvent,
+		mut prepared: ToolProjection,
+	) -> Result<(), crate::http::Error> {
+		use super::tool_arguments::encoded_string_len;
 		if active
 			.tool
 			.as_ref()
-			.is_none_or(|job| job.info.key != prepared.key)
-			|| prepared.positions.iter().any(|p| p.key != prepared.key)
+			.is_none_or(|job| job.info.key != prepared.key())
 		{
-			return Err(error("Chat tool prepared identity mismatch"));
+			return Err(error("streamed tool prepared identity mismatch"));
 		}
-		// Check all destinations/dependencies even for unchanged calls. Exact JSON
-		// string deltas avoid serializing a shared event once for every tool call.
 		let mut dependencies = BTreeMap::<u64, usize>::new();
 		let mut charges = BTreeMap::new();
-		let first_size = prepared
-			.arguments
+		let full_size = prepared
+			.replacement()
 			.as_deref()
 			.map(|text| encoded_string_len(text, self.limit))
 			.transpose()?;
-		for (ordinal, position) in prepared.positions.iter().enumerate() {
+		let mut started = false;
+		let mut last_full = None;
+		for ordinal in 0..prepared.len() {
+			let (id, location, replacement) = prepared.position(ordinal, &mut started)?;
 			let event = self
 				.events
-				.get(&position.event)
-				.ok_or_else(|| error("missing Chat tool destination"))?;
-			let count = dependencies.entry(position.event).or_default();
+				.get(&id)
+				.ok_or_else(|| error("missing streamed tool destination"))?;
+			let count = dependencies.entry(id).or_default();
 			*count = count
 				.checked_add(1)
 				.filter(|count| *count <= event.unresolved)
-				.ok_or_else(|| error("Chat tool dependency accounting invalid"))?;
+				.ok_or_else(|| error("streamed tool dependency accounting invalid"))?;
 			let mask = event
 				.mask
 				.as_ref()
-				.ok_or_else(|| error("missing Chat tool JSON owner"))?;
-			let value = if active.id == Some(position.event) {
+				.ok_or_else(|| error("missing streamed tool JSON owner"))?;
+			let value = if active.id == Some(id) {
 				active.value.as_ref()
 			} else {
 				mask.value.as_ref()
 			}
-			.ok_or_else(|| error("missing Chat tool event JSON"))?;
-			let original = value["choices"][position.choice_position]["delta"]["tool_calls"]
-				[position.tool_position]["function"]["arguments"]
-				.as_str()
-				.ok_or_else(|| error("invalid Chat tool argument destination"))?;
-			if let Some(first_size) = first_size {
+			.ok_or_else(|| error("missing streamed tool event JSON"))?;
+			let original = location.text(value)?;
+			if let Some(full_size) = full_size {
+				let new = match replacement {
+					ToolReplacement::Original => continue,
+					ToolReplacement::Empty => 2,
+					ToolReplacement::Full => {
+						last_full = Some(ordinal);
+						full_size
+					},
+				};
 				let old = encoded_string_len(original, self.limit)?;
-				let new = if ordinal == 0 { first_size } else { 2 };
-				// Message projection may shrink the same event. Intermediate storage
-				// is bounded by original + replacement; prepare_ready enforces final B.
-				let staging_limit = if mask.fields.is_empty() {
+				// Pending message projection may shrink the same original event.
+				let staging = if mask.fields.is_empty() && matches!(prepared, ToolProjection::Chat(_)) {
 					self.limit
 				} else {
 					self
 						.limit
 						.checked_mul(2)
-						.ok_or_else(|| error("Chat tool staging budget overflow"))?
+						.ok_or_else(|| error("streamed tool staging budget overflow"))?
 				};
-				let charge = charges.entry(position.event).or_insert(mask.json_charge);
+				let charge = charges.entry(id).or_insert(mask.json_charge);
 				*charge = charge
 					.checked_sub(old)
 					.and_then(|n| n.checked_add(new))
-					.filter(|n| *n <= staging_limit)
-					.ok_or_else(|| error("Chat tool escaped event budget exceeded"))?;
+					.filter(|n| *n <= staging)
+					.ok_or_else(|| error("streamed tool escaped event budget exceeded"))?;
 			}
 		}
-		// Later fragment removals fund the first fragment expansion atomically.
-		// Only the final aggregate is a retained representation.
+		if full_size.is_some() && last_full.is_none() {
+			return Err(error("streamed tool mutation has no emission owner"));
+		}
 		let mut removed = 0usize;
 		let mut inserted = 0usize;
 		for (id, charge) in &charges {
@@ -2130,36 +2365,54 @@ impl CommittedChatInspection {
 						.expect("preflighted owner")
 						.json_charge,
 				)
-				.ok_or_else(|| error("Chat tool retained JSON accounting overflow"))?;
+				.ok_or_else(|| error("streamed tool retained JSON accounting overflow"))?;
 			inserted = inserted
 				.checked_add(*charge)
-				.ok_or_else(|| error("Chat tool retained JSON accounting overflow"))?;
+				.ok_or_else(|| error("streamed tool retained JSON accounting overflow"))?;
 		}
 		let total = self
 			.json_bytes
 			.checked_sub(removed)
 			.and_then(|n| n.checked_add(inserted))
 			.filter(|n| *n <= self.wire_limit)
-			.ok_or_else(|| error("Chat tool retained JSON budget exceeded"))?;
-		let changed = prepared.arguments.is_some();
-		let mut arguments = prepared.arguments;
-		for position in prepared.positions {
+			.ok_or_else(|| error("streamed tool retained JSON budget exceeded"))?;
+		let mut started = false;
+		for ordinal in 0..prepared.len() {
+			let (id, location, replacement) = prepared
+				.position(ordinal, &mut started)
+				.expect("preflighted tool position");
+			let text = if full_size.is_some() {
+				match replacement {
+					ToolReplacement::Original => None,
+					ToolReplacement::Empty => Some(String::new()),
+					ToolReplacement::Full => Some(if last_full == Some(ordinal) {
+						prepared.take_replacement().expect("prepared tool value")
+					} else {
+						prepared
+							.replacement()
+							.as_ref()
+							.expect("prepared tool value")
+							.clone()
+					}),
+				}
+			} else {
+				None
+			};
 			let event = self
 				.events
-				.get_mut(&position.event)
+				.get_mut(&id)
 				.expect("preflighted tool destination");
-			if changed {
+			if let Some(text) = text {
 				let mask = event.mask.as_mut().expect("tool JSON owner");
-				let value = if active.id == Some(position.event) {
+				let value = if active.id == Some(id) {
 					active.value.as_mut()
 				} else {
 					mask.value.as_mut()
 				}
 				.expect("tool event JSON");
-				value["choices"][position.choice_position]["delta"]["tool_calls"][position.tool_position]
-					["function"]["arguments"] = Value::String(arguments.take().unwrap_or_default());
+				location.set(value, text);
 				mask.tool_changed = true;
-				mask.json_charge = charges[&position.event];
+				mask.json_charge = charges[&id];
 			}
 			event.unresolved -= 1;
 		}
@@ -2521,3 +2774,6 @@ mod ordered_observer {
 		});
 	}
 }
+
+#[cfg(test)]
+mod responses_tool_tests;

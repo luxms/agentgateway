@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::llm::policy::pii::{self, Recognizer};
 
-fn event(value: Value) -> Bytes {
+pub(super) fn event(value: Value) -> Bytes {
 	Bytes::from(format!(
 		"event: {}\ndata: {value}\n\n",
 		value["type"].as_str().unwrap()
@@ -38,11 +38,11 @@ fn actions(log: &GuardrailLog) -> Vec<GuardrailAction> {
 		.map(|entry| entry.action)
 		.collect()
 }
-struct Source {
-	frames: VecDeque<Bytes>,
-	wait: Option<oneshot::Receiver<Bytes>>,
-	log: GuardrailLog,
-	drops: Arc<Mutex<Vec<Vec<GuardrailAction>>>>,
+pub(super) struct Source {
+	pub(super) frames: VecDeque<Bytes>,
+	pub(super) wait: Option<oneshot::Receiver<Bytes>>,
+	pub(super) log: GuardrailLog,
+	pub(super) drops: Arc<Mutex<Vec<Vec<GuardrailAction>>>>,
 }
 impl http_body::Body for Source {
 	type Data = Bytes;

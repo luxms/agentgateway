@@ -3144,6 +3144,8 @@ mod messages_lifecycle_tests;
 #[cfg(test)]
 mod responses_lifecycle_tests;
 #[cfg(test)]
+mod responses_tool_lifecycle_tests;
+#[cfg(test)]
 mod transport_eof_tests;
 
 #[cfg(test)]

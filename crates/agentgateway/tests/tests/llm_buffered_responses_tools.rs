@@ -9,7 +9,7 @@ use crate::common::prelude::*;
 fn policy(action: &str) -> Value {
 	json!({"scope":["toolInput"],"regex":{"action":action,"rules":[{"builtin":"email"}]},"rejection":{"status":451,"body":"native tool blocked"}})
 }
-fn native(kind: &str, incomplete: bool) -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn native(kind: &str, incomplete: bool) -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	let (field, prefix, value) = if kind == "function_call" {
 		(
 			"arguments",
@@ -89,7 +89,7 @@ async fn gateway(
 	};
 	(bind, io)
 }
-fn events(bytes: &[u8]) -> Vec<Value> {
+pub(super) fn events(bytes: &[u8]) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
