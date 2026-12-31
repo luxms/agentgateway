@@ -5312,7 +5312,7 @@ fn streaming_response_mask_validation() {
 }
 
 #[test]
-fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
+fn incremental_mask_requires_one_complete_builtin_guard() {
 	let ssn = serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}});
 	for action in [None, Some("mask")] {
 		let mut rule = ssn.clone();
@@ -5329,7 +5329,6 @@ fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
 	for response in [
 		serde_json::json!([ssn.clone(), ssn.clone()]),
 		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
-		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
 		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
 		serde_json::json!([{"scope":["toolInput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
 	] {
@@ -5362,10 +5361,12 @@ fn verified_singleton_capabilities_keep_mask_and_scope_restrictions() {
 			let expected = match action {
 				Some("audit") => None,
 				Some("reject") => Some(VerifiedBuiltinGuard {
+					ordered_mask: None,
 					detectors: detector.into(),
 					action: VerifiedAction::Reject,
 				}),
 				_ => Some(VerifiedBuiltinGuard {
+					ordered_mask: None,
 					detectors: detector.into(),
 					action: VerifiedAction::Mask,
 				}),
@@ -5373,8 +5374,6 @@ fn verified_singleton_capabilities_keep_mask_and_scope_restrictions() {
 			assert_eq!(guard.verified_builtin(), expected);
 		}
 		for response in [
-			serde_json::json!([{"regex":{"rules":[{"builtin":builtin},{"builtin":"ssn"}]}}]),
-			serde_json::json!([{"regex":{"rules":[{"builtin":builtin},{"builtin":builtin}]}}]),
 			serde_json::json!([{"regex":{"rules":[{"builtin":builtin}]}},{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
 			serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":builtin}]}}]),
 		] {
@@ -5587,7 +5586,6 @@ fn verified_reject_set_admission_canonicalizes_only_builtin_rules_in_one_guard()
 		serde_json::json!([{"regex":{"action":"reject","rules":[]}}]),
 		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
 		serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
-		serde_json::json!([{"regex":{"action":"mask","rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
 		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}},{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
 		serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
 	] {
@@ -5595,5 +5593,60 @@ fn verified_reject_set_admission_canonicalizes_only_builtin_rules_in_one_guard()
 			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
 				.unwrap();
 		assert_eq!(guard.verified_builtin(), None);
+	}
+}
+
+#[test]
+fn ordered_mask_admission_preserves_sequence_duplicates_and_default_action() {
+	let builtins = [
+		("ssn", StreamingBuiltin::Ssn),
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
+	];
+	for (first_name, first) in builtins {
+		for (second_name, second) in builtins {
+			for action in [None, Some("mask")] {
+				let mut regex = serde_json::json!({"rules":[{"builtin":first_name},{"builtin":second_name},{"builtin":first_name}]});
+				if let Some(action) = action {
+					regex["action"] = action.into();
+				}
+				let guard: PromptGuard = serde_json::from_value(
+					serde_json::json!({"streaming":"Enabled","response":[{"regex":regex}]}),
+				)
+				.unwrap();
+				guard.validate().unwrap();
+				let capability = guard.verified_builtin().unwrap();
+				assert_eq!(capability.action, VerifiedAction::Mask);
+				assert_eq!(
+					capability.ordered_mask.as_deref(),
+					Some([first, second, first].as_slice())
+				);
+			}
+		}
+	}
+	let guard = |rules| -> PromptGuard {
+		serde_json::from_value(
+			serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":rules}}]}),
+		)
+		.unwrap()
+	};
+	let forward = guard(serde_json::json!([{"builtin":"ssn"},{"builtin":"email"}]));
+	let reverse = guard(serde_json::json!([{"builtin":"email"},{"builtin":"ssn"}]));
+	assert_ne!(
+		forward.verified_builtin(),
+		reverse.verified_builtin(),
+		"runtime consistency must notice changed order even with identical detector sets"
+	);
+	let singleton = guard(serde_json::json!([{"builtin":"ssn"}]));
+	assert!(singleton.verified_builtin().unwrap().ordered_mask.is_none());
+	for rules in [
+		serde_json::json!([]),
+		serde_json::json!([{"builtin":"ssn"},{"pattern":"secret"}]),
+	] {
+		let guard = guard(rules);
+		assert!(guard.verified_builtin().is_none());
+		assert!(guard.validate().is_err());
 	}
 }

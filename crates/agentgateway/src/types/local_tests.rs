@@ -3532,7 +3532,7 @@ fn verified_reject_set_inherits_mode_without_combining_distinct_guards() {
 		let merged = super::merge_prompt_guards(Some(shared), Some(model))
 			.unwrap()
 			.unwrap();
-		assert_eq!(merged.verified_builtin(), Some(expected));
+		assert_eq!(merged.verified_builtin().as_ref(), Some(&expected));
 		assert_eq!(
 			merged.streaming,
 			llm::policy::PromptGuardStreamingMode::Enabled

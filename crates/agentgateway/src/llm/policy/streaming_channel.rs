@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use super::streaming_email::EmailCommitState;
 use super::streaming_finite::{FiniteBuiltin, FiniteCommitState};
+use super::streaming_mask_pipeline::MaskPipeline;
 use super::streaming_phone::PhoneCommitState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,12 +81,25 @@ pub(super) struct PendingProgress {
 pub(super) enum ChannelState {
 	// Members are constructed only with new(singleton), never nested sets.
 	RejectSet(Vec<ChannelState>),
+	OrderedMask(Box<MaskPipeline>),
 	Finite(FiniteCommitState),
 	Email(EmailCommitState),
 	Phone(Box<PhoneCommitState>),
 }
 
 impl ChannelState {
+	pub(super) fn ordered_mask(&self) -> Option<&MaskPipeline> {
+		match self {
+			Self::OrderedMask(state) => Some(state),
+			_ => None,
+		}
+	}
+	pub(super) fn ordered_mask_mut(&mut self) -> Option<&mut MaskPipeline> {
+		match self {
+			Self::OrderedMask(state) => Some(state),
+			_ => None,
+		}
+	}
 	pub(super) fn from_set(detectors: StreamingBuiltins) -> Self {
 		if let Some(detector) = detectors.single() {
 			return Self::new(detector);
@@ -167,6 +181,7 @@ impl ChannelState {
 			Self::Finite(s) => s.observed(),
 			Self::Email(s) => s.observed(),
 			Self::Phone(s) => s.observed(),
+			Self::OrderedMask(s) => s.observed(),
 		}
 	}
 	pub(super) fn committed(&self) -> u64 {
@@ -179,6 +194,7 @@ impl ChannelState {
 			Self::Finite(s) => s.committed(),
 			Self::Email(s) => s.committed(),
 			Self::Phone(s) => s.committed(),
+			Self::OrderedMask(s) => s.committed(),
 		}
 	}
 	pub(super) fn retained_len(&self) -> usize {
@@ -189,6 +205,7 @@ impl ChannelState {
 			Self::Finite(s) => s.retained_len(),
 			Self::Email(s) => s.retained_len(),
 			Self::Phone(s) => s.retained_len(),
+			Self::OrderedMask(s) => s.retained_len(),
 		}
 	}
 	pub(super) fn scan_quantum(&self, limit: usize) -> usize {
@@ -201,11 +218,12 @@ impl ChannelState {
 			Self::Finite(s) => s.scan_quantum(limit),
 			Self::Email(s) => s.scan_quantum(limit),
 			Self::Phone(s) => s.scan_quantum(),
+			Self::OrderedMask(_) => 4096,
 		}
 	}
 	pub(super) fn open_component_start(&self) -> Option<u64> {
 		match self {
-			Self::RejectSet(_) => None,
+			Self::RejectSet(_) | Self::OrderedMask(_) => None,
 			Self::Finite(_) | Self::Phone(_) => None,
 			Self::Email(s) => s.open_component_start(),
 		}
@@ -217,6 +235,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_reject(text, budget, limit),
 			Self::Email(s) => s.append_reject(text, budget, limit),
@@ -233,6 +252,10 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::OrderedMask(s) => {
+				s.append(text, budget)?;
+				Ok(Vec::new())
+			},
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_mask(text, budget, limit),
 			Self::Email(s) => s.append_mask(text, budget, limit),
@@ -248,6 +271,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_finish_reject(budget, limit),
 			Self::Email(s) => s.finish_reject(budget, limit),
@@ -263,6 +287,10 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::OrderedMask(s) => {
+				s.finish()?;
+				Ok(Vec::new())
+			},
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_finish_mask(budget, limit),
 			Self::Email(s) => s.finish_mask(budget, limit),
@@ -285,6 +313,7 @@ impl ChannelState {
 		match self {
 			Self::RejectSet(states) => states.iter().map(Self::work_charge).sum(),
 			Self::Phone(s) => s.work_charge(),
+			Self::OrderedMask(s) => s.work_charge(),
 			_ => 0,
 		}
 	}
@@ -301,6 +330,7 @@ impl ChannelState {
 			Self::RejectSet(states) => states.iter().any(Self::has_pending_work),
 			Self::Phone(state) => state.has_pending(),
 			Self::Finite(state) => state.has_pending_work(),
+			Self::OrderedMask(state) => state.has_work(),
 			_ => false,
 		}
 	}
@@ -312,6 +342,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<PendingProgress, crate::http::Error> {
 		match self {
+			Self::OrderedMask(state) => state.step(budget, limit),
 			Self::Finite(state) => {
 				// Its immutable context was reserved at begin and is already counted in
 				// retained source. Other channels cannot grow until this operation drains.

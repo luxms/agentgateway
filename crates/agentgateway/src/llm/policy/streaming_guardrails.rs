@@ -653,11 +653,10 @@ impl GuardedSseBody {
 	) -> Self {
 		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
 		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
-			inspection: CommittedChatInspection::new(
-				buffer_limit,
-				capability.detectors,
-				capability.action,
-			),
+			inspection: match capability.ordered_mask {
+				Some(order) => CommittedChatInspection::new_ordered_mask(buffer_limit, order),
+				None => CommittedChatInspection::new(buffer_limit, capability.detectors, capability.action),
+			},
 			guard,
 			metric: StreamGuardMetric {
 				client,
@@ -2568,3 +2567,6 @@ mod finite_budget_tests;
 
 #[cfg(test)]
 mod delimiter_tests;
+
+#[cfg(test)]
+mod ordered_mask_tests;

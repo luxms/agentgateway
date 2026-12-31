@@ -97,7 +97,9 @@ mod streaming_email;
 mod streaming_finite;
 pub mod streaming_guardrails;
 mod streaming_json;
+mod streaming_mask_pipeline;
 mod streaming_phone;
+mod streaming_projection;
 mod streaming_replay;
 pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
@@ -380,7 +382,7 @@ impl PromptGuard {
 					})
 				) {
 				return Err(format!(
-					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use exactly one SSN, Canadian SIN, credit-card, email or phone Mask/messages rule for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use one messages guard with ordered SSN, Canadian SIN, credit-card, email or phone Mask rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
 			if self.streaming == PromptGuardStreamingMode::Buffered
@@ -431,19 +433,21 @@ impl PromptGuardStreamingMode {
 }
 
 /// An admitted reviewed built-in capability. Construction stays inside policy validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBuiltinGuard {
+	/// Raw Mask order, including duplicates; None keeps the singleton fast path.
+	pub(crate) ordered_mask: Option<Arc<[StreamingBuiltin]>>,
 	pub(crate) detectors: StreamingBuiltins,
 	pub(crate) action: VerifiedAction,
 }
 
 /// A request-specific plan, admitted before the provider is called.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum StreamingResponseGuardPlan {
 	#[default]
 	Disabled,
 	Windowed,
-	/// One messages guard: built-in Reject rules, or one built-in Mask rule.
+	/// One messages guard: built-in Reject rules, or ordered built-in Mask rules.
 	VerifiedChatBuiltin(VerifiedBuiltinGuard),
 	Buffered {
 		deadline: tokio::time::Instant,
@@ -2984,8 +2988,8 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
-	/// Built-in Reject rules in one guard compose without mutation. Mask stays singleton;
-	/// arbitrary regexes, Audit and multiple-guard pipelines remain outside.
+	/// Reject deduplicates built-in detectors; Mask preserves raw order and duplicates.
+	/// Arbitrary regexes, Audit and multiple-guard pipelines remain outside.
 	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
 		if self.scope.is_empty()
 			|| self
@@ -3000,23 +3004,33 @@ impl ResponseGuard {
 		};
 		let action = match action {
 			Action::Reject if !rules.is_empty() => VerifiedAction::Reject,
-			Action::Mask if rules.len() == 1 => VerifiedAction::Mask,
+			Action::Mask if !rules.is_empty() => VerifiedAction::Mask,
 			_ => return None,
 		};
 		let mut detectors = StreamingBuiltins::empty();
+		let mut ordered_mask =
+			(action == VerifiedAction::Mask && rules.len() > 1).then(|| Vec::with_capacity(rules.len()));
 		for rule in rules.iter() {
 			let RegexRule::Builtin { builtin } = rule else {
 				return None;
 			};
-			detectors.insert(match builtin {
+			let detector = match builtin {
 				Builtin::Ssn => StreamingBuiltin::Ssn,
 				Builtin::CaSin => StreamingBuiltin::CaSin,
 				Builtin::CreditCard => StreamingBuiltin::CreditCard,
 				Builtin::Email => StreamingBuiltin::Email,
 				Builtin::PhoneNumber => StreamingBuiltin::Phone,
-			});
+			};
+			detectors.insert(detector);
+			if let Some(order) = &mut ordered_mask {
+				order.push(detector);
+			}
 		}
-		Some(VerifiedBuiltinGuard { detectors, action })
+		Some(VerifiedBuiltinGuard {
+			detectors,
+			action,
+			ordered_mask: ordered_mask.map(Arc::from),
+		})
 	}
 
 	/// Webhooks always inspect messages; other guards walk scoped response text.

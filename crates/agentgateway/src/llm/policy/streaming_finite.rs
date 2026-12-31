@@ -167,8 +167,8 @@ impl FiniteCommitState {
 		self.committed = progress.stable_end;
 		if progress.complete {
 			// The original context and replacement tail were reserved before retaining
-			// this operation. No channel can grow while it drains: never re-charge its
-			// already retained context against a newly reduced temporary allowance.
+			// this operation. Callers preserve replacement-tail headroom while it drains;
+			// never re-charge its retained context against a newly reduced allowance.
 			self.commit(&pending.context, pending.target);
 			if pending.terminal {
 				self.previous = None;

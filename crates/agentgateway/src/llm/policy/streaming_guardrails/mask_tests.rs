@@ -37,6 +37,7 @@ fn wrap(chunks: Vec<Bytes>, client: &PolicyClient, limit: usize) -> agent_http::
 		input(chunks),
 		guard(),
 		VerifiedBuiltinGuard {
+			ordered_mask: None,
 			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Mask,
 		},
@@ -332,6 +333,7 @@ async fn long_mask_stream_retires_edits_with_bounded_working_state_and_one_verdi
 			input(input_chunks),
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},
@@ -383,6 +385,7 @@ async fn rewritten_json_budget_failure_never_replays_original_or_records_mask() 
 		input(vec![wire]),
 		guard(),
 		VerifiedBuiltinGuard {
+			ordered_mask: None,
 			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Mask,
 		},
@@ -426,6 +429,7 @@ async fn successful_no_match_empty_stream_and_late_error_record_truthful_actions
 			input(chunks),
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},
@@ -454,6 +458,7 @@ async fn successful_no_match_empty_stream_and_late_error_record_truthful_actions
 		input(chunks),
 		guard(),
 		VerifiedBuiltinGuard {
+			ordered_mask: None,
 			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Mask,
 		},
@@ -531,6 +536,7 @@ async fn mask_cancellation_preserves_only_already_released_verdict_and_drops_own
 			upstream,
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},
@@ -594,6 +600,7 @@ async fn masked_head_of_line_backlog_drains_multiple_batches_before_trailers() {
 			upstream,
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},
@@ -666,6 +673,7 @@ async fn masked_prefix_survives_terminal_failure_without_releasing_done_or_origi
 			upstream,
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},
@@ -735,6 +743,7 @@ async fn giant_mask_event_yields_during_semantic_work_and_replays_only_complete_
 		input(vec![wire]),
 		guard(),
 		VerifiedBuiltinGuard {
+			ordered_mask: None,
 			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Mask,
 		},
@@ -812,6 +821,7 @@ async fn rewritten_json_limit_is_exact_and_failure_has_no_partial_output() {
 			input(vec![wire.clone()]),
 			guard(),
 			VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Mask,
 			},

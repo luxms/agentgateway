@@ -55,6 +55,7 @@ pub(super) fn wrap(
 		inner,
 		guard(detector, action),
 		VerifiedBuiltinGuard {
+			ordered_mask: None,
 			detectors: detector.into(),
 			action,
 		},

@@ -4490,6 +4490,7 @@ mod tests {
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true),
 			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: llm::policy::StreamingBuiltin::Ssn.into(),
 				action: llm::policy::VerifiedAction::Reject
 			})
@@ -4533,6 +4534,7 @@ mod tests {
 			assert_eq!(
 				select(&guard, llm::InputFormat::Completions, true),
 				Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+					ordered_mask: None,
 					detectors,
 					action: llm::policy::VerifiedAction::Reject
 				})
@@ -4567,6 +4569,7 @@ mod tests {
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true).unwrap(),
 			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+				ordered_mask: None,
 				detectors: llm::policy::StreamingBuiltin::Ssn.into(),
 				action: llm::policy::VerifiedAction::Mask
 			})
@@ -4591,6 +4594,52 @@ mod tests {
 		guard.streaming = PromptGuardStreamingMode::Disabled;
 		assert_eq!(
 			select(&guard, llm::InputFormat::Responses, true).unwrap(),
+			Plan::Disabled
+		);
+	}
+
+	#[test]
+	fn ordered_mask_plan_preserves_sequence_without_window_or_buffered_fallback() {
+		use llm::policy::{StreamingBuiltin, StreamingResponseGuardPlan as Plan};
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[{"regex":{"rules":[{"builtin":"ssn"},{"builtin":"email"},{"builtin":"ssn"}]}}]
+		})).unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+		};
+		let Plan::VerifiedChatBuiltin(capability) =
+			select(&guard, llm::InputFormat::Completions, true).unwrap()
+		else {
+			panic!("ordered mask must use verified incremental plan")
+		};
+		assert_eq!(
+			capability.ordered_mask.as_deref(),
+			Some(
+				[
+					StreamingBuiltin::Ssn,
+					StreamingBuiltin::Email,
+					StreamingBuiltin::Ssn
+				]
+				.as_slice()
+			)
+		);
+		for format in [
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Detect(None),
+		] {
+			assert!(select(&guard, format, true).is_err());
+			assert_eq!(select(&guard, format, false).unwrap(), Plan::Disabled);
+		}
+		for streaming in [true, false] {
+			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
+		}
+		guard.response.push(guard.response[0].clone());
+		assert!(select(&guard, llm::InputFormat::Completions, true).is_err());
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
 			Plan::Disabled
 		);
 	}
@@ -4621,6 +4670,7 @@ mod tests {
 				assert_eq!(
 					select(&guard, llm::InputFormat::Completions, true).unwrap(),
 					Plan::VerifiedChatBuiltin(VerifiedBuiltinGuard {
+						ordered_mask: None,
 						detectors: detector.into(),
 						action: expected
 					})

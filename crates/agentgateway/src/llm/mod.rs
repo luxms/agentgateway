@@ -3513,12 +3513,12 @@ impl AIProvider {
 			guardrails: guardrail_log,
 			content: log_content,
 		} = logging;
-		let buffered = match response_policies.streaming_prompt_guard {
+		let buffered = match &response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Buffered { deadline } => Some((
 				resp
 					.body()
 					.deadline()
-					.map_or(deadline, |body_deadline| deadline.min(body_deadline)),
+					.map_or(*deadline, |body_deadline| (*deadline).min(body_deadline)),
 				response_policies.prompt_guard.clone(),
 				req.clone(),
 				req_snapshot.clone(),
@@ -3604,7 +3604,7 @@ impl AIProvider {
 		// SSE output, not raw upstream bytes. Applying them before translation silently
 		// breaks Bedrock (AWS Event Stream is binary, not SSE) and any provider whose
 		// wire format differs from SSE. Detect paths are raw pass-throughs; skip them.
-		let inspect_windows = match response_policies.streaming_prompt_guard {
+		let inspect_windows = match &response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Disabled
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_) => false,
@@ -3612,7 +3612,7 @@ impl AIProvider {
 		};
 		let verified_builtin =
 			if let policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) =
-				response_policies.streaming_prompt_guard
+				&response_policies.streaming_prompt_guard
 			{
 				let [guard] = response_policies.prompt_guard.as_slice() else {
 					return Err(AIError::UnsupportedConversion(strng::literal!(
@@ -3621,14 +3621,14 @@ impl AIProvider {
 				};
 				if input_format != InputFormat::Completions
 					|| !streaming
-					|| guard.verified_builtin() != Some(capability)
+					|| guard.verified_builtin().as_ref() != Some(capability)
 				{
 					return Err(AIError::UnsupportedConversion(strng::literal!(
 						"invalid admitted incremental built-in guard policy"
 					)));
 				}
 				Some((
-					capability,
+					capability.clone(),
 					guard.clone(),
 					guardrail_log.clone(),
 					req_snapshot.clone(),

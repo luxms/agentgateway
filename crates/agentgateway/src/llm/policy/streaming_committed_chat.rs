@@ -4,14 +4,20 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
+use std::sync::Arc;
 
 use agent_llm::parse::sse_decoder::SseFrame;
 use bytes::Bytes;
+#[cfg(test)]
+pub(super) use ordered_observer::{
+	OrderedSnapshot, start_ordered_observation, take_ordered_observation,
+};
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
 use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins};
 use super::streaming_finite::extend_component;
+use super::streaming_mask_pipeline::MaskPipeline;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 
 type Key = (u64, &'static str);
@@ -45,6 +51,9 @@ struct Channel {
 	finished: bool,
 	edits: VecDeque<Range<u64>>,
 	released: u64,
+	pipeline_records: usize,
+	pipeline_edits: usize,
+	work_charge: usize,
 }
 
 impl Channel {
@@ -55,6 +64,9 @@ impl Channel {
 			finished: false,
 			edits: VecDeque::new(),
 			released: 0,
+			pipeline_records: 0,
+			pipeline_edits: 0,
+			work_charge: 0,
 		}
 	}
 	fn insert_edits(
@@ -140,6 +152,8 @@ pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
 	detectors: StreamingBuiltins,
+	ordered_mask: Option<Arc<[StreamingBuiltin]>>,
+	pipeline_records: usize,
 	limit: usize,
 	wire_limit: usize,
 	last_wire_end: u64,
@@ -173,6 +187,8 @@ impl CommittedChatInspection {
 			protocol: ChatEventState::new(Some(limit)),
 			action,
 			detectors,
+			ordered_mask: None,
+			pipeline_records: 0,
 			limit,
 			wire_limit: limit
 				.checked_mul(4)
@@ -197,6 +213,28 @@ impl CommittedChatInspection {
 			eof_validated: false,
 			inspected_text: false,
 		}
+	}
+
+	pub(super) fn new_ordered_mask(limit: usize, order: Arc<[StreamingBuiltin]>) -> Self {
+		let first = *order.first().expect("admitted ordered Mask is nonempty");
+		let mut inspection = Self::new(limit, first.into(), VerifiedAction::Mask);
+		inspection.max_channels = order
+			.len()
+			.checked_mul(96)
+			.filter(|charge| *charge != 0)
+			.map_or(0, |charge| limit / charge);
+		inspection.ordered_mask = Some(order);
+		inspection
+	}
+
+	#[cfg(test)]
+	pub(super) fn has_pending_card(&self) -> bool {
+		self.channels.values().any(|channel| {
+			channel
+				.text
+				.ordered_mask()
+				.is_some_and(MaskPipeline::has_pending_card)
+		})
 	}
 
 	pub(super) fn pending_bytes(&self) -> usize {
@@ -283,12 +321,28 @@ impl CommittedChatInspection {
 						if self.associations >= self.max_fields {
 							return Err(error("verified Chat field association limit exceeded"));
 						}
-						let channel = self.channels.entry(key).or_insert_with(|| Channel::new(self.detectors));
+						let channel = match self.channels.entry(key) {
+							std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+							std::collections::btree_map::Entry::Vacant(entry) => {
+								let mut channel = Channel::new(self.detectors);
+								if let Some(order) = &self.ordered_mask {
+									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(self.limit, order.clone())?));
+								}
+								entry.insert(channel)
+							}
+						};
 						let end = channel
 							.text
 							.observed()
 							.checked_add(text.text.len() as u64)
 							.ok_or_else(|| error("verified Chat field offset overflow"))?;
+						if let Some(pipeline) = channel.text.ordered_mask_mut() {
+							pipeline.set_limits(self.max_fields.saturating_sub(self.pipeline_records - channel.pipeline_records),
+								self.max_fields.saturating_sub(self.edits - channel.pipeline_edits));
+							pipeline.register_field(end)?;
+							self.pipeline_records = self.pipeline_records - channel.pipeline_records + pipeline.record_count();
+							channel.pipeline_records = pipeline.record_count();
+						}
 						if let Some(mask) = &mut mask {
 							if self.retained_fields >= self.max_fields {
 								return Err(error("verified Chat retained field limit exceeded"));
@@ -342,11 +396,42 @@ impl CommittedChatInspection {
 				last_finished: None,
 			});
 		}
+		#[cfg(test)]
+		self.observe_ordered();
 		Ok(())
 	}
 
+	#[cfg(test)]
+	fn observe_ordered(&self) {
+		if self.ordered_mask.is_none() {
+			return;
+		}
+		let mut snapshot = OrderedSnapshot {
+			budget: self.limit,
+			record_limit: self.max_fields,
+			edit_limit: self.max_fields,
+			reported_work_bytes: self.phone_work_bytes,
+			records: self.pipeline_records,
+			edits: self.edits,
+			..Default::default()
+		};
+		for channel in self.channels.values() {
+			snapshot.actual_work_bytes += channel.text.work_charge();
+			if let Some(pipeline) = channel.text.ordered_mask() {
+				let (scanner, queued, output, cards, phones) = pipeline.accounting();
+				snapshot.scanner_bytes += scanner;
+				snapshot.queued_bytes += queued;
+				snapshot.final_output_bytes += output;
+				snapshot.pending_cards += cards;
+				snapshot.pending_phones += phones;
+			}
+		}
+		ordered_observer::record(snapshot);
+	}
+
 	fn candidate_limit(&self) -> usize {
-		if self.detectors.len() > 1
+		if self.ordered_mask.is_some()
+			|| self.detectors.len() > 1
 			|| self
 				.detectors
 				.single()
@@ -359,7 +444,8 @@ impl CommittedChatInspection {
 	}
 
 	fn channel_budget(&self, retained: usize) -> Result<usize, crate::http::Error> {
-		if self.detectors.len() > 1
+		if self.ordered_mask.is_some()
+			|| self.detectors.len() > 1
 			|| matches!(
 				self.detectors.single(),
 				Some(StreamingBuiltin::Email | StreamingBuiltin::Phone)
@@ -397,15 +483,47 @@ impl CommittedChatInspection {
 		}
 	}
 
+	fn set_pipeline_limits(&mut self, key: Key) {
+		let channel = self.channels.get_mut(&key).expect("registered channel");
+		if let Some(pipeline) = channel.text.ordered_mask_mut() {
+			#[cfg(test)]
+			pipeline.set_allocation_context(self.pending_bytes - pipeline.retained_len(), self.limit);
+			pipeline.set_limits(
+				self
+					.max_fields
+					.saturating_sub(self.pipeline_records - channel.pipeline_records),
+				self
+					.max_fields
+					.saturating_sub(self.edits - channel.pipeline_edits),
+			);
+		}
+	}
+
 	fn account_channel(&mut self, key: Key, before: usize) -> Result<(), crate::http::Error> {
-		let channel = &self.channels[&key];
+		let channel = self.channels.get_mut(&key).expect("registered channel");
+		if let Some(pipeline) = channel.text.ordered_mask() {
+			self.pipeline_records =
+				self.pipeline_records - channel.pipeline_records + pipeline.record_count();
+			self.edits = self.edits - channel.pipeline_edits + pipeline.edit_count();
+			channel.pipeline_records = pipeline.record_count();
+			channel.pipeline_edits = pipeline.edit_count();
+		}
 		self.pending_bytes = self
 			.pending_bytes
 			.checked_sub(before)
 			.and_then(|bytes| bytes.checked_add(channel.text.retained_len()))
 			.ok_or_else(|| error("verified Chat pending text accounting overflow"))?;
-		// Pending phone work drains before another channel is scheduled, so there is one workspace.
-		self.phone_work_bytes = channel.text.work_charge();
+		// Releasing an earlier ready field may account another channel while the sole
+		// Phone job is still pending. Preserve its workspace charge across that release.
+		let work_charge = channel.text.work_charge();
+		self.phone_work_bytes = self
+			.phone_work_bytes
+			.checked_sub(channel.work_charge)
+			.and_then(|bytes| bytes.checked_add(work_charge))
+			.ok_or_else(|| error("verified Chat phone workspace accounting overflow"))?;
+		channel.work_charge = work_charge;
+		#[cfg(test)]
+		self.observe_ordered();
 		Ok(())
 	}
 
@@ -414,6 +532,13 @@ impl CommittedChatInspection {
 		let Some(mut active) = self.active.take() else {
 			return Ok(Advance::Continue);
 		};
+		if let Some(key) = active
+			.pending_channel
+			.map(|p| p.key)
+			.or_else(|| active.fields.front().map(|f| f.key))
+		{
+			self.set_pipeline_limits(key);
+		}
 		let mut outcome = Advance::Continue;
 		if let Some(pending) = active.pending_channel {
 			let before = self.channels[&pending.key].text.retained_len();
@@ -493,7 +618,9 @@ impl CommittedChatInspection {
 				.expect("scheduled detector");
 			let working_limit = self.member_budget(field.key, field.detector_index)?;
 			if field.round_end == field.offset {
-				let size = if self.detectors.len() > 1 {
+				let size = if let Some(pipeline) = self.channels[&field.key].text.ordered_mask() {
+					pipeline.input_len(remaining, working_limit)?
+				} else if self.detectors.len() > 1 {
 					let budget = self.channel_budget(before)?;
 					self.channels[&field.key].text.reject_round_len(
 						remaining,
@@ -642,6 +769,7 @@ impl CommittedChatInspection {
 		if channel.finished {
 			return Ok(false);
 		}
+		self.set_pipeline_limits(key);
 		let candidate_limit = self.candidate_limit();
 		// Stop at the first asynchronous member and resume from its successor after
 		// its context has drained. Card and Phone workspaces never overlap.
@@ -755,14 +883,21 @@ impl CommittedChatInspection {
 					let text = value["choices"][field.choice_position]["delta"][field.key.1]
 						.as_str()
 						.expect("validated field");
-					if let Some(projected) = project_field(
-						text,
-						&field.source,
-						&self.channels[&field.key].edits,
-						edit_positions.entry(field.key).or_default(),
-						self.detectors.single().expect("Mask singleton").marker(),
-						self.limit.saturating_sub(projected_bytes),
-					)? {
+					let projected = if let Some(pipeline) = self.channels[&field.key].text.ordered_mask() {
+						let output =
+							pipeline.field_text(field.source.end, self.limit.saturating_sub(projected_bytes))?;
+						(output != text).then_some(output)
+					} else {
+						project_field(
+							text,
+							&field.source,
+							&self.channels[&field.key].edits,
+							edit_positions.entry(field.key).or_default(),
+							self.detectors.single().expect("Mask singleton").marker(),
+							self.limit.saturating_sub(projected_bytes),
+						)?
+					};
+					if let Some(projected) = projected {
 						projected_bytes += projected.len();
 						value["choices"][field.choice_position]["delta"][field.key.1] =
 							Value::String(projected);
@@ -819,8 +954,13 @@ impl CommittedChatInspection {
 						.channels
 						.get_mut(&field.key)
 						.expect("retained field channel");
+					let before = channel.text.retained_len();
+					if let Some(pipeline) = channel.text.ordered_mask_mut() {
+						pipeline.release_field(field.source.end)?;
+					}
 					channel.released = field.source.end;
 					channel.retire_released(&mut self.edits);
+					self.account_channel(field.key, before)?;
 				}
 			}
 		}
@@ -841,51 +981,58 @@ fn project_field(
 	marker: &'static str,
 	limit: usize,
 ) -> Result<Option<String>, crate::http::Error> {
+	use super::streaming_projection::{ProjectionFragment, visit_projected};
 	let mut output = String::new();
-	let mut cursor = source.start;
-	let mut changed = false;
-	let push = |output: &mut String, part: &str| -> Result<(), crate::http::Error> {
+	let changed = visit_projected(text, source, edits, edit_position, marker, |fragment| {
+		let part = match fragment {
+			ProjectionFragment::Original(range) => &text[range],
+			ProjectionFragment::Marker(marker) => marker,
+		};
 		if part.len() > limit.saturating_sub(output.len()) {
 			return Err(error("verified Chat projected text budget exceeded"));
 		}
 		output.push_str(part);
 		Ok(())
-	};
-	while let Some(edit) = edits.get(*edit_position) {
-		if edit.end <= source.start {
-			*edit_position += 1;
-			continue;
-		}
-		if edit.start >= source.end {
-			break;
-		}
-		changed = true;
-		let before = edit.start.max(source.start);
-		if cursor < before {
-			let part = text
-				.get((cursor - source.start) as usize..(before - source.start) as usize)
-				.ok_or_else(|| error("verified Chat edit offset invalid"))?;
-			push(&mut output, part)?;
-		}
-		if source.start <= edit.start {
-			push(&mut output, marker)?;
-		}
-		cursor = edit.end.min(source.end);
-		if edit.end <= source.end {
-			*edit_position += 1;
-		} else {
-			break;
-		}
-	}
-	if !changed {
-		return Ok(None);
-	}
-	let remainder = text
-		.get((cursor - source.start) as usize..)
-		.ok_or_else(|| error("verified Chat edit offset invalid"))?;
-	push(&mut output, remainder)?;
-	Ok(Some(output))
+	})?;
+	Ok(changed.then_some(output))
 }
 
 #[cfg(test)]
 mod component_tests;
+
+/// Actual logical ownership after each pipeline operation, across every channel.
+/// Transient finite context/tail copies use the separate allocation-site observer.
+#[cfg(test)]
+mod ordered_observer {
+	#[derive(Debug, Default)]
+	pub(in crate::llm::policy) struct OrderedSnapshot {
+		pub budget: usize,
+		pub record_limit: usize,
+		pub edit_limit: usize,
+		pub scanner_bytes: usize,
+		pub queued_bytes: usize,
+		pub final_output_bytes: usize,
+		pub records: usize,
+		pub edits: usize,
+		pub pending_cards: usize,
+		pub pending_phones: usize,
+		pub actual_work_bytes: usize,
+		pub reported_work_bytes: usize,
+	}
+	thread_local! {
+		static SNAPSHOTS: std::cell::RefCell<Option<Vec<OrderedSnapshot>>> = const { std::cell::RefCell::new(None) };
+	}
+	pub(in crate::llm::policy) fn start_ordered_observation() {
+		SNAPSHOTS.with(|records| *records.borrow_mut() = Some(Vec::new()));
+	}
+	pub(in crate::llm::policy) fn take_ordered_observation() -> Vec<OrderedSnapshot> {
+		SNAPSHOTS.with(|records| records.borrow_mut().take().unwrap_or_default())
+	}
+	pub(super) fn record(snapshot: OrderedSnapshot) {
+		SNAPSHOTS.with(|records| {
+			if let Some(records) = records.borrow_mut().as_mut() {
+				records.push(snapshot);
+			}
+		});
+	}
+}
