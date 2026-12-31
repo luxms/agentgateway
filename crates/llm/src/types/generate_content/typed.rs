@@ -437,9 +437,15 @@ impl UsageMetadata {
 	/// `thoughtsTokenCount` still reported separately as the reasoning breakdown.
 	pub fn counts(&self) -> (u64, u64, u64) {
 		let prompt = self.prompt_token_count.unwrap_or(0);
-		let completion =
-			self.candidates_token_count.unwrap_or(0) + self.thoughts_token_count.unwrap_or(0);
-		let total = self.total_token_count.unwrap_or(prompt + completion);
+		// Provider counts also reach the usage logger before protected-stream validation.
+		// Match the other native usage adapters: never panic or wrap on untrusted sums.
+		let completion = self
+			.candidates_token_count
+			.unwrap_or(0)
+			.saturating_add(self.thoughts_token_count.unwrap_or(0));
+		let total = self
+			.total_token_count
+			.unwrap_or_else(|| prompt.saturating_add(completion));
 		(prompt, completion, total)
 	}
 }
@@ -501,6 +507,37 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
+
+	#[test]
+	fn gemini_usage_counts_saturate_untrusted_arithmetic() {
+		for (prompt, candidates, thoughts, expected) in [
+			(2, 3, 4, (2, 7, 9)),
+			(0, u64::MAX - 1, 1, (0, u64::MAX, u64::MAX)),
+			(0, u64::MAX, 1, (0, u64::MAX, u64::MAX)),
+			(u64::MAX - 1, 1, 0, (u64::MAX - 1, 1, u64::MAX)),
+			(u64::MAX, 1, 0, (u64::MAX, 1, u64::MAX)),
+		] {
+			let usage = UsageMetadata {
+				prompt_token_count: Some(prompt),
+				candidates_token_count: Some(candidates),
+				thoughts_token_count: Some(thoughts),
+				..Default::default()
+			};
+			assert_eq!(usage.counts(), expected);
+		}
+		assert_eq!(UsageMetadata::default().counts(), (0, 0, 0));
+	}
+
+	#[test]
+	fn gemini_usage_counts_preserve_explicit_total_without_overflowing_fallback() {
+		let usage = UsageMetadata {
+			prompt_token_count: Some(u64::MAX),
+			candidates_token_count: Some(1),
+			total_token_count: Some(7),
+			..Default::default()
+		};
+		assert_eq!(usage.counts(), (u64::MAX, 1, 7));
+	}
 
 	// ---------- Part disambiguation ----------
 
