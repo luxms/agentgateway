@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects built-in Reject rules in one messages guard, or one built-in Mask rule, incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
+														? 'Enabled inspects built-in Reject or ordered Mask rules in one messages guard incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -430,9 +430,11 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 		const rules = 'regex' in guard && guard.regex ? valueRecord(guard.regex).rules : undefined;
 		if (
 			Array.isArray(rules) &&
-			rules.length === 1 &&
-			['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber'].includes(
-				String(valueRecord(rules[0]).builtin)
+			rules.length > 0 &&
+			rules.every(rule =>
+				['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber'].includes(
+					String(valueRecord(rule).builtin)
+				)
 			) &&
 			(scope === undefined ||
 				(Array.isArray(scope) && scope.length > 0 && scope.every(item => item === 'messages')))
@@ -446,7 +448,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	);
 	return index < 0
 		? null
-		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports exactly one SSN, Canadian SIN, credit-card, email or phone Mask rule in the messages scope for Chat content and refusal. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered SSN, Canadian SIN, credit-card, email or phone Mask rules within one messages guard for Chat content and refusal. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
 }
 
 function StreamingGuardDrawer(props: {
@@ -555,10 +557,11 @@ function StreamingGuardDrawer(props: {
 						<p>
 							Enabled inspects Chat Completions incrementally when the effective response policy
 							contains one messages guard using built-in SSN, Canadian SIN, credit-card, email or
-							phone rules with Reject. Mask supports exactly one built-in rule. Safe text is
-							released while unresolved candidates remain held. This covers content, refusal and
-							simple reasoning fields for Reject. Mask supports content and refusal; nonempty
-							reasoning is rejected. Tools and copied output fields are not covered.
+							phone rules with Reject. Mask applies built-in rules in their configured order; each
+							rule inspects the previous replacement text. Safe text is released while unresolved
+							candidates remain held. This covers content, refusal and simple reasoning fields for
+							Reject. Mask supports content and refusal; nonempty reasoning is rejected. Tools and
+							copied output fields are not covered.
 						</p>
 						<p>
 							Email Mask replaces a matched address with {'<EMAIL_ADDRESS>'}; it does not restore

@@ -2717,13 +2717,13 @@ test('streaming guardrail settings reject a combined SSN mask policy', async ({ 
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-test('streaming guardrail settings reject mixed SSN and SIN rules in one mask guard', async ({
+test('streaming guardrail settings reject mixed builtin and custom regex mask rules', async ({
 	page
 }) => {
 	const config = emptyConfig();
 	(config.llm as Record<string, unknown>).policies = {
 		guardrails: {
-			response: [{ regex: { action: 'mask', rules: [{ builtin: 'ssn' }, { builtin: 'caSin' }] } }]
+			response: [{ regex: { action: 'mask', rules: [{ builtin: 'ssn' }, { pattern: 'secret' }] } }]
 		}
 	};
 	const gateway = await mockGateway(page, config);
@@ -2740,7 +2740,7 @@ test('streaming guardrail settings reject an unsupported implicit mixed mask', a
 	const config = emptyConfig();
 	(config.llm as Record<string, unknown>).policies = {
 		guardrails: {
-			response: [{ regex: { rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }]
+			response: [{ regex: { rules: [{ builtin: 'email' }, { pattern: 'secret' }] } }]
 		}
 	};
 	const gateway = await mockGateway(page, config);
@@ -2764,7 +2764,12 @@ test('streaming guardrail edits reject unsupported response masks but preserve r
 	page
 }) => {
 	const config = emptyConfig();
-	(config.llm as Record<string, unknown>).policies = { guardrails: { streaming: 'Enabled' } };
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: {
+			streaming: 'Enabled',
+			response: [{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } }]
+		}
+	};
 	const gateway = await mockGateway(page, config);
 	await page.goto('/llm/guardrails');
 	await page.getByRole('button', { name: 'Add response guard' }).click();
@@ -2773,7 +2778,7 @@ test('streaming guardrail edits reject unsupported response masks but preserve r
 	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
 	await expect(page.getByRole('radio', { name: 'Mask', exact: true })).toBeChecked();
 	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
-	await expect(page.getByText(/Response guard 1 uses Mask/)).toBeVisible();
+	await expect(page.getByText(/Response guard 2 uses Mask/)).toBeVisible();
 	expect(gateway.postedConfigs).toHaveLength(0);
 	await page
 		.getByRole('radiogroup', { name: 'Action' })
@@ -2793,6 +2798,7 @@ test('streaming guardrail edits reject unsupported response masks but preserve r
 			streaming: 'Enabled',
 			request: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }],
 			response: [
+				{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } },
 				{ regex: { action: 'reject', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
 			]
 		}
@@ -2943,7 +2949,7 @@ for (const unpromotedSibling of [false, true]) {
 		const llm = config.llm as Record<string, unknown>;
 		const original = {
 			response: [
-				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
+				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { pattern: 'secret' }] } }
 			]
 		};
 		llm.policies = { guardrails: original };
@@ -2980,7 +2986,12 @@ test('response guard editor permits masks promoted to Buffered by every model', 
 }) => {
 	const config = emptyConfig();
 	const llm = config.llm as Record<string, unknown>;
-	llm.policies = { guardrails: { streaming: 'Enabled' } };
+	llm.policies = {
+		guardrails: {
+			streaming: 'Enabled',
+			response: [{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } }]
+		}
+	};
 	llm.models = [{ name: 'promoted', provider: 'openAI', guardrails: { streaming: 'Buffered' } }];
 	const gateway = await mockGateway(page, config);
 	await page.goto('/llm/guardrails');
@@ -2994,6 +3005,7 @@ test('response guard editor permits masks promoted to Buffered by every model', 
 		guardrails: {
 			streaming: 'Enabled',
 			response: [
+				{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } },
 				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
 			]
 		}
@@ -3018,11 +3030,66 @@ test('streaming guardrail settings preserve a multi-detector Reject guard', asyn
 	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
 	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
-	await expect(page.getByText(/Mask supports exactly one built-in rule/)).toBeVisible();
+	await expect(
+		page.getByText(/Mask applies built-in rules in their configured order/)
+	).toBeVisible();
 	await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
 	await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
 		guardrails: { streaming: 'Enabled', response }
+	});
+});
+
+for (const action of [undefined, 'mask']) {
+	test(`streaming guardrail settings preserve ordered Mask rules and duplicates (${action ?? 'implicit'})`, async ({
+		page
+	}) => {
+		const config = emptyConfig();
+		const response = [
+			{
+				regex: {
+					...(action ? { action } : {}),
+					rules: ['ssn', 'email', 'ssn', 'phoneNumber', 'creditCard', 'caSin'].map(builtin => ({
+						builtin
+					}))
+				}
+			}
+		];
+		(config.llm as Record<string, unknown>).policies = { guardrails: { response } };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		await expect(
+			page.getByText(/Mask applies built-in rules in their configured order/)
+		).toBeVisible();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { streaming: 'Enabled', response }
+		});
+	});
+}
+
+test('streaming response guard editor saves selected Mask rule order', async ({ page }) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = { guardrails: { streaming: 'Enabled' } };
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Add response guard' }).click();
+	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('button', { name: 'Phone', exact: true }).click();
+	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: {
+			streaming: 'Enabled',
+			response: [
+				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
+			]
+		}
 	});
 });
