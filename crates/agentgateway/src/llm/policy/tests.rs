@@ -5824,7 +5824,7 @@ fn buffered_chat_tools_scope_admission_preserves_modes_and_remote_restrictions()
 }
 
 #[test]
-fn incremental_chat_tool_sequence_retains_rule_order_and_rejects_scope_mixtures() {
+fn incremental_chat_tool_sequence_retains_rule_order_and_scope_membership() {
 	let local = |scope, action, rules| serde_json::json!({"scope":scope,"regex":{"action":action,"rules":rules}});
 	let guards: Vec<ResponseGuard> = serde_json::from_value(serde_json::json!([
 		local(
@@ -5876,6 +5876,49 @@ fn incremental_chat_tool_sequence_retains_rule_order_and_rejects_scope_mixtures(
 				serde_json::json!([{"builtin":"email"}])
 			)
 		]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		guard.validate().unwrap();
+		let scoped = VerifiedBuiltinSequence::from_tool_guards(&guard.response).unwrap();
+		let scopes = scoped.scopes.as_ref().unwrap();
+		assert_eq!(scopes.len(), guard.response.len());
+		for (scope, configured) in scopes.iter().zip(&guard.response) {
+			assert_eq!(
+				scope.messages,
+				configured
+					.scope
+					.contains(&agent_llm::ContentScope::Messages)
+			);
+			assert_eq!(
+				scope.tool_input,
+				configured
+					.scope
+					.contains(&agent_llm::ContentScope::ToolInput)
+			);
+		}
+	}
+	let mut mixed = guards.clone();
+	mixed[1].scope = vec![
+		agent_llm::ContentScope::Messages,
+		agent_llm::ContentScope::ToolInput,
+	];
+	let scoped = VerifiedBuiltinSequence::from_tool_guards(&mixed).unwrap();
+	// Stage/action equality alone must not authorize a different scope policy.
+	assert_eq!(scoped.stages, capability.stages);
+	assert_ne!(scoped, capability);
+	mixed[1].scope.push(agent_llm::ContentScope::Messages);
+	assert_eq!(
+		VerifiedBuiltinSequence::from_tool_guards(&mixed).unwrap(),
+		scoped
+	);
+	mixed
+		.iter_mut()
+		.for_each(|guard| guard.scope = vec![agent_llm::ContentScope::Messages]);
+	assert!(VerifiedBuiltinSequence::from_tool_guards(&mixed).is_none());
+	assert!(VerifiedBuiltinSequence::from_guards(&mixed).is_some());
+	for response in [
 		serde_json::json!([local(
 			serde_json::json!(["toolInput"]),
 			"reject",

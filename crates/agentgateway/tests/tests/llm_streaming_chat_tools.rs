@@ -10,7 +10,7 @@ fn safe() -> bytes::Bytes {
 		json!({"id":"chat-tools-http","object":"chat.completion.chunk","created":1,"model":"served-tools","choices":[{"index":0,"delta":{"role":"assistant","content":"safe prefix"},"finish_reason":null}]}),
 	)
 }
-async fn gateway(
+pub(super) async fn gateway(
 	addr: std::net::SocketAddr,
 	format: custom::ProviderFormat,
 	guards: Value,
@@ -36,7 +36,7 @@ async fn gateway(
 	};
 	(bind, io)
 }
-fn failures(bytes: &[u8]) -> Vec<Value> {
+pub(super) fn failures(bytes: &[u8]) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
@@ -45,7 +45,7 @@ fn failures(bytes: &[u8]) -> Vec<Value> {
 		.filter_map(|value| value.get("error").cloned())
 		.collect()
 }
-fn converted(secret: &str) -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn converted(secret: &str) -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	use super::llm_buffered_messages::event as m;
 	let before = vec![
 		m(

@@ -651,7 +651,7 @@ fn streaming_response_guard_plan(
 				if input_format != InputFormat::Completions {
 					return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 						strng::literal!(
-							"Incremental toolInput-only built-in guards support Chat Completions function arguments only"
+							"Incremental messages/toolInput built-in guards support Chat Completions only"
 						),
 					)));
 				}
@@ -5342,14 +5342,10 @@ mod tests {
 					true,
 					None,
 				);
-				if guard.response[0].scope == [agent_llm::ContentScope::ToolInput] {
-					assert!(matches!(
-						enabled.unwrap(),
-						Plan::VerifiedChatToolSequence(_)
-					));
-				} else {
-					assert!(enabled.is_err());
-				}
+				assert!(matches!(
+					enabled.unwrap(),
+					Plan::VerifiedChatToolSequence(_)
+				));
 				guard.streaming = PromptGuardStreamingMode::Disabled;
 				assert_eq!(
 					super::streaming_response_guard_plan(
@@ -5379,7 +5375,7 @@ mod tests {
 			] {
 				let err =
 					super::streaming_response_guard_plan(Some(&guard), format, true, None).unwrap_err();
-				assert!(err.to_string().contains("function arguments only"));
+				assert!(err.to_string().contains("Chat Completions only"));
 				if format != llm::InputFormat::Realtime {
 					assert_eq!(
 						super::streaming_response_guard_plan(Some(&guard), format, false, None).unwrap(),

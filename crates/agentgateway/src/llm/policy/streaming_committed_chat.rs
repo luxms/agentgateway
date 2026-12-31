@@ -14,14 +14,14 @@ pub(super) use ordered_observer::{
 };
 use serde_json::Value;
 
-use super::chat_events::{ChatEventState, FIELDS};
+use super::chat_events::{ChatEventState, ChatTextRef, FIELDS};
 use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins};
 use super::streaming_finite::extend_component;
 use super::streaming_mask_pipeline::MaskPipeline;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 use super::{
 	BuiltinGuardAction, VerifiedBuiltinMaskGuards, VerifiedBuiltinRejectGuards,
-	VerifiedBuiltinSequence,
+	VerifiedBuiltinSequence, VerifiedGuardStage,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -290,7 +290,14 @@ struct MaskGuardLedger {
 	prepared_through: Option<u64>,
 }
 
+struct ScopedStages {
+	messages: Arc<[VerifiedGuardStage]>,
+	tools: Arc<[VerifiedGuardStage]>,
+	message_has_mask: bool,
+}
+
 struct SequenceGuardLedger {
+	scoped: Option<ScopedStages>,
 	capability: VerifiedBuiltinSequence,
 	evidence: Vec<MaskEvidence>,
 	prepared_through: Option<u64>,
@@ -305,6 +312,15 @@ struct SequenceGuardLedger {
 	cleanup_current: Option<Key>,
 }
 impl SequenceGuardLedger {
+	fn message_stages(&self) -> &[VerifiedGuardStage] {
+		self
+			.scoped
+			.as_ref()
+			.map_or(&self.capability.stages, |scoped| &scoped.messages)
+	}
+	fn tool_stages(&self) -> &[VerifiedGuardStage] {
+		&self.scoped.as_ref().expect("scoped Chat capability").tools
+	}
 	fn observe(
 		&mut self,
 		guard: usize,
@@ -484,7 +500,7 @@ impl CommittedChatInspection {
 		limit: usize,
 		capability: VerifiedBuiltinSequence,
 	) -> Result<Self, crate::http::Error> {
-		let ledger = capability
+		let mut ledger = capability
 			.actions
 			.len()
 			.checked_mul(96)
@@ -507,6 +523,58 @@ impl CommittedChatInspection {
 		{
 			return Err(error("verified Chat sequence metadata budget exceeded"));
 		}
+		// Cache scoped stage lists once, retaining original guard indices.
+		// Charge the descriptors before allocation; evidence stays response-wide.
+		let scoped = if let Some(scopes) = &capability.scopes {
+			if scopes.len() != capability.actions.len()
+				|| scopes
+					.iter()
+					.any(|scope| !scope.messages && !scope.tool_input)
+				|| !scopes.iter().any(|scope| scope.tool_input)
+			{
+				return Err(error("invalid scoped Chat capability"));
+			}
+			let selected = capability
+				.stages
+				.iter()
+				.try_fold(0usize, |count, stage| {
+					let scope = scopes[stage.guard];
+					count.checked_add(usize::from(scope.messages) + usize::from(scope.tool_input))
+				})
+				.ok_or_else(|| error("scoped Chat stage count overflow"))?;
+			ledger = selected
+				.checked_mul(std::mem::size_of::<VerifiedGuardStage>())
+				.and_then(|charge| charge.checked_add(std::mem::size_of_val(scopes.as_ref())))
+				.and_then(|charge| charge.checked_add(6 * std::mem::size_of::<usize>()))
+				.and_then(|charge| ledger.checked_add(charge))
+				.filter(|ledger| {
+					ledger
+						.checked_add(channel)
+						.is_some_and(|total| total <= limit)
+				})
+				.ok_or_else(|| error("scoped Chat sequence metadata budget exceeded"))?;
+			let messages: Arc<[VerifiedGuardStage]> = capability
+				.stages
+				.iter()
+				.filter(|stage| scopes[stage.guard].messages)
+				.copied()
+				.collect();
+			let tools = capability
+				.stages
+				.iter()
+				.filter(|stage| scopes[stage.guard].tool_input)
+				.copied()
+				.collect();
+			Some(ScopedStages {
+				message_has_mask: messages
+					.iter()
+					.any(|stage| stage.action == BuiltinGuardAction::Mask),
+				messages,
+				tools,
+			})
+		} else {
+			None
+		};
 		let mut inspection = Self::new(
 			limit,
 			capability.stages[0].detector.into(),
@@ -514,6 +582,7 @@ impl CommittedChatInspection {
 		);
 		inspection.max_channels = (limit - ledger) / channel;
 		inspection.sequence = Some(SequenceGuardLedger {
+			scoped,
 			evidence: (0..capability.actions.len())
 				.map(|_| MaskEvidence::default())
 				.collect(),
@@ -1031,23 +1100,45 @@ impl CommittedChatInspection {
 				}
 				let parsed = super::streaming_json::from_slice(&data)
 					.map_err(|_| error("invalid verified stream event JSON"))?;
-				let mask_fields_only = self
+				let mask_fields_only =
+					self
+						.sequence
+						.as_ref()
+						.map_or(self.action == VerifiedAction::Mask, |ledger| {
+							ledger
+								.scoped
+								.as_ref()
+								.map_or(ledger.capability.has_mask, |scoped| scoped.message_has_mask)
+						});
+				let inspect_messages = self
 					.sequence
 					.as_ref()
-					.map_or(self.action == VerifiedAction::Mask, |ledger| {
-						ledger.capability.has_mask
-					});
+					.is_none_or(|ledger| !ledger.message_stages().is_empty());
 				let mut classified = Vec::new();
+				let mut classify_chat = |text: ChatTextRef<'_>| {
+					if !inspect_messages || text.text.is_empty() {
+						return Ok(());
+					}
+					if mask_fields_only && !matches!(text.field, "content" | "refusal") {
+						return Err(error(concat!(
+							"incremental built-in masking does not support nonempty reasoning fields; ",
+							"use content and refusal"
+						)));
+					}
+					classified.push(ClassifiedWork::Text(ClassifiedField {
+						key: Key::Chat(text.choice_index, text.field),
+						location: FieldLocation::Chat {
+							choice: text.choice_position,
+							field: text.field,
+						},
+						fresh: 0..text.text.len(),
+						source: None,
+					}));
+					Ok(())
+				};
 				match &mut self.protocol {
 					Protocol::Chat(protocol) => {
-						let choices = protocol.observe_json(&parsed, self.max_choices, |text| {
-                            if text.text.is_empty() { return Ok(()); }
-                            if mask_fields_only && !matches!(text.field, "content" | "refusal") { return Err(error("incremental built-in masking does not support nonempty reasoning fields; use content and refusal")); }
-                            classified.push(ClassifiedWork::Text(ClassifiedField {key: Key::Chat(text.choice_index, text.field),
-                                location: FieldLocation::Chat {choice: text.choice_position, field: text.field},
-                                fresh: 0..text.text.len(), source: None}));
-                            Ok(())
-                        })?;
+						let choices = protocol.observe_json(&parsed, self.max_choices, &mut classify_chat)?;
 						finished.extend(
 							choices
 								.into_iter()
@@ -1055,7 +1146,14 @@ impl CommittedChatInspection {
 						);
 					},
 					Protocol::ChatTools { state, tools } => {
-						state.observe_json(&parsed, self.max_choices, |_| Ok(()))?;
+						let choices = state.observe_json(&parsed, self.max_choices, &mut classify_chat)?;
+						if inspect_messages {
+							finished.extend(
+								choices
+									.into_iter()
+									.flat_map(|choice| FIELDS.map(|field| Key::Chat(choice, field))),
+							);
+						}
 						let observation = tools.observe(&parsed, id)?;
 						tool_dependencies = observation.positions.len();
 						if let Some(mask) = &mut mask {
@@ -1213,8 +1311,7 @@ impl CommittedChatInspection {
 								}
 							}
 							if let Some(ledger) = &self.sequence {
-								let mut pipeline =
-									MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
+								let mut pipeline = MaskPipeline::new_sequence(self.limit, ledger.message_stages())?;
 								while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| {
 									ledger.audit_hit(guard)
 								}) {}
@@ -1796,8 +1893,6 @@ impl CommittedChatInspection {
 				unreachable!()
 			};
 			self.collect_tool_leaf(key, ordinal, end)?;
-		} else if self.advance_tool_job(&mut active)? {
-			// A single call/leaf transition yields back to the shared scheduler.
 		} else if let Some(key) = active.finished.pop_front() {
 			if self.finish_channel(key, &mut active.pending_channel)? {
 				return Ok(Advance::Rejected);
@@ -1816,6 +1911,9 @@ impl CommittedChatInspection {
 			} else {
 				active.finish_all = false;
 			}
+		} else if self.advance_tool_job(&mut active)? {
+			// Finish closed message channels before starting sealed tool leaves.
+			// Each transition yields through the same pending-work scheduler.
 		} else {
 			if let Some(id) = active.id {
 				let event = self.events.get_mut(&id).expect("active event");
@@ -1858,7 +1956,7 @@ impl CommittedChatInspection {
 				return Err(error("Chat tool scanner channel budget exceeded"));
 			}
 			let ledger = self.sequence.as_ref().expect("tool sequence");
-			let mut pipeline = MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
+			let mut pipeline = MaskPipeline::new_sequence(self.limit, ledger.tool_stages())?;
 			while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| {
 				ledger.audit_hit(guard)
 			}) {}
@@ -2001,11 +2099,21 @@ impl CommittedChatInspection {
 			if let Some(first_size) = first_size {
 				let old = encoded_string_len(original, self.limit)?;
 				let new = if ordinal == 0 { first_size } else { 2 };
+				// Message projection may shrink the same event. Intermediate storage
+				// is bounded by original + replacement; prepare_ready enforces final B.
+				let staging_limit = if mask.fields.is_empty() {
+					self.limit
+				} else {
+					self
+						.limit
+						.checked_mul(2)
+						.ok_or_else(|| error("Chat tool staging budget overflow"))?
+				};
 				let charge = charges.entry(position.event).or_insert(mask.json_charge);
 				*charge = charge
 					.checked_sub(old)
 					.and_then(|n| n.checked_add(new))
-					.filter(|n| *n <= self.limit)
+					.filter(|n| *n <= staging_limit)
 					.ok_or_else(|| error("Chat tool escaped event budget exceeded"))?;
 			}
 		}

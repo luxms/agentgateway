@@ -54,3 +54,4 @@ mod llm_streaming_generate_content;
 mod llm_buffered_chat_tools;
 
 mod llm_streaming_chat_tools;
+mod llm_streaming_scoped_chat;

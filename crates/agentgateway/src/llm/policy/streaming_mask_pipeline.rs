@@ -172,6 +172,12 @@ impl MaskPipeline {
 			}
 			return false;
 		}
+		if self.discarding && self.stages.is_empty() {
+			// Scoped cutoff can remove every stage while an earlier guard in
+			// another scope still needs input. All owned records are now retired;
+			// keep original-source progress without manufacturing scanner output.
+			self.committed = self.observed;
+		}
 		true
 	}
 
@@ -329,8 +335,21 @@ impl MaskPipeline {
 		Ok(())
 	}
 	pub(super) fn input_len(&self, text: &str, budget: usize) -> Result<usize, crate::http::Error> {
+		let Some(stage) = self.stages.first() else {
+			if !self.discarding {
+				return Err(failure("ordered guard has no stages"));
+			}
+			let mut amount = text.len().min(4096);
+			while !text.is_char_boundary(amount) {
+				amount -= 1;
+			}
+			return if amount > 0 {
+				Ok(amount)
+			} else {
+				Err(failure("ordered guard input is empty"))
+			};
+		};
 		let free = budget.saturating_sub(self.retained_len());
-		let stage = &self.stages[0];
 		if matches!(stage.scanner, ChannelState::Inactive { .. }) {
 			let mut amount = text.len().min(4096).min(free);
 			while !text.is_char_boundary(amount) {
@@ -388,6 +407,19 @@ impl MaskPipeline {
 			.filter(|end| *end <= owner)
 			.ok_or_else(|| failure("ordered Mask input offset invalid"))?;
 		let barrier = end == owner;
+		if self.stages.is_empty() {
+			if !self.discarding {
+				return Err(failure("ordered guard has no stages"));
+			}
+			// This is a discard sink, not an identity stage. It retains no source,
+			// emits no outcome and needs no byte/record allowance to advance.
+			self.observed = end;
+			self.committed = end;
+			if barrier {
+				self.input_field = None;
+			}
+			return Ok(());
+		}
 		self.check_records(
 			self
 				.records
@@ -956,3 +988,6 @@ mod reservation_tests;
 
 #[cfg(test)]
 mod immutable_tests;
+
+#[cfg(test)]
+mod cutoff_tests;

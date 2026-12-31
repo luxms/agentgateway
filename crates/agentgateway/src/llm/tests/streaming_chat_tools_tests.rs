@@ -18,7 +18,10 @@ use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
 #[derive(Clone, Default)]
-struct Errors(Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<String>>>);
+pub(super) struct Errors(
+	pub(super) Arc<Mutex<Vec<&'static str>>>,
+	pub(super) Arc<Mutex<Vec<String>>>,
+);
 struct Observer(Errors);
 impl agent_http::BodyObserver for Observer {
 	fn on_error(&mut self, error: &crate::http::Error) {
@@ -48,7 +51,7 @@ impl Drop for Owner {
 		self.seen.lock().unwrap().push(actions(&self.log));
 	}
 }
-async fn run(
+pub(super) async fn run(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	source: crate::http::RawBody,
@@ -94,7 +97,7 @@ async fn run(
 	response.extensions_mut().insert(errors);
 	response
 }
-fn rejected(bytes: &Bytes) -> Value {
+pub(super) fn rejected(bytes: &Bytes) -> Value {
 	let events = parsed(bytes);
 	let failures: Vec<_> = events.iter().filter(|v| v.get("error").is_some()).collect();
 	assert_eq!(failures.len(), 1, "{events:?}");
@@ -103,7 +106,7 @@ fn rejected(bytes: &Bytes) -> Value {
 	assert!(!String::from_utf8_lossy(bytes).contains("[DONE]"));
 	failures[0]["error"].clone()
 }
-async fn output(
+pub(super) async fn output(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	parts: Vec<Bytes>,
@@ -129,15 +132,15 @@ async fn output(
 	);
 	(bytes, outcomes)
 }
-fn raw(events: &[Value]) -> Bytes {
+pub(super) fn raw(events: &[Value]) -> Bytes {
 	let bytes = wire(events);
 	bytes.slice(..bytes.len() - b"data: [DONE]\r\n\r\n".len())
 }
-fn tail(events: &[Value]) -> Bytes {
+pub(super) fn tail(events: &[Value]) -> Bytes {
 	let bytes = raw(events);
 	bytes.slice(raw(&[]).len()..)
 }
-fn content(bytes: &Bytes) -> String {
+pub(super) fn content(bytes: &Bytes) -> String {
 	parsed(bytes)
 		.iter()
 		.flat_map(|v| v["choices"].as_array().into_iter().flatten())
@@ -149,7 +152,7 @@ fn safe() -> Value {
 		json!({"index":9,"delta":{"role":"assistant","content":"safe prefix"},"finish_reason":"stop"}),
 	])
 }
-async fn read_until(body: &mut Body, bytes: &mut Vec<u8>, needle: &str) {
+pub(super) async fn read_until(body: &mut Body, bytes: &mut Vec<u8>, needle: &str) {
 	tokio::time::timeout(Duration::from_secs(5), async {
 		while !String::from_utf8_lossy(bytes).contains(needle) {
 			bytes.extend_from_slice(
@@ -598,7 +601,7 @@ async fn streaming_chat_tools_cancel_before_commit_has_no_speculative_mask_and_a
 	}
 }
 
-fn inspection_error(bytes: &Bytes) {
+pub(super) fn inspection_error(bytes: &Bytes) {
 	let events = parsed(bytes);
 	let errors: Vec<_> = events.iter().filter(|v| v.get("error").is_some()).collect();
 	assert_eq!(errors.len(), 1, "{events:?}");

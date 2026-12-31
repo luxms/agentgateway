@@ -391,7 +391,7 @@ impl PromptGuard {
 					*scope != ContentScope::Messages
 						&& !((buffered_tools || verified_tools) && *scope == ContentScope::ToolInput)
 				}) {
-					return Err("streaming response guards support messages; Chat supports toolInput-only built-in sequences in Enabled, or local toolInput rules in Buffered".into());
+					return Err("streaming response guards support messages; Chat supports messages/toolInput built-in sequences in Enabled, or local toolInput rules in Buffered".into());
 				}
 			}
 			if self.streaming.is_enabled()
@@ -548,6 +548,13 @@ pub(crate) struct VerifiedGuardStage {
 	pub(crate) action: BuiltinGuardAction,
 }
 
+/// Scope membership for one original guard, without duplicating its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedGuardScope {
+	pub(crate) messages: bool,
+	pub(crate) tool_input: bool,
+}
+
 /// A raw ordered built-in sequence. Specialized pure Mask/Reject capabilities
 /// retain precedence at admission; this also covers singleton and pure Audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -555,24 +562,47 @@ pub struct VerifiedBuiltinSequence {
 	pub(crate) stages: Arc<[VerifiedGuardStage]>,
 	pub(crate) actions: Arc<[BuiltinGuardAction]>,
 	pub(crate) has_mask: bool,
+	// None retains the messages-only paths. Scoped Chat requires a tool attachment.
+	pub(crate) scopes: Option<Arc<[VerifiedGuardScope]>>,
 }
 
 impl VerifiedBuiltinSequence {
 	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
-		Self::from_scope(guards, ContentScope::Messages)
+		Self::from_scopes(guards, false)
 	}
 	pub(crate) fn from_tool_guards(guards: &[ResponseGuard]) -> Option<Self> {
-		Self::from_scope(guards, ContentScope::ToolInput)
+		Self::from_scopes(guards, true)
 	}
-	fn from_scope(guards: &[ResponseGuard], scope: ContentScope) -> Option<Self> {
+	fn from_scopes(guards: &[ResponseGuard], tools: bool) -> Option<Self> {
 		if guards.is_empty() {
 			return None;
 		}
 		let mut stages = Vec::new();
 		let mut actions = Vec::with_capacity(guards.len());
+		let mut scopes = tools.then(|| Vec::with_capacity(guards.len()));
 		let mut has_mask = false;
+		let mut has_tools = false;
 		for (guard, configured) in guards.iter().enumerate() {
-			let rules = configured.scoped_regex(scope)?;
+			if configured.scope.is_empty()
+				|| configured.scope.iter().any(|scope| {
+					*scope != ContentScope::Messages && !(tools && *scope == ContentScope::ToolInput)
+				}) {
+				return None;
+			}
+			let ResponseGuardKind::Regex(rules) = &configured.kind else {
+				return None;
+			};
+			if rules.rules.is_empty() {
+				return None;
+			}
+			if let Some(scopes) = &mut scopes {
+				let scope = VerifiedGuardScope {
+					messages: configured.scope.contains(&ContentScope::Messages),
+					tool_input: configured.scope.contains(&ContentScope::ToolInput),
+				};
+				has_tools |= scope.tool_input;
+				scopes.push(scope);
+			}
 			let action = match rules.action {
 				Action::Mask => {
 					has_mask = true;
@@ -590,10 +620,14 @@ impl VerifiedBuiltinSequence {
 				});
 			}
 		}
+		if tools && !has_tools {
+			return None;
+		}
 		Some(Self {
 			stages: stages.into(),
 			actions: actions.into(),
 			has_mask,
+			scopes: scopes.map(Into::into),
 		})
 	}
 }
@@ -612,7 +646,7 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
 	/// Ordered mixed built-in guards, including Audit, on streamed Chat Completions.
 	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
-	/// Local built-in ToolInput-only guards over sealed Chat function arguments.
+	/// Local built-in scoped Chat guards over messages and sealed function arguments.
 	VerifiedChatToolSequence(VerifiedBuiltinSequence),
 	/// Native Responses message fields, using the same ordered built-in engine.
 	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),

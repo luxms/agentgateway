@@ -214,3 +214,137 @@ async fn streaming_chat_tools_one_actual_phone_row_per_poll_and_cancel_preserves
 	assert_eq!(actions(&log), [GuardrailAction::Mask]);
 	assert_eq!(*drops.lock().unwrap(), [vec![GuardrailAction::Mask]]);
 }
+
+#[tokio::test]
+async fn streaming_scoped_chat_actual_pending_tools_cancel_or_resume_to_cross_scope_priority() {
+	use crate::llm::policy::streaming_committed_chat as observed;
+	const BUDGET: usize = 65536;
+	let client = crate::test_helpers::policy_client();
+	for (detector, prefix) in [
+		(
+			"creditCard",
+			format!("{}>", "4000-5000-6000-3000-1000-".repeat(4)),
+		),
+		("phoneNumber", " 1 1 1 1>".to_owned()),
+	] {
+		for cancel in [false, true] {
+			let text = format!("{prefix} alice@example.com>");
+			let mut exercised = false;
+			for padding in 0..MAX_POLL_STEPS {
+				let log = GuardrailLog::default();
+				let drops = Arc::new(Mutex::new(vec![]));
+				let (release, wait) = oneshot::channel();
+				let mut frames = vec![Bytes::new(); padding];
+				frames.push(tool_event(0, &text));
+				let source = agent_http::RawBody::new(Source {
+					frames: frames.into(),
+					wait: Some(wait),
+					log: log.clone(),
+					drops: drops.clone(),
+				});
+				let guards: Vec<ResponseGuard> = [
+                    json!({"scope":["messages"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]},"rejection":{"body":"earlier message wins"}}),
+                    json!({"scope":["toolInput"],"regex":{"action":"mask","rules":[{"builtin":detector}]}}),
+                    json!({"scope":["toolInput"],"regex":{"action":"reject","rules":[{"builtin":"email"}]},"rejection":{"body":"later tool"}}),
+                ].into_iter().map(|value|serde_json::from_value(value).unwrap()).collect();
+				let capability = VerifiedBuiltinSequence::from_tool_guards(&guards).unwrap();
+				let mut body = GuardedSseBody::configured_chat_tool_sequence(
+					source,
+					guards,
+					capability,
+					client.clone(),
+					log.clone(),
+					None,
+					None,
+					BUDGET,
+					None,
+				);
+				observed::start_ordered_observation();
+				let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+				let mut emitted = vec![];
+				for _ in 0..300 {
+					let rows_before = pii::phone_evaluated_rows();
+					let result = Pin::new(&mut body).poll_frame(&mut cx);
+					let rows = pii::phone_evaluated_rows() - rows_before;
+					assert!(rows <= 1);
+					let target = if detector == "creditCard" {
+						matches!(&body.engine,InspectionEngine::Chat(chat) if chat.inspection.has_pending_card())
+					} else {
+						rows == 1
+					};
+					match result {
+						Poll::Pending => {},
+						Poll::Ready(Some(Ok(frame))) => emitted.extend_from_slice(&frame.into_data().unwrap()),
+						other => panic!("unexpected terminal before pending scoped work: {other:?}"),
+					}
+					if target {
+						exercised = true;
+						break;
+					}
+				}
+				assert!(actions(&log).is_empty());
+				assert!(drops.lock().unwrap().is_empty());
+				if exercised && !cancel {
+					// The scheduler completes its one pending scanner before it can
+					// discover G2. Only then can the global cutoff prune tool stages.
+					let mut later_found = false;
+					for _ in 0..1000 {
+						let rows_before = pii::phone_evaluated_rows();
+						let result = Pin::new(&mut body).poll_frame(&mut cx);
+						assert!(pii::phone_evaluated_rows() - rows_before <= 1);
+						match result {
+							Poll::Pending => {},
+							Poll::Ready(Some(Ok(frame))) => {
+								emitted.extend_from_slice(&frame.into_data().unwrap())
+							},
+							other => panic!("later tool cannot win while earlier message unresolved: {other:?}"),
+						}
+						if matches!(&body.engine,InspectionEngine::Chat(chat) if chat.inspection.sequence_outcome(2,true)==Some(GuardrailAction::Reject))
+						{
+							later_found = true;
+							break;
+						}
+					}
+					assert!(
+						later_found,
+						"must actually discover the later configured rejection"
+					);
+					assert!(actions(&log).is_empty());
+					release.send(Bytes::from(format!("data: {}\n\n",json!({"id":"tool-lifecycle","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":1,"delta":{"role":"assistant","content":"123-45-6789>"},"finish_reason":"stop"}]})))).unwrap();
+					let collected = tokio::time::timeout(std::time::Duration::from_secs(5), body.collect())
+						.await
+						.unwrap()
+						.unwrap()
+						.to_bytes();
+					emitted.extend_from_slice(&collected);
+					assert_eq!(actions(&log), [GuardrailAction::Reject]);
+					assert!(String::from_utf8_lossy(&emitted).contains("earlier message wins"));
+					assert_eq!(*drops.lock().unwrap(), [vec![GuardrailAction::Reject]]);
+				} else {
+					drop(body);
+					assert!(actions(&log).is_empty());
+					assert_eq!(*drops.lock().unwrap(), [Vec::<GuardrailAction>::new()]);
+				}
+				let points = observed::take_ordered_observation();
+				assert!(points.iter().all(|point| point.scanner_bytes
+					+ point.queued_bytes
+					+ point.final_output_bytes
+					<= point.budget));
+				assert!(
+					points
+						.iter()
+						.all(|point| point.reported_work_bytes == point.actual_work_bytes)
+				);
+				assert!(!String::from_utf8_lossy(&emitted).contains("alice@example.com"));
+				assert!(!String::from_utf8_lossy(&emitted).contains("123-45-6789"));
+				if exercised {
+					break;
+				}
+			}
+			assert!(
+				exercised,
+				"must observe actual {detector} pending work before cancel/resume"
+			);
+		}
+	}
+}

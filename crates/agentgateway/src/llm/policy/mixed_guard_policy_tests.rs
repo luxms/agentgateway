@@ -85,13 +85,18 @@ fn mixed_guard_capability_does_not_admit_custom_empty_or_other_scopes() {
 	for second in [
 		json!({"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}),
 		json!({"regex":{"action":"reject","rules":[]}}),
-		json!({"scope":["toolInput"],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}),
 		json!({"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
 	] {
 		let guard = parse(json!([mask, second]));
 		assert!(VerifiedBuiltinSequence::from_guards(&guard.response).is_none());
 		assert!(guard.validate().is_err());
 	}
+	let scoped = parse(
+		json!([mask, {"scope":["toolInput"],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]),
+	);
+	assert!(VerifiedBuiltinSequence::from_guards(&scoped.response).is_none());
+	assert!(VerifiedBuiltinSequence::from_tool_guards(&scoped.response).is_some());
+	scoped.validate().unwrap();
 	assert!(VerifiedBuiltinSequence::from_guards(&[]).is_none());
 	let mut guard = parse(json!([mask]));
 	guard.response[0].scope.clear();
