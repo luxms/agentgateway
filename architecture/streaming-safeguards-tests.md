@@ -254,3 +254,18 @@ The closed finite-detector set now includes SSN and Canadian SIN. The existing S
 - Policy/merge/preflight tests carry an explicit detector/action capability through admission, reject mixed Mask rules/guards and other unreviewed built-ins, preserve explicit Buffered promotion and nonstreaming behavior, and retain client-protocol restrictions. UI tests permit implicit/explicit single SIN Mask and reject mixed SSN/SIN Mask rules.
 
 SIN's current patterns contain no checksum validator. A checksum or issuance-rule change belongs to S6 with separate fixtures. Native protocols, mixed transformed-stage pipelines, other detectors and email-token restoration integration retain their own gates.
+
+
+### Incremental credit-card gate
+
+The exact single-rule Chat credit-card cell must preserve the existing regex selection **before** Luhn validation. Both Reject and Mask use the same conservative raw-candidate frontier. Required evidence:
+
+- All current prefix patterns, group-width combinations and supported separator forms, with checksum-valid and checksum-invalid values, compared with the complete recognizer. Do not replace current detector semantics with card-brand standards.
+- Provisional valid prefixes that become invalid after another digit; Unicode word boundaries and four-byte decimal digits reaching the 68-byte raw match bound.
+- Actual invalid-raw overlap suppression (`4000 4000 4000 4000 4008` and formatted/Unicode variants), accepted cross-pattern overlap, repeated compaction and source offsets. Compare complete Mask output with the production policy implementation.
+- Before every release frontier, no accepted oracle match may cross committed text without its complete edit. Final output equality alone cannot prove this privacy invariant.
+- Working-context and raw-candidate quotas for both actions, including invalid candidates and completion; bounded failure must not become a detector finding or release held originals.
+- Body tests compare logical fields with Buffered across tested delta/HTTP splits, retain exact original wire for unchanged content, isolate channels and verify truthful metrics. Malformed/unsupported/lifecycle failures must remain terminal.
+- Real HTTP tests require harmless Reject output and spanning Mask output before provider completion. A connected accepted-card list must Reject before provider completion; its currently unsupported progressive Mask must fail without original replay or fabricated verdict, with its complete one-marker oracle documented. A paused provider holding a checksum-valid provisional prefix must produce no premature release or rejection; an invalid extension then completes unchanged.
+
+These tests certify only the admitted Chat cell. They do not complete mixed-rule pipelines, email/phone frontiers, reasoning mutation or other protocols.

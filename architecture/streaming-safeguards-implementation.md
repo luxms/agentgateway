@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN commitments and single-rule source edits implemented; composed mutation maps remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card commitments and single-rule source edits implemented; composed mutation maps remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN Reject and content/refusal Mask Chat capabilities implemented; other detectors, reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card Reject and content/refusal Mask Chat capabilities implemented; progressive connected-card masking, other detectors, reasoning masks and composed pipelines remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -335,3 +335,43 @@ Final local validation explicitly selected Rust 1.100.0 compiler and Clippy in P
 The 18 added Rust tests comprise five SIN frontier/oracle cases, eight body cases, three configuration/merge/preflight cases and two real HTTP cases. They exercise every tested delta and HTTP byte split, Unicode boundaries, actual overlapping raw matches, selected-detector isolation, repeated compaction, exact budgets and progressive output before provider completion. Existing SSN and Buffered regressions also passed. PostgreSQL/Keycloak dependencies were not enabled and internal skips remain possible; browser configuration APIs are mocked. These local checks do not establish remote GitHub CI success.
 
 This adds a genuine second consumer of the finite engine; it does not enable cards, email, phone, composed pipelines or other protocols. The next detector requires a separate proof for raw card matches and checksum filtering; it must not inherit SIN's fixed-width shortcut merely by adding an enum variant.
+
+
+## S4 follow-up — Credit cards with raw-match retention
+
+This increment is tracked as **SG-15**, extending the exact single-rule Chat capability to `creditCard` Reject and content/refusal Mask. Public modes, policy ordering and the existing complete recognizer remain unchanged. Source/tests commit: `356909a7`; UI/tests commit: `c921cae5`.
+
+The existing regexes greedily select non-overlapping raw candidates before Luhn filtering. A rejected candidate can suppress a later overlapping candidate, so retaining accepted matches alone changes semantics. The reviewed maximum raw match width is 68 UTF-8 bytes because the patterns use Unicode `\d`; checksum-accepted ASCII candidates are narrower, but their width is not a valid search bound. Both card actions compute a conservative source cut. Reject stops when an accepted match starts before it, while Mask retreats across crossing raw candidates and commits complete accepted spans only. The scanner reuses the original stored patterns and Luhn validator. No copied pattern list, universal regex eligibility or checksum algorithm is introduced.
+
+The shared scheduler, channel identity, original-coordinate projection and bounded replay remain the delivery path. Card Reject also receives fallible candidate/context budgets; raw overlap chains can retain more than one candidate width and must fail explicitly on exhaustion. SSN/SIN retain their existing boundary shortcut. Configuration/runtime/UI admit one selected built-in only; combined incremental Mask policies and other protected streaming protocols remain unsupported. Buffered remains explicit, including for arbitrary local regex rules.
+
+The regression suite includes recognizer and Buffered oracles, invalid-raw suppression fixtures, provisional valid prefixes that become invalid, maximum-width Unicode candidates, every tested split, working/candidate limits and progressive real HTTP output. Independent architect and test-engineer reviews found no source blocker; the accepted-overlap limitation is recorded below.
+
+Final local checks explicitly selected Rust 1.100.0 compiler/Clippy in PATH; UI used Node 26.15.0 and pnpm 12.29.0:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **4,978 passed, 0 failed, 6 ignored**, across 19 standard harnesses; 3,051 gateway unit and 474 integration tests. |
+| Repository Rust formatting | Passed. |
+| Repository all-target Clippy | Passed, no lint warnings. |
+| UI lint/unit tests | Passed, including **53 unit tests**. |
+| Streaming/Buffered browser tests (`CI=1`, two workers) | **18 passed**. |
+| Production UI build | Passed. |
+
+The 23 new Rust cases comprise nine frontier cases, nine body cases and five HTTP cases. Existing admission/merge/preflight matrices now cover cards as well as SIN, without removing SSN tests. Complete recognizer and Buffered oracles exercise greedy candidates, invalid raw suppression, actual accepted overlaps, all tested delta/HTTP splits, per-step release privacy, exact quotas and lifecycle failures. Real HTTP verifies progressive output, provisional-prefix withholding and rejection of a continuing card list before provider completion.
+
+PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible. Browser configuration APIs are mocked. GitHub CI is unreported, and these local checks are not remote CI certification. No upstream publication, release merge, deployment or production configuration change was performed.
+
+Independent review found a practical distinction: routine repeated formatted cards can form checksum-valid Visa/Diners overlap chains, so complete Mask coalesces the entire list. Reject now has a separately proven early stable-match decision; it need not wait for that chain to end. Mask still fails safely if a connected component exceeds its working budget. Its progressive open-component lifecycle is remaining work, with an explicit real-example regression and operator warning rather than a claim of complete card-list support.
+
+
+### Next card increment — progressive connected components (planned)
+
+The architect's follow-up design removes unnecessary raw-chain retention and allows a mask component to grow after its one marker has been emitted:
+
+1. Keep one original-source scanner cursor per stored card pattern. Advance it through each stable raw match before Luhn filtering, preserving skipped invalid matches across compaction. A raw match is stable only when its start passes the 68-byte start frontier; validate pattern/cursor cardinality explicitly.
+2. Publish that frontier without retreating across known accepted spans. Every match capable of covering bytes below it has already been settled; future matches can extend a component only to the right.
+3. Merge newly settled accepted spans into the last retained channel edit when they strictly overlap. Preserve its original start so the existing projector emits the marker once, then suppresses subsequent covered fields. Adjacent components remain separate. Retire only after source release and the stable frontier pass its end.
+4. Keep existing aggregate context/event/edit/output quotas and terminal ownership. A long connected component should occupy one interval; a pattern cursor must not require retaining all invalid source bytes. No new transport wrapper or public mode is needed.
+
+Acceptance must replace the current routine-list exhaustion cases with progressive HTTP and Buffered-equivalent one-marker output far beyond the working budget. Long invalid raw chains must finish unchanged. Include late component extension, adjacent components, per-prefix coverage rather than a ban on committing inside an already-covered match, Unicode/provisional candidates, per-pattern skipped overlaps and all shared lifecycle tests. This design is not yet implemented or certified by SG-15.
