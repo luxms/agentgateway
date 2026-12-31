@@ -11,6 +11,14 @@ use super::pii::{MAX_PHONE_WORK_BYTES, PHONE, PHONE_CANDIDATE_RE, PhoneCandidate
 const MAX_RAW_BYTES: usize = 1026;
 const QUANTUM: usize = 4096;
 
+/// A real `>` closes every earlier candidate, but may itself be the raw
+/// prefix of a future candidate. Release can pass it while raw search retains it.
+#[derive(Clone, Copy)]
+struct Target {
+	raw_start_cut: u64,
+	privacy_end: u64,
+}
+
 struct Candidate {
 	evaluation: PhoneCandidateEvaluation<'static>,
 	source_start: u64,
@@ -40,7 +48,7 @@ pub(super) struct PhoneCommitState {
 	observed: u64,
 	committed: u64,
 	raw_cursor: u64,
-	target: Option<u64>,
+	target: Option<Target>,
 	terminal: bool,
 	candidate: Option<Candidate>,
 }
@@ -104,12 +112,24 @@ impl PhoneCommitState {
 		let threshold = self
 			.observed
 			.saturating_sub(MAX_RAW_BYTES as u64)
-			.max(self.committed);
+			.max(self.base);
 		let mut at = self.local(threshold)?;
 		while !self.source.is_char_boundary(at) {
 			at -= 1;
 		}
-		self.target = Some(self.base + at as u64);
+		let width_cut = self.base + at as u64;
+		let mut target = Target {
+			raw_start_cut: width_cut,
+			privacy_end: width_cut.max(self.committed),
+		};
+		if let Some(delimiter) = self.source.rfind('>') {
+			// Capture 2 cannot span `>`; a raw match beginning ON it is still
+			// provisional. Never derive its settlement from the release frontier.
+			let delimiter = self.base + delimiter as u64;
+			target.raw_start_cut = target.raw_start_cut.max(delimiter);
+			target.privacy_end = target.privacy_end.max(delimiter + 1);
+		}
+		self.target = Some(target);
 		Ok(())
 	}
 	pub(super) fn begin_finish(&mut self, budget: usize) -> Result<(), crate::http::Error> {
@@ -118,7 +138,10 @@ impl PhoneCommitState {
 		}
 		self.check_budget(budget)?;
 		self.terminal = true;
-		self.target = Some(self.observed);
+		self.target = Some(Target {
+			raw_start_cut: self.observed,
+			privacy_end: self.observed,
+		});
 		Ok(())
 	}
 
@@ -176,7 +199,7 @@ impl PhoneCommitState {
 				}
 				edits.push(start..end);
 			}
-			self.commit(target.min(candidate.raw_end))?;
+			self.commit(target.privacy_end.min(candidate.raw_end))?;
 			return Ok(PhoneProgress {
 				edits,
 				rejected: false,
@@ -184,8 +207,9 @@ impl PhoneCommitState {
 			});
 		}
 
-		let search = self.raw_cursor.max(self.committed);
-		let at = self.local(search)?;
+		// The cursor can remain on a released `>`: that byte is still an
+		// unconsumed prefix for capture 2 in the unchanged raw pattern.
+		let at = self.local(self.raw_cursor)?;
 		let Some(captures) = PHONE_CANDIDATE_RE.captures_at(&self.source, at) else {
 			self.finish_target(target)?;
 			return Ok(PhoneProgress::idle());
@@ -197,7 +221,7 @@ impl PhoneCommitState {
 			.base
 			.checked_add(raw.start() as u64)
 			.ok_or_else(|| error("phone source offset overflow"))?;
-		if !self.terminal && raw_start >= target {
+		if !self.terminal && raw_start >= target.raw_start_cut {
 			self.finish_target(target)?;
 			return Ok(PhoneProgress::idle());
 		}
@@ -241,9 +265,9 @@ impl PhoneCommitState {
 			.filter(|at| *at <= self.source.len())
 			.ok_or_else(|| error("phone source cursor invalid"))
 	}
-	fn finish_target(&mut self, target: u64) -> Result<(), crate::http::Error> {
-		self.raw_cursor = self.raw_cursor.max(target);
-		self.commit(target)?;
+	fn finish_target(&mut self, target: Target) -> Result<(), crate::http::Error> {
+		self.raw_cursor = self.raw_cursor.max(target.raw_start_cut);
+		self.commit(target.privacy_end)?;
 		self.target = None;
 		if self.terminal {
 			self.source = String::new();
@@ -257,8 +281,10 @@ impl PhoneCommitState {
 			return Err(error("phone commitment invalid"));
 		}
 		self.committed = target;
-		// Keep the true predecessor, but search strictly after it. This prevents the
-		// compacted String's ^ alternative from inventing an original start of input.
+		// Keep the true predecessor. Ordinary raw cutoffs search after it;
+		// only a released `>` may remain searchable at byte 0. It cannot start
+		// capture 2 via the pattern's ^ alternative, so compaction cannot invent
+		// an original start of input.
 		let keep = self.source[..at]
 			.char_indices()
 			.next_back()
@@ -278,3 +304,6 @@ fn error(reason: &'static str) -> crate::http::Error {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod phone_delimiter_tests;
