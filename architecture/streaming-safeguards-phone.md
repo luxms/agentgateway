@@ -1,7 +1,7 @@
 # Incremental phone detector: proposed implementation contract
 
 > [!IMPORTANT]
-> **Design only; not implemented or admitted.** Do not enable a phone capability until its complete-recognizer oracle, whole-candidate proof and scheduler-cost gates pass. Reuse the existing Chat transport/projector; no phone-accuracy changes or generic regex framework. The [implementation plan](streaming-safeguards-implementation.md) records delivered capabilities separately.
+> **Streaming capability not implemented or admitted.** The shared complete-candidate evaluator and resumable row primitive are implemented; scanner, scheduler, retention and wire-level acceptance gates remain open. Do not enable a phone capability until those gates pass. Reuse the existing Chat transport/projector; no phone-accuracy changes or generic regex framework. The [implementation plan](streaming-safeguards-implementation.md) records delivered capabilities separately.
 
 ## Actual source semantics
 
@@ -13,9 +13,9 @@
 
 The much larger `_r` compiled in `PhoneRecognizer::new` is unused and is **not** the recognized language or a source for the streaming bound.
 
-The full regex match includes a consumed leading non-digit scalar, unless the `^` alternative matches at the real start of input. Capture 2 is the candidate passed to `split_numbers`. Complete `captures_iter` advances to the **full match end**, even if the candidate yields no valid number. The leading capture must affect scanner position but must not be masked unless it belongs to a returned number's actual span.
+The full regex match includes a consumed leading non-digit scalar, unless the `^` alternative matches at the real start of input. Capture 2 is passed to the whole-candidate evaluator. Complete `captures_iter` advances to the **full match end**, even if the candidate yields no valid number. The leading capture must affect scanner position but must not be masked unless it belongs to a returned number's actual span.
 
-`split_numbers` operates on the whole capture 2, splits words using Unicode `\S+`, and chooses a dynamic-programming solution maximizing covered digits, then preferring fewer matches. Each proposed number spans at most six words and 32 **bytes**; candidates with more than 15 or fewer than seven ASCII digits are skipped. The parser checks US, GB, DE, IL, IN, CA and BR in that order and trims trailing non-ASCII-digit characters before returning a span. These decisions and tie behavior must remain unchanged.
+`PhoneCandidateEvaluation` preserves the original `split_numbers` algorithm over the whole capture 2: it splits words using Unicode `\S+`, and chooses a dynamic-programming solution maximizing covered digits, then preferring fewer matches. Each proposed number spans at most six words and 32 **bytes**; candidates with more than 15 or fewer than seven ASCII digits are skipped. The parser checks US, GB, DE, IL, IN, CA and BR in that order and trims trailing non-ASCII-digit characters before returning a span. These decisions and tie behavior must remain unchanged.
 
 **32 bytes is not a commitment/lookbehind bound.** Later words in the same candidate can change the DP solution for earlier words. Do not mask or reject an early apparent phone number until the candidate selected by the raw regex is immutable.
 
@@ -34,10 +34,10 @@ Recommendation: start with conservative 1026 for the proof and ordinary budgets,
 
 Unlike email, phone already has a finite raw candidate bound and one pattern. A concrete `PhoneScanner` with one checked original-byte raw cursor is enough; a second handwritten FSM would duplicate the regex and its consumed-prefix behavior.
 
-Minimal source extraction:
+Shared evaluator and remaining scanner work:
 
-1. Move the active candidate regex to a module-level shared static/constant. Keep the pattern text unchanged.
-2. Extract `PhoneRecognizer::evaluate_candidate(run: regex::Match)` from the existing best-match closure/region logic plus `split_numbers` call. Complete `recognize` and streaming both call it. Keep `split_numbers`, ordering, scores, parser calls and final result sorting/deduplication semantically unchanged. This is essential: do not copy the DP or regional parsing into another implementation.
+1. The active candidate regex is now a shared module-level static. Its pattern text is unchanged.
+2. `PhoneRecognizer::evaluate_candidate(run: regex::Match)` now drains the same `PhoneCandidateEvaluation::resume_row` method that a streaming caller can resume. The state borrows complete-response input or owns a candidate through `Cow<str>`, stores word byte ranges, and preserves the original score/choice arrays, reverse row order, regional checks, strict tie rule and final reconstruction. `finish` returns no result before all rows complete. Complete `recognize` retains its original sort/dedup. Do not add a second DP or regional parser for streams.
 3. The scanner uses offset-aware `captures_at`, records capture 0's start/end separately from capture 2, and advances the saved raw cursor to capture 0's end before candidate evaluation. Invalid candidates still consume the cursor.
 4. Map evaluator results from local capture/context offsets to checked original offsets. Only returned phone spans become edits; capture 1 is merely scanner context.
 
@@ -64,10 +64,41 @@ Count completed raw candidates before evaluating them, including invalid candida
 Implementation ordering for cost:
 
 - Benchmark the existing evaluator on bounded worst-case captures first (many short words, repeated near-valid numbers, six-word combinations, varied regional parses).
-- If the existing bounded step is too expensive, add a **phone-only pending candidate evaluation position** so the common scheduler can process one complete candidate per step, including at EOF. Keep unprocessed candidate source held and advance commitment only after it has been evaluated. Do not solve this by silently dropping DP alternatives or regions, by relying on a wall-clock check after expensive work, or by introducing an unbounded task queue.
+- A whole candidate is too coarse for cooperative work in the measured fixtures. Use the shared **one-row resume primitive**, with at most six proposed spans and seven regional checks per span. Drain one active candidate before accepting another field/channel; retain its source until all rows and reconstruction complete. Do not drop DP alternatives or regions, rely on a wall-clock check after expensive work, or create an unbounded task queue.
 - Keep candidate-work quota separate from retained edit-slot capacity. A candidate may produce several disjoint phone spans; charge those actual queued spans before insertion. An operation that genuinely exceeds retained mapping capacity still fails closed.
 
 This performance gate is part of readiness, not an optional warning to add after enabling the cell.
+
+## Resumable scheduler seam still required
+
+A small input quantum alone does not solve fairness. At genuine EOF, a conservative 1,026-byte tail can expose many previously withheld raw candidates. The existing explicit choice-completion path also visits four fields, and the body permits 32 semantic steps per poll. Neither limit proves an acceptable phone evaluator batch.
+
+The intended integration is one concrete pending phone evaluation, with its selected raw interval, checked absolute cursor and target source frontier. A private `WorkYield` result from the existing Chat advance path should make the shared body wake and return Pending after one evaluated row. Do not introduce another body or transport parser. Choice completion and DONE must retain their current field/channel until all pending rows and raw candidates finish. Only then advance terminal state and release the corresponding source; cancellation drops the owned evaluator with the rest of the operation.
+
+The constructor currently receives complete-buffer `usize` offsets. The streaming scanner must evaluate its owned candidate at local base zero and map results to absolute source offsets with checked arithmetic. It must not pass unchecked absolute stream offsets into this helper.
+
+A selected raw candidate has at most 257 scalars, so it has at most 129 words and 130 score/choice slots. Charge the owned candidate, word/score/choice allocations and tentative result strings, not just original text bytes. One final number occupies at most 32 matched bytes plus the fixed entity label. The scanner integration must establish the exact logical accounting and aggregate bound before admission; this row refactor alone does not enforce a streaming memory limit.
+
+### Measured evaluator cost — 2026-12-31
+
+The ignored `phone_candidate_evaluation_cost_probe` is reproducible from the source tree, for example:
+
+```sh
+cargo test --locked --profile quick-release -p agentgateway --lib \
+  phone_candidate_evaluation_cost_probe -- --ignored --nocapture --test-threads=1
+```
+
+The measurements below used a smaller optimized Cargo harness that directly includes the same source/test files through their module layout, with every dependency version present in the workspace lockfile (`phonenumber 0.3.10+9.0.33`, `regex 1.13.2`, `once_cell 1.21.4`). Host: macOS 15.8.3 x86_64, Rust 1.100.0. This is source-level evaluator evidence, not a gateway HTTP benchmark or a wall-clock guarantee. Each shape has 32 warmed whole-candidate samples after four warm-ups; the row probe measures 32 candidates one row at a time, 19,200 row calls across all ten shapes.
+
+| Representative shape | Original whole-candidate p50 / max | Resumable whole-candidate p50 / max | Warm row p95 / max |
+| --- | --- | --- | --- |
+| 85 two-digit words | 12.396 / 20.094 ms | 10.798 / 14.848 ms | 0.213 / 0.330 ms |
+| 84 words in six-word groups | 12.649 / 19.426 ms | 10.697 / 12.847 ms | 0.243 / 0.517 ms |
+| 85 words with U+3000 spaces | 12.896 / 18.593 ms | 10.613 / 14.218 ms | 0.206 / 0.777 ms |
+
+Do not infer a throughput improvement from differences between these single-host runs. The useful change is a resumable work unit. The largest observed warmed row was 0.777 ms; row timings exclude candidate setup and final reconstruction. Cold first whole-candidate calls took 187.973 ms before the refactor and 177.615 ms afterward, including library initialization. A row cannot preempt that initialization or an individual parser call; this remains a separate limitation, not a solved latency guarantee. Earlier unoptimized CI probes were substantially slower and are not production timing estimates.
+
+The probe asserts that every fixture is exactly one complete regex-selected candidate. Two initial fixtures exceeded the existing character bound and were shortened to nine US/CA repetitions and six IL/IN/BR repetitions; those assertions and the recognizer limit were preserved. All ten final optimized probe shapes passed. The temporary later-word discovery probe was replaced with a fixed regression: `+49 30 1234` is selected as one shorter number, while adding `5678` changes the selected match to `+49 30 1234 5678`.
 
 ## Admission and shared engine
 

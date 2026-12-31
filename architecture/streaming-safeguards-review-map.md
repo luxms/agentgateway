@@ -39,7 +39,7 @@ These are new-path guarantees, not fixes applied to every existing protocol or t
 ## Still open — do not describe as fixed
 
 - Incremental safe-release frontiers and true lexical boundaries beyond the exact single-rule SSN/SIN/card/email Reject/Mask Chat cells. Legacy windows still cannot repair a previously released sensitive prefix.
-- Remaining built-in masking/detection proofs, ordered multi-rule mutation composition, reasoning masks, arbitrary-rule eligibility and wider latency/retention measurements.
+- Remaining built-in masking/detection proofs, ordered multi-rule mutation composition, reasoning masks, arbitrary-rule eligibility and wider latency/retention measurements. Phone has a [shared resumable evaluator and measured cost contract](streaming-safeguards-phone.md), but scanner commitment, actual per-poll yielding and bounded retained state remain open; it is not a delivered phone streaming fix.
 - Additional protocols, reasoning-detail item identities, tools, final snapshots, remote mutation guards and Realtime lifecycle/mutation behavior.
 - Shared-helper integration with the separate email-token restoration feature and recognizer accuracy changes.
 

@@ -433,6 +433,31 @@ The full suite initially exposed an old SG-06 fixture assumption: 1,024 bare loc
 
 PostgreSQL/Keycloak dependencies were not enabled; internal skips remain possible beyond the six ignored tests. Browser configuration APIs were mocked. GitHub CI remains unreported; these are local checks. No upstream publication, release merge, deployment or production configuration change was performed. Phone commitment, ordered mixed pipelines, reasoning masking, additional protocols/tools/Realtime, remote Buffered mutations and separate token-restoration integration remain open.
 
-### Next detector — phone (design only)
+### Next detector — phone streaming (not admitted)
 
-The [phone contract](streaming-safeguards-phone.md) traces the actual bounded candidate regex and its whole-candidate dynamic-programming evaluator. It distinguishes consumed raw prefixes from returned number spans and recommends reusing the existing evaluator with a persistent raw cursor. Its UTF-8 width, raw-selection, oracle and evaluator-cost gates must pass before admission. Phone remains outside the verified streaming capability; this design is not validation or an accuracy change.
+The [phone contract](streaming-safeguards-phone.md) traces the actual bounded candidate regex and its whole-candidate dynamic-programming evaluator. It distinguishes consumed raw prefixes from returned number spans and recommends reusing the existing evaluator with a persistent raw cursor. Its UTF-8 width, raw-selection, oracle, scheduling and resource gates must pass before admission. The evaluator prerequisite below is implemented; the phone scanner and wire capability remain open. This is not an accuracy change.
+
+
+## S4 phone prerequisite — Shared resumable candidate evaluator
+
+The unchanged candidate regex and whole-candidate evaluation were first extracted in [`f48ebe71`](https://github.com/luxms/agentgateway/commit/f48ebe71). The row-resumable refactor and its tests are in [`af981aa2`](https://github.com/luxms/agentgateway/commit/af981aa2). Complete recognition drains the same engine synchronously; no phone streaming admission, runtime scheduler, schema or UI capability is added by these commits.
+
+Source-backed profiling changed the implementation plan: one complete phone candidate can be too expensive to treat as a single cooperative step. The [phone contract](streaming-safeguards-phone.md) records the optimized baseline and row measurements, methodology, cold-initialization caveat, memory accounting requirements and remaining integration seam. The evaluator now owns or borrows immutable candidate text, preserves the existing reverse-row DP and regional selection, and returns no result before completion. There is one algorithm for both complete evaluation and future resumable use.
+
+### Phone prerequisite validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,021 passed, 0 failed, 7 ignored** across 19 standard harnesses; workspace benches/examples completed successfully |
+| Gateway unit / integration harnesses | **3,087 / 481 passed**; includes eight new fixed phone contracts and four row-state tests |
+| All-target Clippy with the repository's disallowed-method/field checks | Passed with no warnings, Rust 1.100.0 explicitly selected in PATH |
+| Repository `cargo fmt --check` import configuration; `git diff --check` | Passed |
+| Optimized source harness | **12 contract/state tests passed**; manual cost probe passed separately for all ten shapes |
+
+The seventh ignored test is the deliberately manual observational cost probe; it was executed separately in the optimized source harness. All four phone source/test file hashes remained unchanged through final validation.
+
+The optimized source harness verified eight fixed complete-recognizer oracles and four resumable-state tests. Fixed cases cover the consumed raw prefix, genuine start-of-input, all current Unicode space separators, maximum raw width, invalid raw-candidate consumption, established regional spans/scores, later-digit invalidation and an actual later-word DP result change. Resumable tests cover incomplete-result refusal, exact row completion, different caller grouping, borrowed/owned inputs and source lifetime/byte offsets. The probe executed all ten bounded shapes and 19,200 actual warmed row steps; no wall-clock threshold is part of the test suite.
+
+Independent architect and test-engineer reviews found no publication blocker. Future admission must still enforce raw-candidate bounds and retained evaluator accounting, checked absolute offsets, a per-poll row yield including finish/DONE, and complete-source/Buffered/HTTP parity. Cold library initialization remains non-preemptible in this primitive. Phone still uses its existing window path where previously supported, and no incremental Phone Mask is newly admitted. The delivered-fix list remains SG-01–SG-17; this prerequisite is not presented as a fixed streaming phone issue.
+
+UI and public schemas are unchanged; SG-17 UI results remain the latest UI evidence and were not rerun. PostgreSQL/Keycloak dependencies were not enabled; internal skips may exist beyond the ignored count. GitHub CI remains unreported. No upstream publication, release merge, deployment or production configuration change was performed.
