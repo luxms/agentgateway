@@ -2652,9 +2652,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: mode, exact: true }).click();
 		if (mode === 'Enabled') {
-			await expect(
-				page.getByText(/contains only messages Reject guards using built-in/)
-			).toBeVisible();
+			await expect(page.getByText(/contains only messages guards using built-in/)).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
 		}
 		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
@@ -2695,13 +2693,15 @@ for (const builtin of ['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber']) {
 	}
 }
 
-test('streaming guardrail settings reject a combined SSN mask policy', async ({ page }) => {
+test('streaming guardrail settings reject a Mask policy combined with a custom probe', async ({
+	page
+}) => {
 	const config = emptyConfig();
 	(config.llm as Record<string, unknown>).policies = {
 		guardrails: {
 			response: [
 				{ regex: { action: 'mask', rules: [{ builtin: 'ssn' }] } },
-				{ regex: { action: 'reject', rules: [{ builtin: 'email' }] } }
+				{ regex: { action: 'reject', rules: [{ pattern: 'secret' }] } }
 			]
 		}
 	};
@@ -2765,7 +2765,7 @@ test('streaming guardrail edits reject unsupported response masks but preserve r
 	(config.llm as Record<string, unknown>).policies = {
 		guardrails: {
 			streaming: 'Enabled',
-			response: [{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } }]
+			response: [{ regex: { action: 'reject', rules: [{ pattern: 'secret' }] } }]
 		}
 	};
 	const gateway = await mockGateway(page, config);
@@ -2796,7 +2796,7 @@ test('streaming guardrail edits reject unsupported response masks but preserve r
 			streaming: 'Enabled',
 			request: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }],
 			response: [
-				{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } },
+				{ regex: { action: 'reject', rules: [{ pattern: 'secret' }] } },
 				{ regex: { action: 'reject', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
 			]
 		}
@@ -3117,9 +3117,7 @@ test('streaming guardrail settings preserve multiple Reject guards and precedenc
 	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
 	await expect(
-		page.getByText(
-			/Multiple Reject guards keep configuration-order precedence. If a later guard matches/
-		)
+		page.getByText(/Guards keep configuration-order precedence. If a later Reject matches/)
 	).toBeVisible();
 	await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
@@ -3150,9 +3148,7 @@ for (const action of [undefined, 'mask']) {
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
 		await expect(page.getByText(/configured order across guards/)).toBeVisible();
-		await expect(
-			page.getByText(/Mixing Mask with Reject or Audit is not yet supported/)
-		).toBeVisible();
+		await expect(page.getByText(/Mask, Reject and Audit can be combined/)).toBeVisible();
 		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
@@ -3182,6 +3178,60 @@ test('streaming response guard editor appends a separate Mask guard', async ({ p
 				first,
 				{ regex: { action: 'mask', rules: [{ builtin: 'email' }, { builtin: 'phoneNumber' }] } }
 			]
+		}
+	});
+});
+
+for (const [label, actions] of [
+	['mask-reject-audit', ['mask', 'reject', 'audit']],
+	['reject-mask-audit', ['reject', 'mask', 'audit']],
+	['audit-mask-reject', ['audit', 'mask', 'reject']],
+	['default-mask-audit', [undefined, 'audit']],
+	['single-audit', ['audit']],
+	['duplicate-audit', ['audit', 'audit']]
+] as const) {
+	test(`streaming guardrail settings preserve mixed built-in sequence (${label})`, async ({
+		page
+	}) => {
+		const config = emptyConfig();
+		const response = actions.map(action => ({
+			regex: {
+				...(action ? { action } : {}),
+				rules: [{ builtin: 'email' }, { builtin: 'ssn' }, { builtin: 'email' }]
+			}
+		}));
+		(config.llm as Record<string, unknown>).policies = { guardrails: { response } };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		await expect(page.getByText(/including earlier Mask and Audit results/)).toBeVisible();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { streaming: 'Enabled', response }
+		});
+	});
+}
+
+test('streaming response guard editor appends Mask after an Audit guard', async ({ page }) => {
+	const config = emptyConfig();
+	const first = { regex: { action: 'audit', rules: [{ builtin: 'email' }] } };
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: { streaming: 'Enabled', response: [first] }
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Add response guard' }).click();
+	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
+	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+		guardrails: {
+			streaming: 'Enabled',
+			response: [first, { regex: { action: 'mask', rules: [{ builtin: 'email' }] } }]
 		}
 	});
 });
