@@ -433,7 +433,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	}
 
 	const responses = policy.response ?? [];
-	const builtinsFor = (selected: 'messages' | 'toolInput') =>
+	const scopedBuiltins =
 		responses.length > 0 &&
 		responses.every(guard => {
 			const scope = valueRecord(guard).scope;
@@ -446,17 +446,19 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 						String(valueRecord(rule).builtin)
 					)
 				) &&
-				((scope === undefined && selected === 'messages') ||
-					(Array.isArray(scope) && scope.length > 0 && scope.every(item => item === selected)))
+				(scope === undefined ||
+					(Array.isArray(scope) &&
+						scope.length > 0 &&
+						scope.every(item => item === 'messages' || item === 'toolInput')))
 			);
 		});
-	if (builtinsFor('toolInput') || builtinsFor('messages')) return null;
+	if (scopedBuiltins) return null;
 	const scopedIndex = responses.findIndex(guard => {
 		const scope = valueRecord(guard).scope;
 		return Array.isArray(scope) && scope.some(item => item !== 'messages');
 	});
 	if (scopedIndex >= 0)
-		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Chat supports toolInput-only built-in sequences; mixed scopes and custom tool regex require Buffered.`;
+		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Chat supports messages/toolInput built-in sequences; custom tool regex requires Buffered.`;
 
 	const index = (policy.response ?? []).findIndex(
 		guard =>
@@ -637,12 +639,13 @@ function StreamingGuardDrawer(props: {
 							transcripts and continuation protocols remain unsupported.
 						</p>
 						<p>
-							Chat ToolInput-only built-in guards inspect decoded string values in function
+							Chat built-in guards with toolInput scope inspect decoded string values in function
 							arguments after their choice finishes. Each call must fit the buffer budget; an
 							unfinished call holds later events in wire order. Safe earlier message events can pass
 							unchanged. Object keys and numeric values are preserved. Signed calls cannot be
-							masked. Set the guard's YAML scope to [toolInput]; mixed message/tool scopes and
-							custom tool regex require Buffered. Other native tool APIs remain unsupported.
+							masked. Set the guard's YAML scope to [toolInput] or [messages, toolInput]. Separate
+							message and tool guards retain configuration order and one outcome per guard. Custom
+							tool regex requires Buffered. Other native tool APIs remain unsupported.
 						</p>
 						<p>
 							Guards keep configuration-order precedence. If a later Reject matches first, output

@@ -6363,7 +6363,7 @@
           "const": "toolOutput"
         },
         {
-          "description": "Tool call arguments.\n\nOrdinary Completions guards inspect opaque encoded arguments as one string,\nso a mask may produce invalid JSON. Supported streaming Chat tool guards instead inspect decoded JSON string values\nand re-encode changed arguments: local rules in Buffered, or ToolInput-only\nbuilt-in sequences in Enabled.\nobject keys and non-string values are not inspected.",
+          "description": "Tool call arguments.\n\nOrdinary Completions guards inspect opaque encoded arguments as one string,\nso a mask may produce invalid JSON. Supported streaming Chat tool guards instead inspect decoded JSON string values\nand re-encode changed arguments: local rules in Buffered, or scoped built-in\nsequences in Enabled. Messages and ToolInput can share ordered guards.\nObject keys and non-string values are not inspected.",
           "type": "string",
           "const": "toolInput"
         }

@@ -2993,12 +2993,7 @@ for (const scope of [['toolInput'], ['messages', 'toolInput']]) {
 		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
-		if (scope.length === 1) {
-			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
-		} else {
-			await expect(page.getByText(/uses a scope unsupported by Enabled inspection/)).toBeVisible();
-			await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
-		}
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Buffered', exact: true }).click();
 		await expect(
@@ -3396,7 +3391,7 @@ for (const action of ['mask', 'reject', 'audit']) {
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
 		await expect(
-			page.getByText(/Chat ToolInput-only built-in guards inspect decoded string values/)
+			page.getByText(/Chat built-in guards with toolInput scope inspect decoded string values/)
 		).toBeVisible();
 		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
 		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
@@ -3406,3 +3401,57 @@ for (const action of ['mask', 'reject', 'audit']) {
 		});
 	});
 }
+
+for (const action of ['mask', 'reject', 'audit']) {
+	test(`Enabled Chat mixed scopes preserve guard order (${action})`, async ({ page }) => {
+		const config = emptyConfig();
+		const original = {
+			response: [
+				{ scope: ['toolInput'], regex: { action: 'audit', rules: [{ builtin: 'phoneNumber' }] } },
+				{
+					scope: ['messages', 'toolInput', 'messages'],
+					regex: { action, rules: [{ builtin: 'email' }, { builtin: 'email' }] }
+				},
+				{ regex: { action: 'reject', rules: [{ builtin: 'ssn' }] } }
+			]
+		};
+		(config.llm as Record<string, unknown>).policies = { guardrails: original };
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/guardrails');
+		await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+		await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+		await expect(
+			page.getByText(/message and tool guards retain configuration order/)
+		).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeEnabled();
+		await page.getByRole('button', { name: 'Save streaming inspection' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
+			guardrails: { ...original, streaming: 'Enabled' }
+		});
+	});
+}
+
+test('Enabled Chat mixed scopes reject a custom tool regex', async ({ page }) => {
+	const config = emptyConfig();
+	(config.llm as Record<string, unknown>).policies = {
+		guardrails: {
+			response: [
+				{ regex: { action: 'audit', rules: [{ builtin: 'email' }] } },
+				{
+					scope: ['messages', 'toolInput'],
+					regex: { action: 'reject', rules: [{ pattern: 'secret.*END' }] }
+				}
+			]
+		}
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/guardrails');
+	await page.getByRole('button', { name: 'Edit streaming inspection' }).click();
+	await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
+	await page.getByRole('option', { name: 'Enabled', exact: true }).click();
+	await expect(page.getByText(/custom tool regex requires Buffered/)).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Save streaming inspection' })).toBeDisabled();
+	expect(gateway.postedConfigs).toHaveLength(0);
+});
