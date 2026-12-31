@@ -22,10 +22,10 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and ordered built-in pipelines, mixed-action settlement and global Audit retirement implemented; broader protocol/helper integration remains open |
-| S3 | Explicit Buffered execution | Local and remote Chat Completions/messages guards implemented and locally validated below; additional representations remain open |
-| S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for streamed Chat; reasoning mutation, remote/custom and broader protocol cells remain open |
-| S5 | Additional protocols, tools and Realtime | Planned per capability cell |
+| S2 | Small protocol/channel/release helpers | Shared bounded SSE scheduling/replay, Chat and Responses identities, SSN/SIN/card/email/phone commitments, ordered pipelines and semantic-error reporting implemented; other protocol/helper integration remains open |
+| S3 | Explicit Buffered execution | Local and remote messages-scope guards implemented for Chat Completions and native Responses and locally validated below; native Messages reference in progress |
+| S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for Chat and native Responses; Chat reasoning mutation, remote/custom and other protocol cells remain open |
+| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages](streaming-safeguards-messages.md) next; Gemini, structured tools, Realtime and separate token-restoration integration remain open |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
 Implement stages in small independently reviewable commits. A stage may be split further; tests and truthful capability declarations ship with the behavior they describe.
