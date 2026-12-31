@@ -2654,7 +2654,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		if (mode === 'Enabled') {
 			await expect(
 				page.getByText(
-					/contains exactly one built-in SSN, Canadian SIN or credit-card rule using Reject or Mask/
+					/contains exactly one built-in SSN, Canadian SIN, credit-card or email rule using Reject or Mask/
 				)
 			).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
@@ -2672,7 +2672,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-for (const builtin of ['ssn', 'caSin', 'creditCard']) {
+for (const builtin of ['ssn', 'caSin', 'creditCard', 'email']) {
 	for (const action of [undefined, 'mask']) {
 		test(`streaming guardrail settings allow a single ${builtin} mask (${action ?? 'implicit'})`, async ({
 			page
@@ -2736,10 +2736,10 @@ test('streaming guardrail settings reject mixed SSN and SIN rules in one mask gu
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-test('streaming guardrail settings reject an existing implicit mask', async ({ page }) => {
+test('streaming guardrail settings reject an unsupported implicit phone mask', async ({ page }) => {
 	const config = emptyConfig();
 	(config.llm as Record<string, unknown>).policies = {
-		guardrails: { response: [{ regex: { rules: [{ builtin: 'email' }] } }] }
+		guardrails: { response: [{ regex: { rules: [{ builtin: 'phoneNumber' }] } }] }
 	};
 	const gateway = await mockGateway(page, config);
 	await page.goto('/llm/guardrails');
@@ -2758,7 +2758,7 @@ test('streaming guardrail settings reject an existing implicit mask', async ({ p
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-test('streaming guardrail edits reject response masks but preserve request masks', async ({
+test('streaming guardrail edits reject unsupported response masks but preserve request masks', async ({
 	page
 }) => {
 	const config = emptyConfig();
@@ -2767,6 +2767,8 @@ test('streaming guardrail edits reject response masks but preserve request masks
 	await page.goto('/llm/guardrails');
 	await page.getByRole('button', { name: 'Add response guard' }).click();
 	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('button', { name: 'Email', exact: true }).click();
+	await page.getByRole('button', { name: 'Phone', exact: true }).click();
 	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
 	await expect(page.getByRole('radio', { name: 'Mask', exact: true })).toBeChecked();
 	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
@@ -2789,7 +2791,7 @@ test('streaming guardrail edits reject response masks but preserve request masks
 		guardrails: {
 			streaming: 'Enabled',
 			request: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }],
-			response: [{ regex: { action: 'reject', rules: [{ builtin: 'email' }] } }]
+			response: [{ regex: { action: 'reject', rules: [{ builtin: 'phoneNumber' }] } }]
 		}
 	});
 });
@@ -2936,7 +2938,9 @@ for (const unpromotedSibling of [false, true]) {
 	}) => {
 		const config = emptyConfig();
 		const llm = config.llm as Record<string, unknown>;
-		const original = { response: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }] };
+		const original = {
+			response: [{ regex: { action: 'mask', rules: [{ builtin: 'phoneNumber' }] } }]
+		};
 		llm.policies = { guardrails: original };
 		llm.models = [
 			{ name: 'promoted', provider: 'openAI', guardrails: { streaming: 'Buffered' } },
@@ -2977,13 +2981,15 @@ test('response guard editor permits masks promoted to Buffered by every model', 
 	await page.goto('/llm/guardrails');
 	await page.getByRole('button', { name: 'Add response guard' }).click();
 	await page.getByRole('button', { name: 'Built-in detectors', exact: true }).click();
+	await page.getByRole('button', { name: 'Email', exact: true }).click();
+	await page.getByRole('button', { name: 'Phone', exact: true }).click();
 	await page.getByRole('radiogroup', { name: 'Action' }).getByText('Mask', { exact: true }).click();
 	await page.getByRole('button', { name: 'Save guard', exact: true }).click();
 	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 	expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
 		guardrails: {
 			streaming: 'Enabled',
-			response: [{ regex: { action: 'mask', rules: [{ builtin: 'email' }] } }]
+			response: [{ regex: { action: 'mask', rules: [{ builtin: 'phoneNumber' }] } }]
 		}
 	});
 });
