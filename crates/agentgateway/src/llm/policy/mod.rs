@@ -443,6 +443,39 @@ pub struct VerifiedBuiltinGuard {
 	pub(crate) action: VerifiedAction,
 }
 
+/// Ordered messages Reject guards sharing the same reviewed built-in scanners.
+/// Membership remains per configured guard, even when detectors or guards repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinRejectGuards {
+	pub(crate) guards: Arc<[StreamingBuiltins]>,
+	pub(crate) detectors: StreamingBuiltins,
+}
+
+impl VerifiedBuiltinRejectGuards {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		if guards.len() < 2 {
+			return None;
+		}
+		let mut detectors = StreamingBuiltins::empty();
+		let mut members = Vec::with_capacity(guards.len());
+		for guard in guards {
+			if !matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Reject))
+			{
+				return None;
+			}
+			let capability = guard.verified_builtin()?;
+			for detector in capability.detectors.iter() {
+				detectors.insert(detector);
+			}
+			members.push(capability.detectors);
+		}
+		Some(Self {
+			guards: members.into(),
+			detectors,
+		})
+	}
+}
+
 /// A request-specific plan, admitted before the provider is called.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum StreamingResponseGuardPlan {
@@ -451,6 +484,8 @@ pub enum StreamingResponseGuardPlan {
 	Windowed,
 	/// One messages guard: built-in Reject rules, or ordered built-in Mask rules.
 	VerifiedChatBuiltin(VerifiedBuiltinGuard),
+	/// Multiple built-in Reject guards with configuration-order verdict precedence.
+	VerifiedChatBuiltinRejects(VerifiedBuiltinRejectGuards),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
@@ -2991,7 +3026,7 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 
 impl ResponseGuard {
 	/// Reject deduplicates built-in detectors; Mask preserves raw order and duplicates.
-	/// Arbitrary regexes, Audit and multiple-guard pipelines remain outside.
+	/// Arbitrary regexes and Audit remain outside; multiple Reject guards compile separately.
 	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
 		if self.scope.is_empty()
 			|| self

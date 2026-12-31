@@ -3607,36 +3607,39 @@ impl AIProvider {
 		let inspect_windows = match &response_policies.streaming_prompt_guard {
 			policy::StreamingResponseGuardPlan::Disabled
 			| policy::StreamingResponseGuardPlan::Buffered { .. }
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_) => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
-		let verified_builtin =
-			if let policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) =
-				&response_policies.streaming_prompt_guard
-			{
-				let [guard] = response_policies.prompt_guard.as_slice() else {
-					return Err(AIError::UnsupportedConversion(strng::literal!(
-						"invalid admitted incremental built-in guard policy"
-					)));
+		let verified_builtin = match &response_policies.streaming_prompt_guard {
+			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)) => {
+				let matches_policy = match plan {
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
+						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
+						policy::VerifiedBuiltinRejectGuards::from_guards(&response_policies.prompt_guard)
+							.as_ref()
+							== Some(capability)
+					},
+					_ => unreachable!(),
 				};
-				if input_format != InputFormat::Completions
-					|| !streaming
-					|| guard.verified_builtin().as_ref() != Some(capability)
-				{
+				if input_format != InputFormat::Completions || !streaming || !matches_policy {
 					return Err(AIError::UnsupportedConversion(strng::literal!(
 						"invalid admitted incremental built-in guard policy"
 					)));
 				}
 				Some((
-					capability.clone(),
-					guard.clone(),
+					plan.clone(),
+					response_policies.prompt_guard.clone(),
 					guardrail_log.clone(),
 					req_snapshot.clone(),
 					resp.extensions().get::<LLMContext>().cloned().map(Arc::new),
 				))
-			} else {
-				None
-			};
+			},
+			_ => None,
+		};
 
 		let evaluators = if inspect_windows
 			&& !response_policies.prompt_guard.is_empty()
@@ -3705,21 +3708,39 @@ impl AIProvider {
 			}
 		};
 
-		let mut resp = if let Some((capability, guard, guard_log, original, context)) = verified_builtin
-		{
+		let mut resp = if let Some((plan, guards, guard_log, original, context)) = verified_builtin {
 			translated.map(|body| {
-				body.transform_stream(|body| {
-					GuardedSseBody::verified_builtin(
-						body,
-						guard,
-						capability,
-						client.clone(),
-						guard_log,
-						original,
-						context,
-						buffer,
-						None,
-					)
+				body.transform_stream(|body| match plan {
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
+						GuardedSseBody::verified_builtin(
+							body,
+							guards
+								.into_iter()
+								.next()
+								.expect("validated singleton guard"),
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
+						GuardedSseBody::verified_builtin_rejects(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					_ => unreachable!(),
 				})
 			})
 		} else if evaluators.is_empty() {

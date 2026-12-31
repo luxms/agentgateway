@@ -1,4 +1,4 @@
-//! Ordered original-wire commitments for built-in Reject sets and singleton Mask guards.
+//! Original-wire commitments for built-in Reject guards and ordered Mask rules.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -14,6 +14,7 @@ pub(super) use ordered_observer::{
 };
 use serde_json::Value;
 
+use super::VerifiedBuiltinRejectGuards;
 use super::chat_events::{ChatEventState, FIELDS};
 use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins};
 use super::streaming_finite::extend_component;
@@ -148,11 +149,41 @@ struct ActiveEvent {
 	last_finished: Option<Key>,
 }
 
+/// Stable detector slots share work, while rejection priority remains raw guard order.
+struct RejectGuardOrder {
+	first_guard: [usize; 5],
+	tentative: Option<usize>,
+	cleanup_pending: bool,
+	cleanup_after: Option<Key>,
+}
+impl RejectGuardOrder {
+	fn new(capability: &VerifiedBuiltinRejectGuards) -> Self {
+		let mut first_guard = [usize::MAX; 5];
+		for (index, members) in capability.guards.iter().enumerate() {
+			for detector in members.iter() {
+				first_guard[detector as usize] = first_guard[detector as usize].min(index);
+			}
+		}
+		Self {
+			first_guard,
+			tentative: None,
+			cleanup_pending: false,
+			cleanup_after: None,
+		}
+	}
+	fn needed(&self, detector: StreamingBuiltin) -> bool {
+		self
+			.tentative
+			.is_none_or(|candidate| self.first_guard[detector as usize] < candidate)
+	}
+}
+
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
 	detectors: StreamingBuiltins,
 	ordered_mask: Option<Arc<[StreamingBuiltin]>>,
+	reject_guards: Option<RejectGuardOrder>,
 	pipeline_records: usize,
 	limit: usize,
 	wire_limit: usize,
@@ -188,6 +219,7 @@ impl CommittedChatInspection {
 			action,
 			detectors,
 			ordered_mask: None,
+			reject_guards: None,
 			pipeline_records: 0,
 			limit,
 			wire_limit: limit
@@ -227,6 +259,80 @@ impl CommittedChatInspection {
 		inspection
 	}
 
+	pub(super) fn new_reject_guards(
+		limit: usize,
+		capability: VerifiedBuiltinRejectGuards,
+	) -> Result<Self, crate::http::Error> {
+		if capability.guards.len() < 2
+			|| capability
+				.guards
+				.len()
+				.checked_mul(96)
+				.is_none_or(|charge| charge > limit)
+		{
+			return Err(error("verified Chat guard metadata budget exceeded"));
+		}
+		let mut inspection = Self::new(limit, capability.detectors, VerifiedAction::Reject);
+		inspection.reject_guards = Some(RejectGuardOrder::new(&capability));
+		Ok(inspection)
+	}
+
+	pub(super) fn suppressing(&self) -> bool {
+		self
+			.reject_guards
+			.as_ref()
+			.is_some_and(|order| order.tentative.is_some())
+	}
+	pub(super) fn rejection_winner(&self) -> Option<usize> {
+		self
+			.reject_guards
+			.as_ref()
+			.and_then(|order| order.tentative)
+			.filter(|index| *index == 0 || (self.eof_validated && !self.has_active()))
+	}
+	fn note_rejection(&mut self, detector: StreamingBuiltin) -> bool {
+		let Some(order) = &mut self.reject_guards else {
+			return true;
+		};
+		let candidate = order.first_guard[detector as usize];
+		order.tentative = Some(order.tentative.map_or(candidate, |old| old.min(candidate)));
+		order.cleanup_pending = true;
+		order.cleanup_after = None;
+		order.tentative == Some(0)
+	}
+	/// Drop one lifetime channel's obsolete contexts per scheduler step before more input.
+	fn cleanup_reject_channel(&mut self) -> Result<bool, crate::http::Error> {
+		let Some(order) = self
+			.reject_guards
+			.as_mut()
+			.filter(|order| order.cleanup_pending)
+		else {
+			return Ok(false);
+		};
+		let next = match order.cleanup_after {
+			Some(key) => self.channels.range((Excluded(key), Unbounded)).next(),
+			None => self.channels.first_key_value(),
+		}
+		.map(|(key, _)| *key);
+		let Some(key) = next else {
+			order.cleanup_pending = false;
+			return Ok(false);
+		};
+		order.cleanup_after = Some(key);
+		let channel = self.channels.get_mut(&key).expect("cleanup channel");
+		let before = channel.text.retained_len();
+		for (index, detector) in self.detectors.iter().enumerate() {
+			if !order.needed(detector) {
+				let state = channel.text.member_mut(index);
+				state.deactivate(state.observed());
+			}
+		}
+		self.associations -= channel.waiters.len();
+		channel.waiters.clear();
+		self.account_channel(key, before)?;
+		Ok(true)
+	}
+
 	#[cfg(test)]
 	pub(super) fn has_pending_card(&self) -> bool {
 		self.channels.values().any(|channel| {
@@ -251,6 +357,9 @@ impl CommittedChatInspection {
 
 	pub(super) fn has_active(&self) -> bool {
 		self.active.is_some()
+			|| self.reject_guards.as_ref().is_some_and(|order| {
+				order.cleanup_pending || (order.tentative.is_some() && !self.events.is_empty())
+			})
 	}
 
 	/// Admit exactly one decoder-confirmed unit. No later event is admitted while it is active.
@@ -325,6 +434,11 @@ impl CommittedChatInspection {
 							std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
 							std::collections::btree_map::Entry::Vacant(entry) => {
 								let mut channel = Channel::new(self.detectors);
+								if let Some(order) = &self.reject_guards {
+									for (index, detector) in self.detectors.iter().enumerate() {
+										if !order.needed(detector) { channel.text.member_mut(index).deactivate(0); }
+									}
+								}
 								if let Some(order) = &self.ordered_mask {
 									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(self.limit, order.clone())?));
 								}
@@ -354,8 +468,10 @@ impl CommittedChatInspection {
 								source: channel.text.observed()..end,
 							});
 						}
-						channel.waiters.push_back((end, id));
-						self.associations += 1;
+						if self.reject_guards.as_ref().is_none_or(|order| order.tentative.is_none()) {
+							channel.waiters.push_back((end, id));
+							self.associations += 1;
+						}
 						fields.push_back(ActiveField {
 							key,
 							choice_position: text.choice_position,
@@ -376,7 +492,7 @@ impl CommittedChatInspection {
 			RetainedEvent {
 				wire: self.last_wire_end..wire_end,
 				mask,
-				unresolved: fields.len(),
+				unresolved: if self.suppressing() { 0 } else { fields.len() },
 				complete: !active,
 				terminal,
 			},
@@ -463,6 +579,9 @@ impl CommittedChatInspection {
 
 	fn member_budget(&self, key: Key, index: usize) -> Result<usize, crate::http::Error> {
 		let channel = &self.channels[&key];
+		if matches!(channel.text.member(index), ChannelState::Inactive { .. }) {
+			return Ok(usize::MAX);
+		}
 		if self.detectors.len() == 1 {
 			return self.channel_budget(channel.text.retained_len());
 		}
@@ -529,6 +648,18 @@ impl CommittedChatInspection {
 
 	/// One bounded semantic step. A phone row requests a yield before any other semantic work.
 	pub(super) fn advance(&mut self) -> Result<Advance, crate::http::Error> {
+		if self.suppressing()
+			&& self
+				.events
+				.first_key_value()
+				.is_some_and(|(id, _)| self.active.as_ref().is_none_or(|active| active.id != *id))
+		{
+			self.events.pop_first();
+			return Ok(Advance::Continue);
+		}
+		if self.cleanup_reject_channel()? {
+			return Ok(Advance::Continue);
+		}
 		let Some(mut active) = self.active.take() else {
 			return Ok(Advance::Continue);
 		};
@@ -541,6 +672,23 @@ impl CommittedChatInspection {
 		}
 		let mut outcome = Advance::Continue;
 		if let Some(pending) = active.pending_channel {
+			if !self.channels[&pending.key]
+				.text
+				.member(pending.detector_index)
+				.has_pending_work()
+			{
+				active.pending_channel = None;
+				if pending.finishing
+					&& self.finish_members(
+						pending.key,
+						pending.detector_index + 1,
+						&mut active.pending_channel,
+					)? {
+					return Ok(Advance::Rejected);
+				}
+				self.active = Some(active);
+				return Ok(Advance::Continue);
+			}
 			let before = self.channels[&pending.key].text.retained_len();
 			let budget = self.member_budget(pending.key, pending.detector_index)?;
 			#[cfg(test)]
@@ -587,7 +735,21 @@ impl CommittedChatInspection {
 			}
 			self.account_channel(pending.key, before)?;
 			if progress.rejected {
-				return Ok(Advance::Rejected);
+				let detector = self
+					.detectors
+					.iter()
+					.nth(pending.detector_index)
+					.expect("pending detector");
+				if self.note_rejection(detector) {
+					return Ok(Advance::Rejected);
+				}
+				active.pending_channel = pending.finishing.then_some(pending);
+				self.active = Some(active);
+				return Ok(if progress.evaluated_row {
+					Advance::WorkYield
+				} else {
+					Advance::Continue
+				});
 			}
 			if active.pending_channel.is_none()
 				&& pending.finishing
@@ -678,6 +840,12 @@ impl CommittedChatInspection {
 					context_retained: false,
 				},
 			);
+			let target = channel
+				.text
+				.member(field.detector_index)
+				.observed()
+				.checked_add(part.len() as u64)
+				.ok_or_else(|| error("verified Chat detector source offset overflow"))?;
 			let blocked = match self.action {
 				VerifiedAction::Reject => channel
 					.text
@@ -698,6 +866,12 @@ impl CommittedChatInspection {
 					false
 				},
 			};
+			if blocked && self.reject_guards.is_some() {
+				channel
+					.text
+					.member_mut(field.detector_index)
+					.deactivate(target);
+			}
 			if channel.text.has_pending_work() {
 				active.pending_channel = Some(PendingChannel {
 					key: field.key,
@@ -707,7 +881,7 @@ impl CommittedChatInspection {
 			}
 			self.inspected_text = true;
 			self.account_channel(field.key, before)?;
-			if blocked {
+			if blocked && self.note_rejection(detector) {
 				return Ok(Advance::Rejected);
 			}
 			self.resolve(field.key);
@@ -796,15 +970,13 @@ impl CommittedChatInspection {
 					context_retained: false,
 				},
 			);
+			let mut rejected = false;
 			match self.action {
 				VerifiedAction::Reject => {
-					if channel
+					rejected = channel
 						.text
 						.member_mut(index)
-						.finish_reject(budget, candidate_limit)?
-					{
-						return Ok(true);
-					}
+						.finish_reject(budget, candidate_limit)?;
 				},
 				VerifiedAction::Mask => {
 					let edits = channel
@@ -827,6 +999,17 @@ impl CommittedChatInspection {
 				});
 			}
 			self.account_channel(key, before)?;
+			if rejected {
+				if self.note_rejection(detector) {
+					return Ok(true);
+				}
+				*pending = Some(PendingChannel {
+					key,
+					finishing: true,
+					detector_index: index,
+				});
+				return Ok(false);
+			}
 			if pending.is_some() {
 				self.resolve(key);
 				return Ok(false);
@@ -844,6 +1027,9 @@ impl CommittedChatInspection {
 	}
 
 	fn resolve(&mut self, key: Key) {
+		if self.suppressing() {
+			return;
+		}
 		let channel = self.channels.get_mut(&key).expect("registered channel");
 		while channel
 			.waiters
@@ -866,6 +1052,9 @@ impl CommittedChatInspection {
 		wire_base: u64,
 		wire: &[u8],
 	) -> Result<Option<PreparedRelease>, crate::http::Error> {
+		if self.suppressing() {
+			return Ok(None);
+		}
 		let mut ids = Vec::new();
 		let mut replacements = Vec::new();
 		let mut output_bytes = 0usize;

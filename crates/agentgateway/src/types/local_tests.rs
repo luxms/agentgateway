@@ -3550,3 +3550,39 @@ fn verified_reject_set_inherits_mode_without_combining_distinct_guards() {
 		"different guards keep ordered outcomes"
 	);
 }
+
+#[test]
+fn multi_reject_inherited_guards_keep_configured_rejection_precedence() {
+	use llm::policy::{PromptGuard, VerifiedBuiltinRejectGuards};
+	let parse = |builtin, body| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":[{
+			"regex":{"action":"reject","rules":[{"builtin":builtin}]},
+			"rejection":{"body":body}
+		}]}))
+		.unwrap()
+	};
+	let merged = super::merge_prompt_guards(
+		Some(parse("email", "global rejection")),
+		Some(parse("ssn", "model rejection")),
+	)
+	.unwrap()
+	.unwrap();
+	let compiled = VerifiedBuiltinRejectGuards::from_guards(&merged.response).unwrap();
+	assert_eq!(compiled.guards.len(), 2);
+	assert_eq!(
+		compiled.guards[0],
+		llm::policy::StreamingBuiltin::Email.into()
+	);
+	assert_eq!(
+		compiled.guards[1],
+		llm::policy::StreamingBuiltin::Ssn.into()
+	);
+	assert_eq!(
+		merged.response[0].rejection.body.as_ref(),
+		b"global rejection"
+	);
+	assert_eq!(
+		merged.response[1].rejection.body.as_ref(),
+		b"model rejection"
+	);
+}

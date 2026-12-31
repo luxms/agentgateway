@@ -1,7 +1,7 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
 //! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
-//! and the explicitly selected built-in Reject-set and singleton Mask Chat capabilities.
+//! and the explicitly selected built-in Reject and ordered Mask Chat capabilities.
 //!
 //! Legacy **windowed guardrail evaluation**:
 //!
@@ -47,6 +47,7 @@ use super::streaming_chat::{self, ChatTextField};
 use super::streaming_committed_chat::{Advance, CommittedChatInspection, PreparedRelease};
 use super::{
 	FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinGuard,
+	VerifiedBuiltinRejectGuards,
 };
 use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
@@ -468,10 +469,22 @@ struct WindowInspection {
 	threshold: usize,
 }
 
+/// Keep singleton accounting unchanged; multiple Reject guards settle together in raw order.
+enum VerifiedGuardRecords {
+	Single {
+		guard: Box<ResponseGuard>,
+		metric: StreamGuardMetric,
+	},
+	Rejects {
+		guards: Vec<ResponseGuard>,
+		client: PolicyClient,
+		recorded: bool,
+	},
+}
+
 struct VerifiedChat {
 	inspection: CommittedChatInspection,
-	guard: ResponseGuard,
-	metric: StreamGuardMetric,
+	records: VerifiedGuardRecords,
 	guardrail_log: GuardrailLog,
 	original: Option<Arc<RequestSnapshot>>,
 	llm: Option<Arc<LLMContext>>,
@@ -479,30 +492,83 @@ struct VerifiedChat {
 
 impl VerifiedChat {
 	fn record(&mut self, action: GuardrailAction) {
-		if self.metric.worst_action.is_none() {
+		match &mut self.records {
+			VerifiedGuardRecords::Single { guard, metric } => {
+				if metric.worst_action.is_none() {
+					super::record_guardrail(
+						Some(&self.guardrail_log),
+						GuardrailPhase::Response,
+						guard.kind.name(),
+						action,
+						None,
+					);
+					metric.observe_action(action);
+				}
+			},
+			VerifiedGuardRecords::Rejects { .. } => {
+				debug_assert_eq!(action, GuardrailAction::Allow);
+				self.settle_reject_guards(None);
+			},
+		}
+	}
+	fn settle_reject_guards(&mut self, winner: Option<usize>) {
+		let VerifiedGuardRecords::Rejects {
+			guards,
+			client,
+			recorded,
+		} = &mut self.records
+		else {
+			return;
+		};
+		if *recorded {
+			return;
+		}
+		for (index, guard) in guards
+			.iter()
+			.enumerate()
+			.take(winner.map_or(guards.len(), |index| index + 1))
+		{
+			let action = if winner == Some(index) {
+				GuardrailAction::Reject
+			} else {
+				GuardrailAction::Allow
+			};
 			super::record_guardrail(
 				Some(&self.guardrail_log),
 				GuardrailPhase::Response,
-				self.guard.kind.name(),
+				guard.kind.name(),
 				action,
 				None,
 			);
-			self.metric.observe_action(action);
+			Policy::record_guardrail_trip(client, GuardrailPhase::Response, action);
 		}
+		*recorded = true;
 	}
-
+	fn record_empty_completion(&self) -> bool {
+		matches!(self.records, VerifiedGuardRecords::Rejects { .. })
+	}
 	fn blocked(&mut self) -> StreamingGuardrailOutcome {
-		self.record(GuardrailAction::Reject);
-		let body = self
-			.guard
+		let winner = self.inspection.rejection_winner();
+		if matches!(self.records, VerifiedGuardRecords::Rejects { .. }) {
+			self.settle_reject_guards(Some(winner.expect("settled ordered rejection")));
+		} else {
+			self.record(GuardrailAction::Reject);
+		}
+		let guard = match &self.records {
+			VerifiedGuardRecords::Single { guard, .. } => guard.as_ref(),
+			VerifiedGuardRecords::Rejects { guards, .. } => {
+				&guards[winner.expect("settled ordered rejection")]
+			},
+		};
+		let body = guard
 			.rejection
 			.render_body(
 				GuardrailPhase::Response,
-				self.guard.kind.name(),
+				guard.kind.name(),
 				None,
 				super::webhook::EvaluationContext::response(self.original.as_deref(), self.llm.as_deref()),
 			)
-			.unwrap_or_else(|| self.guard.rejection.body.clone());
+			.unwrap_or_else(|| guard.rejection.body.clone());
 		StreamingGuardrailOutcome::Blocked(body)
 	}
 }
@@ -657,10 +723,85 @@ impl GuardedSseBody {
 				Some(order) => CommittedChatInspection::new_ordered_mask(buffer_limit, order),
 				None => CommittedChatInspection::new(buffer_limit, capability.detectors, capability.action),
 			},
-			guard,
-			metric: StreamGuardMetric {
+			records: VerifiedGuardRecords::Single {
+				guard: Box::new(guard),
+				metric: StreamGuardMetric {
+					client,
+					worst_action: None,
+				},
+			},
+			guardrail_log,
+			original,
+			llm,
+		}));
+		body
+	}
+
+	/// Ordered pure Reject guards share detector work and settle the first configured match.
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_builtin_rejects(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinRejectGuards,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> agent_http::RawBody {
+		agent_http::RawBody::new(Self::configured_verified_builtin_rejects(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+		))
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn configured_verified_builtin_rejects(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinRejectGuards,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
+		// Raw guard count includes duplicate groups: deduplicating scanner work must not
+		// evade the guard ledger/log metadata bound. Check before new runtime allocation.
+		if guards.len() != capability.guards.len()
+			|| guards.len() < 2
+			|| guards
+				.len()
+				.checked_mul(96)
+				.is_none_or(|charge| charge > buffer_limit)
+		{
+			body.state = GuardedBodyState::Failed(inspection_error(
+				"verified Chat guard metadata budget exceeded",
+			));
+			return body;
+		}
+		let inspection = match CommittedChatInspection::new_reject_guards(buffer_limit, capability) {
+			Ok(inspection) => inspection,
+			Err(error) => {
+				body.state = GuardedBodyState::Failed(error);
+				return body;
+			},
+		};
+		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
+			inspection,
+			records: VerifiedGuardRecords::Rejects {
+				guards,
 				client,
-				worst_action: None,
+				recorded: false,
 			},
 			guardrail_log,
 			original,
@@ -900,12 +1041,34 @@ impl http_body::Body for GuardedSseBody {
 								continue;
 							},
 						};
+						if chat.inspection.suppressing() {
+							// The parsed active event owns its bounded semantic value. Original
+							// consumed wire is no longer deliverable after any definite reject.
+							let discard = *this.consumed_bytes;
+							let Some(end) = this
+								.wire_base
+								.checked_add(discard as u64)
+								.filter(|_| discard <= this.held_wire.len())
+							else {
+								*this.state = GuardedBodyState::Failed(inspection_error(
+									"verified Chat discard offset invalid",
+								));
+								continue;
+							};
+							let _ = this.held_wire.split_to(discard);
+							*this.wire_base = end;
+							*this.consumed_bytes = 0;
+							if chat.inspection.rejection_winner().is_some() {
+								*this.state = GuardedBodyState::Blocked(chat.blocked());
+								continue;
+							}
+						}
 						let complete = chat.inspection.is_complete();
 						if ready.is_some() || complete {
 							if ready.as_ref().is_some_and(|ready| ready.masked) {
 								chat.record(GuardrailAction::Mask);
 							}
-							if complete && chat.inspection.inspected_text() {
+							if complete && (chat.inspection.inspected_text() || chat.record_empty_completion()) {
 								chat.record(GuardrailAction::Allow);
 							}
 							let queue = match ready {
@@ -2570,3 +2733,6 @@ mod delimiter_tests;
 
 #[cfg(test)]
 mod ordered_mask_tests;
+
+#[cfg(test)]
+mod multiguard_tests;

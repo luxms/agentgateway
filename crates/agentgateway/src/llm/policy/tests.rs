@@ -5650,3 +5650,52 @@ fn ordered_mask_admission_preserves_sequence_duplicates_and_default_action() {
 		assert!(guard.validate().is_err());
 	}
 }
+
+#[test]
+fn multi_reject_capability_preserves_guard_order_and_membership() {
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":response})).unwrap()
+	};
+	let guard = parse(serde_json::json!([
+		{"regex":{"action":"reject","rules":[{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"email"},{"builtin":"ssn"}]}}
+	]));
+	guard.validate().unwrap();
+	let compiled = VerifiedBuiltinRejectGuards::from_guards(&guard.response).unwrap();
+	assert_eq!(compiled.detectors.len(), 2);
+	assert_eq!(
+		compiled.guards.len(),
+		3,
+		"duplicates still have separate configured outcomes"
+	);
+	assert_eq!(compiled.guards[0], compiled.guards[2]);
+	assert_eq!(compiled.guards[1], StreamingBuiltin::Ssn.into());
+	let mut reversed = guard.response.clone();
+	reversed.swap(0, 1);
+	assert_ne!(
+		Some(compiled),
+		VerifiedBuiltinRejectGuards::from_guards(&reversed),
+		"runtime consistency must preserve rejection precedence"
+	);
+	assert!(VerifiedBuiltinRejectGuards::from_guards(&guard.response[..1]).is_none());
+	assert!(VerifiedBuiltinRejectGuards::from_guards(&[]).is_none());
+}
+
+#[test]
+fn multi_reject_capability_never_promotes_other_policies() {
+	let first = serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"email"}]}});
+	for second in [
+		serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"mask","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}),
+		serde_json::json!({"regex":{"action":"reject","rules":[]}}),
+		serde_json::json!({"scope":["toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+	] {
+		let guards: Vec<ResponseGuard> =
+			serde_json::from_value(serde_json::json!([first, second])).unwrap();
+		assert!(VerifiedBuiltinRejectGuards::from_guards(&guards).is_none());
+	}
+}

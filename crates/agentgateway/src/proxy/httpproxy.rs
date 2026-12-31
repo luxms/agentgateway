@@ -664,11 +664,15 @@ fn streaming_response_guard_plan(
 					)));
 				}
 			}
-			if streaming
-				&& input_format == InputFormat::Completions
-				&& let Some(capability) = guard.verified_builtin()
-			{
-				return Ok(Plan::VerifiedChatBuiltin(capability));
+			if streaming && input_format == InputFormat::Completions {
+				if let Some(capability) = guard.verified_builtin() {
+					return Ok(Plan::VerifiedChatBuiltin(capability));
+				}
+				if let Some(capability) =
+					llm::policy::VerifiedBuiltinRejectGuards::from_guards(&guard.response)
+				{
+					return Ok(Plan::VerifiedChatBuiltinRejects(capability));
+				}
 			}
 			Ok(Plan::Windowed)
 		},
@@ -4540,8 +4544,18 @@ mod tests {
 				})
 			);
 		}
+		let duplicate_guards: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[single.clone(), single.clone()]
+		}))
+		.unwrap();
+		assert_eq!(
+			select(&duplicate_guards, llm::InputFormat::Completions, true),
+			Plan::VerifiedChatBuiltinRejects(
+				llm::policy::VerifiedBuiltinRejectGuards::from_guards(&duplicate_guards.response).unwrap()
+			)
+		);
 		for response in [
-			serde_json::json!([single.clone(), single]),
+			serde_json::json!([single, {"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
 			serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
 			serde_json::json!([{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
 			serde_json::json!([{"scope":["messages","toolInput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
@@ -4744,7 +4758,9 @@ mod tests {
 		guard.response.push(guard.response[0].clone());
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true).unwrap(),
-			Plan::Windowed
+			Plan::VerifiedChatBuiltinRejects(
+				llm::policy::VerifiedBuiltinRejectGuards::from_guards(&guard.response).unwrap()
+			)
 		);
 		guard.streaming = PromptGuardStreamingMode::Disabled;
 		assert_eq!(
@@ -4755,6 +4771,60 @@ mod tests {
 		assert!(
 			select(&guard, llm::InputFormat::Completions, true).is_err(),
 			"Buffered needs an explicit deadline"
+		);
+	}
+
+	#[test]
+	fn multi_reject_plan_is_only_streamed_chat_and_preserves_order() {
+		use llm::policy::{StreamingResponseGuardPlan as Plan, VerifiedBuiltinRejectGuards};
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[
+				{"regex":{"action":"reject","rules":[{"builtin":"email"}]}},
+				{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}
+			]
+		}))
+		.unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+		};
+		let expected = Plan::VerifiedChatBuiltinRejects(
+			VerifiedBuiltinRejectGuards::from_guards(&guard.response).unwrap(),
+		);
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			expected
+		);
+		guard.response.reverse();
+		assert_ne!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			expected
+		);
+		for format in [
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Detect(None),
+			llm::InputFormat::Realtime,
+		] {
+			assert_eq!(
+				select(&guard, format, true).unwrap(),
+				Plan::Windowed,
+				"unadvertised native protocols retain existing behavior"
+			);
+		}
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, false).unwrap(),
+			Plan::Windowed
+		);
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::Disabled
+		);
+		guard.streaming = PromptGuardStreamingMode::Buffered;
+		assert!(
+			select(&guard, llm::InputFormat::Completions, true).is_err(),
+			"Buffered remains explicit and requires a deadline"
 		);
 	}
 

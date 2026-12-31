@@ -79,6 +79,8 @@ pub(super) struct PendingProgress {
 }
 
 pub(super) enum ChannelState {
+	// A detector no longer needed after a definite lower-priority rejection.
+	Inactive { observed: u64 },
 	// Members are constructed only with new(singleton), never nested sets.
 	RejectSet(Vec<ChannelState>),
 	OrderedMask(Box<MaskPipeline>),
@@ -99,6 +101,9 @@ impl ChannelState {
 			Self::OrderedMask(state) => Some(state),
 			_ => None,
 		}
+	}
+	pub(super) fn deactivate(&mut self, observed: u64) {
+		*self = Self::Inactive { observed };
 	}
 	pub(super) fn from_set(detectors: StreamingBuiltins) -> Self {
 		if let Some(detector) = detectors.single() {
@@ -177,6 +182,7 @@ impl ChannelState {
 	}
 	pub(super) fn observed(&self) -> u64 {
 		match self {
+			Self::Inactive { observed } => *observed,
 			Self::RejectSet(states) => states[0].observed(),
 			Self::Finite(s) => s.observed(),
 			Self::Email(s) => s.observed(),
@@ -186,6 +192,7 @@ impl ChannelState {
 	}
 	pub(super) fn committed(&self) -> u64 {
 		match self {
+			Self::Inactive { observed } => *observed,
 			Self::RejectSet(states) => states
 				.iter()
 				.map(Self::committed)
@@ -199,6 +206,7 @@ impl ChannelState {
 	}
 	pub(super) fn retained_len(&self) -> usize {
 		match self {
+			Self::Inactive { .. } => 0,
 			Self::RejectSet(states) => states.iter().fold(0usize, |total, state| {
 				total.saturating_add(state.retained_len())
 			}),
@@ -210,6 +218,7 @@ impl ChannelState {
 	}
 	pub(super) fn scan_quantum(&self, limit: usize) -> usize {
 		match self {
+			Self::Inactive { .. } => 4096,
 			Self::RejectSet(states) => states
 				.iter()
 				.map(|s| s.scan_quantum(limit))
@@ -223,7 +232,7 @@ impl ChannelState {
 	}
 	pub(super) fn open_component_start(&self) -> Option<u64> {
 		match self {
-			Self::RejectSet(_) | Self::OrderedMask(_) => None,
+			Self::Inactive { .. } | Self::RejectSet(_) | Self::OrderedMask(_) => None,
 			Self::Finite(_) | Self::Phone(_) => None,
 			Self::Email(s) => s.open_component_start(),
 		}
@@ -235,6 +244,14 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::Inactive { observed } => {
+				*observed = observed.checked_add(text.len() as u64).ok_or_else(|| {
+					crate::http::Error::new(std::io::Error::other(
+						"inactive detector source offset overflow",
+					))
+				})?;
+				Ok(false)
+			},
 			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_reject(text, budget, limit),
@@ -252,6 +269,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::Inactive { .. } => unreachable!("inactive states belong to Reject guards"),
 			Self::OrderedMask(s) => {
 				s.append(text, budget)?;
 				Ok(Vec::new())
@@ -271,6 +289,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::Inactive { .. } => Ok(false),
 			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_finish_reject(budget, limit),
@@ -287,6 +306,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::Inactive { .. } => unreachable!("inactive states belong to Reject guards"),
 			Self::OrderedMask(s) => {
 				s.finish()?;
 				Ok(Vec::new())
