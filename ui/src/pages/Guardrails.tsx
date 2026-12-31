@@ -458,7 +458,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 		return Array.isArray(scope) && scope.some(item => item !== 'messages');
 	});
 	if (scopedIndex >= 0)
-		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Chat supports messages/toolInput built-in sequences; custom tool regex requires Buffered.`;
+		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Chat and Responses support messages/toolInput built-in sequences; custom tool regex requires Buffered.`;
 
 	const index = (policy.response ?? []).findIndex(
 		guard =>
@@ -653,7 +653,17 @@ function StreamingGuardDrawer(props: {
 							unchanged. Object keys and numeric values are preserved. Signed calls cannot be
 							masked. Set the guard's YAML scope to [toolInput] or [messages, toolInput]. Separate
 							message and tool guards retain configuration order and one outcome per guard. Custom
-							tool regex requires Buffered. Other native tool APIs remain unsupported.
+							tool regex requires Buffered. Other native tool APIs require their own support.
+						</p>
+						<p>
+							Responses built-in guards with YAML scope [toolInput] inspect decoded function
+							argument strings and plain custom-tool input after the item closes. Calls without a
+							Mask finding can progress then. Any Mask finding holds that call and later ordered
+							events until the terminal response settles signature associations, even when the final
+							bytes are unchanged. Signed input is rejected instead of modified. Every repeated copy
+							is updated consistently. Combine [messages, toolInput] or separate guards in
+							configured order. Original and transformed histories are bounded; hosted tools and
+							remote toolInput guards remain unsupported.
 						</p>
 						<p>
 							Guards keep configuration-order precedence. If a later Reject matches first, output
