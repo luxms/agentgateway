@@ -89,6 +89,8 @@ pub(crate) mod buffered_chat;
 mod chat_events;
 mod google_model_armor;
 mod moderation;
+#[cfg(test)]
+mod multiguard_reference_tests;
 mod pii;
 mod streaming_channel;
 mod streaming_chat;
