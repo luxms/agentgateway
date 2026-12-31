@@ -5906,3 +5906,5 @@ mod incremental_responses_tests;
 mod streaming_messages_tests;
 
 mod buffered_generate_content_tests;
+
+mod streaming_generate_content_tests;

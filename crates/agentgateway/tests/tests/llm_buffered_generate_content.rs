@@ -4,14 +4,14 @@ use agentgateway::llm::{AIProvider, custom, gemini, vertex};
 use super::llm_streaming_ssn::provider;
 use crate::common::prelude::*;
 
-const PATH: &str = "/v1beta/models/gemini-test:streamGenerateContent";
-fn request() -> Vec<u8> {
+pub(super) const PATH: &str = "/v1beta/models/gemini-test:streamGenerateContent";
+pub(super) fn request() -> Vec<u8> {
 	serde_json::to_vec(&json!({"contents":[{"role":"user","parts":[{"text":"contact"}]}]})).unwrap()
 }
-fn event(value: Value) -> bytes::Bytes {
+pub(super) fn event(value: Value) -> bytes::Bytes {
 	bytes::Bytes::from(format!("data: {value}\n\n"))
 }
-fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	let before = vec![event(json!({
 		"responseId": "gem-http",
 		"modelVersion": "gemini-served",
@@ -30,7 +30,7 @@ fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	].concat());
 	(before, after)
 }
-fn parsed(bytes: &[u8], array: bool) -> Vec<Value> {
+pub(super) fn parsed(bytes: &[u8], array: bool) -> Vec<Value> {
 	if array {
 		serde_json::from_slice(bytes).unwrap()
 	} else {
@@ -42,7 +42,7 @@ fn parsed(bytes: &[u8], array: bool) -> Vec<Value> {
 			.collect()
 	}
 }
-fn text(events: &[Value]) -> String {
+pub(super) fn text(events: &[Value]) -> String {
 	events
 		.iter()
 		.flat_map(|v| v["candidates"].as_array().into_iter().flatten())

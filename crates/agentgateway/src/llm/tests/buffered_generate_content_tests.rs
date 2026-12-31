@@ -17,31 +17,36 @@ use crate::store::LLMResponsePolicies;
 use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
-const B: usize = 65_536;
-fn part(text: &str, thought: bool) -> Value {
+pub(super) const B: usize = 65_536;
+pub(super) fn part(text: &str, thought: bool) -> Value {
 	if thought {
 		json!({"text":text,"thought":true})
 	} else {
 		json!({"text":text})
 	}
 }
-fn candidate(index: u32, parts: Vec<Value>, finish: Option<&str>) -> Value {
+pub(super) fn candidate(index: u32, parts: Vec<Value>, finish: Option<&str>) -> Value {
 	let mut value = json!({"index":index,"content":{"role":"model","parts":parts}});
 	if let Some(finish) = finish {
 		value["finishReason"] = json!(finish);
 	}
 	value
 }
-fn chunk(candidates: Vec<Value>) -> Value {
+pub(super) fn chunk(candidates: Vec<Value>) -> Value {
 	json!({"responseId":"gen-test","modelVersion":"gemini-served","candidates":candidates})
 }
-fn canonical(parts: Vec<Value>) -> Value {
+pub(super) fn canonical(parts: Vec<Value>) -> Value {
 	let mut value = chunk(vec![candidate(0, parts, Some("STOP"))]);
 	value["usageMetadata"] =
 		json!({"promptTokenCount":2,"candidatesTokenCount":5,"totalTokenCount":7});
 	value
 }
-fn transcript(text: &str, cut: usize, thought: bool, same_chunk: bool) -> (Vec<Value>, Value) {
+pub(super) fn transcript(
+	text: &str,
+	cut: usize,
+	thought: bool,
+	same_chunk: bool,
+) -> (Vec<Value>, Value) {
 	let fragments = vec![part(&text[..cut], thought), part(&text[cut..], thought)];
 	let mut events = if same_chunk {
 		vec![chunk(vec![candidate(0, fragments, Some("STOP"))])]
@@ -56,14 +61,14 @@ fn transcript(text: &str, cut: usize, thought: bool, same_chunk: bool) -> (Vec<V
 	);
 	(events, canonical(vec![part(text, thought)]))
 }
-fn wire(events: &[Value]) -> Bytes {
+pub(super) fn wire(events: &[Value]) -> Bytes {
 	let mut value = String::from("\u{feff}: keep envelope\r\n\r\n");
 	for event in events {
 		value.push_str(&format!("data: {event}\r\n\r\n"));
 	}
 	Bytes::from(value)
 }
-fn parsed(bytes: &Bytes) -> Vec<Value> {
+pub(super) fn parsed(bytes: &Bytes) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
@@ -71,7 +76,7 @@ fn parsed(bytes: &Bytes) -> Vec<Value> {
 		.map(|line| serde_json::from_str(line).unwrap())
 		.collect()
 }
-fn text(bytes: &Bytes, index: u64, thought: bool) -> String {
+pub(super) fn text(bytes: &Bytes, index: u64, thought: bool) -> String {
 	parsed(bytes)
 		.iter()
 		.flat_map(|event| event["candidates"].as_array().into_iter().flatten())
@@ -81,13 +86,13 @@ fn text(bytes: &Bytes, index: u64, thought: bool) -> String {
 		.filter_map(|p| p["text"].as_str())
 		.collect()
 }
-async fn collect(
+pub(super) async fn collect(
 	parts: Vec<Bytes>,
 	limit: usize,
 ) -> Result<buffered_generate_content::BufferedGenerateContent, crate::http::Error> {
 	buffered_generate_content::collect(&mut input(parts), limit).await
 }
-async fn oracle(
+pub(super) async fn oracle(
 	guards: &[ResponseGuard],
 	value: Value,
 ) -> (Value, Vec<GuardrailAction>, Option<u16>) {
@@ -129,7 +134,7 @@ impl Drop for Owner {
 		self.seen.lock().unwrap().push(actions(&self.log));
 	}
 }
-async fn run(
+pub(super) async fn run(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	source: crate::http::RawBody,

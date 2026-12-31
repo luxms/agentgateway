@@ -285,6 +285,7 @@ fn guardrail_blocked_sse_bytes(blocked: StreamingGuardrailOutcome) -> Bytes {
 pub(crate) enum NativeStreamFormat {
 	Responses,
 	Messages,
+	GenerateContent,
 }
 impl NativeStreamFormat {
 	fn error_sse(self, sequence: Option<u64>, code: &str, message: &str) -> Option<Bytes> {
@@ -295,6 +296,11 @@ impl NativeStreamFormat {
 			Self::Messages => serde_json::json!({"type":"error", "error": {
 					"type": if code == "guardrail_intervention" { "invalid_request_error" } else { "api_error" },
 					"message":message
+			}}),
+			Self::GenerateContent => serde_json::json!({"error": {
+				"code": if code == "guardrail_intervention" { 400 } else { 500 },
+				"status": if code == "guardrail_intervention" { "INVALID_ARGUMENT" } else { "INTERNAL" },
+				"message":message
 			}}),
 		};
 		Some(Bytes::from(format!("event: error\ndata: {event}\n\n")))
@@ -1081,6 +1087,9 @@ impl GuardedSseBody {
 			},
 			Some(NativeStreamFormat::Messages) => {
 				CommittedChatInspection::new_messages_sequence(buffer_limit, capability)
+			},
+			Some(NativeStreamFormat::GenerateContent) => {
+				CommittedChatInspection::new_generate_content_sequence(buffer_limit, capability)
 			},
 			None => CommittedChatInspection::new_sequence(buffer_limit, capability),
 		} {
@@ -3094,6 +3103,8 @@ mod mask_guard_tests;
 #[cfg(test)]
 mod mixed_guard_tests;
 
+#[cfg(test)]
+mod generate_content_lifecycle_tests;
 #[cfg(test)]
 mod messages_lifecycle_tests;
 #[cfg(test)]

@@ -22,17 +22,40 @@ pub(super) struct Run {
 	pub thought: bool,
 	pub immutable: bool,
 	pub first_copy: Option<usize>,
+	observed_source: u64,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Destination {
+	candidate_position: usize,
+	part_position: usize,
+}
+impl Destination {
+	pub(super) fn text(self, value: &Value) -> &str {
+		value["candidates"][self.candidate_position]["content"]["parts"][self.part_position]["text"]
+			.as_str()
+			.expect("classified GenerateContent text")
+	}
+	pub(super) fn set(self, value: &mut Value, text: String) {
+		value["candidates"][self.candidate_position]["content"]["parts"][self.part_position]["text"] =
+			Value::String(text);
+	}
 }
 pub(super) struct Copy {
 	pub key: Key,
 	pub event: usize,
 	pub candidate_position: usize,
 	pub part_position: usize,
+	pub source: std::ops::Range<u64>,
 }
 impl Copy {
+	pub(super) fn destination(&self) -> Destination {
+		Destination {
+			candidate_position: self.candidate_position,
+			part_position: self.part_position,
+		}
+	}
 	pub(super) fn set(&self, value: &mut Value, text: String) {
-		value["candidates"][self.candidate_position]["content"]["parts"][self.part_position]["text"] =
-			Value::String(text);
+		self.destination().set(value, text);
 	}
 }
 enum Part {
@@ -47,9 +70,18 @@ struct Candidate {
 	immutable: bool,
 	finish: Option<String>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retention {
+	Buffered,
+	Incremental,
+}
 pub(super) struct GenerateContentEventState {
 	pub runs: BTreeMap<Key, Run>,
 	pub copies: Vec<Copy>,
+	pub newly_immutable: Vec<Key>,
+	finished: Vec<(usize, Key)>,
+	retention: Retention,
+	metadata_bytes: usize,
 	candidates: BTreeMap<u32, Candidate>,
 	metadata: Map<String, Value>,
 	limit: usize,
@@ -62,6 +94,10 @@ impl GenerateContentEventState {
 		Self {
 			runs: BTreeMap::new(),
 			copies: Vec::new(),
+			newly_immutable: Vec::new(),
+			finished: Vec::new(),
+			retention: Retention::Buffered,
+			metadata_bytes: 0,
 			candidates: BTreeMap::new(),
 			metadata: Map::new(),
 			limit,
@@ -70,10 +106,34 @@ impl GenerateContentEventState {
 			part_count: 0,
 		}
 	}
+	pub(super) fn new_incremental(limit: usize) -> Self {
+		Self {
+			retention: Retention::Incremental,
+			..Self::new(limit)
+		}
+	}
+	pub(super) fn take_copies(&mut self) -> Vec<Copy> {
+		std::mem::take(&mut self.copies)
+	}
+	pub(super) fn take_finished(&mut self) -> Vec<(usize, Key)> {
+		std::mem::take(&mut self.finished)
+	}
+	fn charge_metadata(&mut self, value: &Value) -> Result<(), Error> {
+		if self.retention == Retention::Incremental {
+			self.metadata_bytes = self
+				.metadata_bytes
+				.checked_add(bounded_json(value, self.limit)?.len())
+				.filter(|n| *n <= self.limit)
+				.ok_or_else(|| error("GenerateContent retained metadata exceeds budget"))?;
+		}
+		Ok(())
+	}
 	fn max_entries(&self) -> usize {
 		(self.limit / 64).max(1)
 	}
 	pub(super) fn observe(&mut self, value: &Value, event: usize) -> Result<(), Error> {
+		self.newly_immutable.clear();
+		self.finished.clear();
 		let object = value
 			.as_object()
 			.ok_or_else(|| error("GenerateContent event must be an object"))?;
@@ -90,13 +150,14 @@ impl GenerateContentEventState {
 		if object.get("error").is_some_and(|v| !v.is_null()) {
 			return Err(error("GenerateContent provider reported an error"));
 		}
-		// G1 retains complete input. This also bounds opaque metadata cloned into
-		// the inspection-only canonical response, independently of record counts.
-		self.input_bytes = self
-			.input_bytes
-			.checked_add(bounded_json(value, self.limit)?.len())
-			.filter(|n| *n <= self.limit)
-			.ok_or_else(|| error("GenerateContent retained input exceeds budget"))?;
+		if self.retention == Retention::Buffered {
+			// Buffered retains the complete input; incremental text belongs to events.
+			self.input_bytes = self
+				.input_bytes
+				.checked_add(bounded_json(value, self.limit)?.len())
+				.filter(|n| *n <= self.limit)
+				.ok_or_else(|| error("GenerateContent retained input exceeds budget"))?;
+		}
 		for field in ["responseId", "modelVersion"] {
 			if let Some(value) = object.get(field).filter(|v| !v.is_null()) {
 				if !value.is_string() {
@@ -121,20 +182,43 @@ impl GenerateContentEventState {
 			}
 			if key == "usageMetadata" {
 				validate_usage(value)?;
+				if !self.metadata.contains_key(key) {
+					retain_entry(
+						&mut self.metadata,
+						key,
+						&Value::Object(Map::new()),
+						&mut self.metadata_bytes,
+						self.limit,
+						self.retention,
+					)?;
+				}
 				let target = self
 					.metadata
-					.entry(key.clone())
-					.or_insert_with(|| Value::Object(Map::new()));
-				let target = target
+					.get_mut(key)
+					.expect("usage entry")
 					.as_object_mut()
 					.ok_or_else(|| error("invalid GenerateContent usage metadata"))?;
 				for (key, value) in value.as_object().expect("validated usage") {
 					if !value.is_null() {
-						target.insert(key.clone(), value.clone());
+						retain_entry(
+							target,
+							key,
+							value,
+							&mut self.metadata_bytes,
+							self.limit,
+							self.retention,
+						)?;
 					}
 				}
 			} else {
-				self.metadata.insert(key.clone(), value.clone());
+				retain_entry(
+					&mut self.metadata,
+					key,
+					value,
+					&mut self.metadata_bytes,
+					self.limit,
+					self.retention,
+				)?;
 			}
 		}
 		if let Some(feedback) = self.metadata.get("promptFeedback") {
@@ -256,11 +340,18 @@ impl GenerateContentEventState {
 						candidate.immutable = true;
 					}
 				}
-				candidate.metadata.insert(key.clone(), value.clone());
+				retain_entry(
+					&mut candidate.metadata,
+					key,
+					value,
+					&mut self.metadata_bytes,
+					self.limit,
+					self.retention,
+				)?;
 			}
 		}
 		if newly_immutable {
-			for (_, run) in self.runs.range_mut(
+			for (key, run) in self.runs.range_mut(
 				Key {
 					candidate: index,
 					part: 0,
@@ -269,6 +360,9 @@ impl GenerateContentEventState {
 					part: usize::MAX,
 				},
 			) {
+				if !run.immutable {
+					self.newly_immutable.push(*key);
+				}
 				run.immutable = true;
 			}
 		}
@@ -295,12 +389,14 @@ impl GenerateContentEventState {
 				continue;
 			}
 			if key != "parts" && !value.is_null() {
-				self
-					.candidates
-					.get_mut(&index)
-					.expect("candidate")
-					.content
-					.insert(key.clone(), value.clone());
+				retain_entry(
+					&mut self.candidates.get_mut(&index).expect("candidate").content,
+					key,
+					value,
+					&mut self.metadata_bytes,
+					self.limit,
+					self.retention,
+				)?;
 			}
 		}
 		let Some(parts) = content.get("parts") else {
@@ -390,11 +486,13 @@ impl GenerateContentEventState {
 			let key = if let Some(key) = key {
 				key
 			} else {
+				if let Some(previous) = previous {
+					self.finished.push((self.copies.len(), previous));
+				}
 				self.add_part()?;
-				let candidate = self.candidates.get_mut(&index).expect("candidate");
 				let key = Key {
 					candidate: index,
-					part: candidate.parts.len(),
+					part: self.candidates[&index].parts.len(),
 				};
 				let retained = Value::Object(
 					object
@@ -412,6 +510,8 @@ impl GenerateContentEventState {
 						})
 						.collect(),
 				);
+				self.charge_metadata(&retained)?;
+				let candidate = self.candidates.get_mut(&index).expect("candidate");
 				self.runs.insert(
 					key,
 					Run {
@@ -419,40 +519,49 @@ impl GenerateContentEventState {
 						thought,
 						immutable: candidate.immutable || signed,
 						first_copy: None,
+						observed_source: 0,
 					},
 				);
+				if candidate.immutable || signed {
+					self.newly_immutable.push(key);
+				}
 				candidate.parts.push(Part::Text(key));
 				candidate.active = Some(key);
 				key
 			};
-			self.text_bytes = self
-				.text_bytes
-				.checked_add(text.len())
-				.filter(|n| *n <= self.limit)
-				.ok_or_else(|| error("GenerateContent text exceeds budget"))?;
-			let run = self.runs.get_mut(&key).expect("registered run");
-			run.immutable |= signed;
-			let Value::String(old) = &mut run.value["text"] else {
-				unreachable!("validated run")
-			};
-			old.push_str(text);
-			if supplied.first() == Some(&"text") {
-				if self.copies.len() >= self.max_entries() {
-					return Err(error("GenerateContent text-copy count exceeds budget"));
-				}
-				self
-					.runs
-					.get_mut(&key)
-					.expect("run")
-					.first_copy
-					.get_or_insert(self.copies.len());
-				self.copies.push(Copy {
-					key,
-					event,
-					candidate_position: position,
-					part_position,
-				});
+			if self.copies.len() >= self.max_entries() {
+				return Err(error("GenerateContent text-copy count exceeds budget"));
 			}
+			let run = self.runs.get_mut(&key).expect("registered run");
+			let start = run.observed_source;
+			let end = u64::try_from(text.len())
+				.ok()
+				.and_then(|len| start.checked_add(len))
+				.ok_or_else(|| error("GenerateContent source offset overflow"))?;
+			run.observed_source = end;
+			if !run.immutable && signed {
+				self.newly_immutable.push(key);
+			}
+			run.immutable |= signed;
+			if self.retention == Retention::Buffered {
+				self.text_bytes = self
+					.text_bytes
+					.checked_add(text.len())
+					.filter(|n| *n <= self.limit)
+					.ok_or_else(|| error("GenerateContent text exceeds budget"))?;
+				let Value::String(old) = &mut run.value["text"] else {
+					unreachable!("validated run")
+				};
+				old.push_str(text);
+				run.first_copy.get_or_insert(self.copies.len());
+			}
+			self.copies.push(Copy {
+				key,
+				event,
+				candidate_position: position,
+				part_position,
+				source: start..end,
+			});
 			return Ok(());
 		}
 		let family = supplied
@@ -512,9 +621,12 @@ impl GenerateContentEventState {
 		}
 
 		self.add_part()?;
+		self.charge_metadata(value)?;
 		let candidate = self.candidates.get_mut(&index).expect("candidate");
 		candidate.parts.push(Part::Opaque(value.clone()));
-		candidate.active = None;
+		if let Some(previous) = candidate.active.take() {
+			self.finished.push((self.copies.len(), previous));
+		}
 		Ok(())
 	}
 	fn add_part(&mut self) -> Result<(), Error> {
@@ -530,6 +642,30 @@ impl GenerateContentEventState {
 		(
 			agent_llm::types::generate_content::Response,
 			Value,
+			BTreeMap<u32, usize>,
+		),
+		Error,
+	> {
+		if self.retention != Retention::Buffered {
+			return Err(error(
+				"incremental GenerateContent has no complete text response",
+			));
+		}
+		let (response, slots) = self.typed_response()?;
+		let original = serde_json::from_slice(&bounded_json(&response.0, self.limit)?)
+			.map_err(|_| error("invalid canonical GenerateContent serialization"))?;
+		Ok((response, original, slots))
+	}
+	pub(super) fn validate_eof(&self) -> Result<(), Error> {
+		let (response, _) = self.typed_response()?;
+		bounded_json(&response.0, self.limit)?;
+		Ok(())
+	}
+	fn typed_response(
+		&self,
+	) -> Result<
+		(
+			agent_llm::types::generate_content::Response,
 			BTreeMap<u32, usize>,
 		),
 		Error,
@@ -606,9 +742,7 @@ impl GenerateContentEventState {
 				.checked_add(completion)
 				.ok_or_else(|| error("GenerateContent usage overflow"))?;
 		}
-		let original = serde_json::from_slice(&bounded_json(&response.0, self.limit)?)
-			.map_err(|_| error("invalid canonical GenerateContent serialization"))?;
-		Ok((response, original, slots))
+		Ok((response, slots))
 	}
 }
 fn validate_usage(value: &Value) -> Result<(), Error> {
@@ -644,4 +778,233 @@ fn has_signature(value: &Value) -> bool {
 			.get(*key)
 			.is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
 	})
+}
+
+// Incremental metadata uses replacement charges, not cumulative incoming bytes.
+// Each entry charges its JSON key/value and punctuation conservatively; map and
+// allocator overhead are separately bounded by the lifetime record limit.
+fn retain_entry(
+	map: &mut Map<String, Value>,
+	key: &str,
+	value: &Value,
+	bytes: &mut usize,
+	limit: usize,
+	retention: Retention,
+) -> Result<(), Error> {
+	if map.get(key) == Some(value) {
+		return Ok(());
+	}
+	if retention == Retention::Incremental {
+		let key_bytes = bounded_json(&key, limit)?
+			.len()
+			.checked_add(2)
+			.ok_or_else(|| error("GenerateContent metadata size overflow"))?;
+		let old = match map.get(key) {
+			Some(old) => key_bytes.checked_add(bounded_json(old, limit)?.len()),
+			None => Some(0),
+		}
+		.ok_or_else(|| error("GenerateContent metadata size overflow"))?;
+		let new = key_bytes
+			.checked_add(bounded_json(value, limit)?.len())
+			.ok_or_else(|| error("GenerateContent metadata size overflow"))?;
+		*bytes = bytes
+			.checked_sub(old)
+			.and_then(|n| n.checked_add(new))
+			.filter(|n| *n <= limit)
+			.ok_or_else(|| error("GenerateContent retained metadata exceeds budget"))?;
+	}
+	map.insert(key.to_owned(), value.clone());
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::*;
+
+	#[test]
+	fn incremental_generate_content_retains_metadata_not_lifetime_text_or_copies() {
+		let mut state = GenerateContentEventState::new_incremental(1024);
+		let event = json!({"responseId":"r","candidates":[{"content":{"role":"model","parts":[{"text":"é".repeat(64)},{"text":"z"}]}}]});
+		for ordinal in 0..256 {
+			state.observe(&event, ordinal).unwrap();
+			let copies = state.take_copies();
+			assert_eq!(copies.len(), 2);
+			let offset = ordinal as u64 * 129;
+			assert_eq!(copies[0].source, offset..offset + 128);
+			assert_eq!(copies[1].source, offset + 128..offset + 129);
+			assert_eq!(copies[0].destination().text(&event), "é".repeat(64));
+			assert!(state.copies.is_empty());
+			assert!(state.take_finished().is_empty());
+			assert_eq!(state.runs.len(), 1);
+			assert_eq!(state.runs.values().next().unwrap().value["text"], "");
+			assert_eq!((state.input_bytes, state.text_bytes), (0, 0));
+		}
+		state
+			.observe(&json!({"candidates":[{"finishReason":"STOP"}]}), 256)
+			.unwrap();
+		assert!(
+			state.take_finished().is_empty(),
+			"finishReason must not end the run"
+		);
+		state.validate_eof().unwrap();
+		assert!(state.canonical().is_err());
+	}
+
+	#[test]
+	fn incremental_generate_content_real_boundaries_and_candidate_wide_immutability() {
+		let mut state = GenerateContentEventState::new_incremental(4096);
+		state.observe(&json!({"candidates":[{"content":{"parts":[{"text":"thought","thought":true},{"text":"","thought":false,"thoughtSignature":"s"},{"text":"visible"},{"functionCall":{"name":"f","args":{}}},{"text":"tail"}]}}]}),0).unwrap();
+		let copies = state.take_copies();
+		assert_eq!(copies[0].key, copies[1].key);
+		assert_eq!(copies[1].source, 7..7);
+		assert_eq!(
+			state.take_finished(),
+			[(2, copies[0].key), (3, copies[2].key)]
+		);
+		assert!(state.runs[&copies[0].key].immutable);
+		assert!(!state.runs[&copies[2].key].immutable);
+		state
+			.observe(
+				&json!({"candidates":[{"groundingMetadata":{"source":"opaque"},"finishReason":"STOP"}]}),
+				1,
+			)
+			.unwrap();
+		assert!(state.newly_immutable.contains(&copies[2].key));
+		assert!(state.newly_immutable.contains(&copies[3].key));
+		assert!(state.runs.values().all(|run| run.immutable));
+		assert!(state.take_finished().is_empty());
+		state.validate_eof().unwrap();
+	}
+
+	#[test]
+	fn incremental_generate_content_offsets_fail_before_publishing_overflow() {
+		let mut state = GenerateContentEventState::new_incremental(1024);
+		state
+			.observe(
+				&json!({"candidates":[{"content":{"parts":[{"text":""}]}}]}),
+				0,
+			)
+			.unwrap();
+		let key = state.take_copies()[0].key;
+		state.runs.get_mut(&key).unwrap().observed_source = u64::MAX - 1;
+		assert!(
+			state
+				.observe(
+					&json!({"candidates":[{"content":{"parts":[{"text":"é"}]}}]}),
+					1
+				)
+				.is_err()
+		);
+		assert!(state.copies.is_empty());
+		assert_eq!(state.runs[&key].observed_source, u64::MAX - 1);
+	}
+
+	#[test]
+	fn incremental_generate_content_metadata_replaces_values_but_limits_retained_growth() {
+		let mut state = GenerateContentEventState::new_incremental(1024);
+		for ordinal in 0..256 {
+			state
+				.observe(
+					&json!({"usageMetadata":{"promptTokenCount":ordinal,"vendor":"v".repeat(128)}}),
+					ordinal,
+				)
+				.unwrap();
+			assert!(state.metadata_bytes < 256);
+		}
+		let before = state.metadata_bytes;
+		assert!(
+			state
+				.observe(&json!({"vendorHuge":"x".repeat(1024)}), 256)
+				.is_err()
+		);
+		assert_eq!(state.metadata_bytes, before);
+		assert!(!state.metadata.contains_key("vendorHuge"));
+		assert!(
+			state.validate_eof().is_err(),
+			"metadata alone is not completion"
+		);
+	}
+	#[test]
+	fn incremental_generate_content_lifetime_quotas_survive_event_descriptor_retirement() {
+		const LIMIT: usize = 512;
+		const CAP: usize = LIMIT / 64;
+		for kind in ["candidate", "run", "opaque"] {
+			let mut state = GenerateContentEventState::new_incremental(LIMIT);
+			let event = |ordinal: usize| match kind {
+				"candidate" => json!({"candidates":[{"index":ordinal,"finishReason":"STOP"}]}),
+				"run" => {
+					json!({"candidates":[{"content":{"parts":[{"text":"","thought":ordinal % 2 == 1}]}}]})
+				},
+				"opaque" => {
+					json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]}}]})
+				},
+				_ => unreachable!(),
+			};
+			for ordinal in 0..CAP {
+				state.observe(&event(ordinal), ordinal).unwrap();
+				let copies = state.take_copies();
+				assert_eq!(copies.len(), usize::from(kind == "run"), "{kind}");
+				state.take_finished();
+				assert!(state.copies.is_empty());
+				assert!(
+					state.metadata_bytes < LIMIT,
+					"{kind}: metadata must not mask the identity limit"
+				);
+				assert_eq!(
+					state.candidates.len(),
+					if kind == "candidate" { ordinal + 1 } else { 1 }
+				);
+				assert_eq!(
+					state.part_count,
+					if kind == "candidate" { 0 } else { ordinal + 1 }
+				);
+				assert_eq!(
+					state.runs.len(),
+					if kind == "run" { ordinal + 1 } else { 0 }
+				);
+				assert_eq!((state.input_bytes, state.text_bytes), (0, 0));
+			}
+			let before = (
+				state.candidates.len(),
+				state.part_count,
+				state.runs.len(),
+				state.metadata_bytes,
+				state
+					.candidates
+					.values()
+					.map(|candidate| candidate.parts.len())
+					.sum::<usize>(),
+			);
+			let error = state.observe(&event(CAP), CAP).unwrap_err();
+			assert!(
+				error.to_string().contains(if kind == "candidate" {
+					"candidate count"
+				} else {
+					"part count"
+				}),
+				"{kind}: {error}"
+			);
+			assert_eq!(
+				(
+					state.candidates.len(),
+					state.part_count,
+					state.runs.len(),
+					state.metadata_bytes,
+					state
+						.candidates
+						.values()
+						.map(|candidate| candidate.parts.len())
+						.sum::<usize>()
+				),
+				before,
+				"{kind}: failed insertion must not consume a slot"
+			);
+			assert!(
+				state.copies.is_empty(),
+				"{kind}: no descriptor may be published on failure"
+			);
+		}
+	}
 }

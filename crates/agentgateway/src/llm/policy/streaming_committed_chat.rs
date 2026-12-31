@@ -29,15 +29,18 @@ enum Key {
 	Chat(u64, &'static str),
 	Responses(super::responses_events::Key),
 	Messages(u64),
+	GenerateContent(super::generate_content_events::Key),
 }
 enum Protocol {
 	Chat(ChatEventState),
 	Responses(Box<super::streaming_responses::ResponsesInspection>),
 	Messages(Box<super::streaming_messages::MessagesInspection>),
+	GenerateContent(Box<super::streaming_generate_content::GenerateContentInspection>),
 }
 #[derive(Clone, Copy)]
 enum FieldLocation {
 	Messages(super::messages_events::Destination),
+	GenerateContent(super::generate_content_events::Destination),
 	Chat {
 		choice: usize,
 		field: &'static str,
@@ -55,6 +58,7 @@ impl FieldLocation {
 				.expect("classified Chat field"),
 			Self::Responses { destination, .. } => destination.text(value),
 			Self::Messages(destination) => destination.text(value),
+			Self::GenerateContent(destination) => destination.text(value),
 		}
 	}
 	fn set(&self, value: &mut Value, text: String) {
@@ -64,9 +68,15 @@ impl FieldLocation {
 			},
 			Self::Responses { destination, .. } => destination.set(value, text),
 			Self::Messages(destination) => destination.set(value, text),
+			Self::GenerateContent(destination) => destination.set(value, text),
 		}
 	}
 }
+enum ClassifiedWork {
+	Text(ClassifiedField),
+	Finish(Key),
+}
+
 struct ClassifiedField {
 	key: Key,
 	location: FieldLocation,
@@ -181,6 +191,9 @@ struct RetainedEvent {
 
 struct ActiveField {
 	key: Key,
+	// Gemini can append several parts to one run in this event. Register each
+	// input owner only after the preceding part and pending scanner work finish.
+	registration_end: Option<u64>,
 	location: FieldLocation,
 	fresh: Range<usize>,
 	offset: usize,
@@ -195,10 +208,24 @@ struct PendingChannel {
 	detector_index: usize,
 }
 
+enum ActiveWork {
+	Text(ActiveField),
+	Finish(Key),
+}
+impl ActiveWork {
+	fn text_key(&self) -> Option<Key> {
+		match self {
+			Self::Text(field) => Some(field.key),
+			Self::Finish(_) => None,
+		}
+	}
+}
+
 struct ActiveEvent {
-	id: u64,
+	// None represents bounded EOF finishing work with no synthetic wire event.
+	id: Option<u64>,
 	value: Option<Value>,
-	fields: VecDeque<ActiveField>,
+	fields: VecDeque<ActiveWork>,
 	finished: VecDeque<Key>,
 	pending_channel: Option<PendingChannel>,
 	finish_all: bool,
@@ -513,6 +540,18 @@ impl CommittedChatInspection {
 			)),
 		)
 	}
+	pub(super) fn new_generate_content_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+	) -> Result<Self, crate::http::Error> {
+		Self::new_native_sequence(
+			limit,
+			capability,
+			Protocol::GenerateContent(Box::new(
+				super::streaming_generate_content::GenerateContentInspection::new(limit),
+			)),
+		)
+	}
 	fn new_native_sequence(
 		limit: usize,
 		capability: VerifiedBuiltinSequence,
@@ -534,7 +573,7 @@ impl CommittedChatInspection {
 	pub(super) fn native_error_sequence(&self) -> Option<u64> {
 		match &self.protocol {
 			Protocol::Responses(native) => native.next_sequence(),
-			Protocol::Chat(_) | Protocol::Messages(_) => None,
+			Protocol::Chat(_) | Protocol::Messages(_) | Protocol::GenerateContent(_) => None,
 		}
 	}
 
@@ -752,7 +791,7 @@ impl CommittedChatInspection {
 					completed
 						|| (ledger.evidence[index].hit
 							&& match self.protocol {
-								Protocol::Responses(_) | Protocol::Messages(_) => {
+								Protocol::Responses(_) | Protocol::Messages(_) | Protocol::GenerateContent(_) => {
 									*action == BuiltinGuardAction::Audit
 								},
 								Protocol::Chat(_) => *action != BuiltinGuardAction::Reject,
@@ -868,10 +907,23 @@ impl CommittedChatInspection {
 				Protocol::Chat(protocol) => protocol.validate_eof()?,
 				Protocol::Responses(protocol) => protocol.validate_eof()?,
 				Protocol::Messages(protocol) => protocol.validate_eof()?,
+				Protocol::GenerateContent(protocol) => protocol.validate_eof()?,
 			}
 			self.eof_validated = true;
 		}
+		let finish_at_eof = final_unit && matches!(self.protocol, Protocol::GenerateContent(_));
 		if frame.is_none() && !progress {
+			if finish_at_eof {
+				self.active = Some(ActiveEvent {
+					id: None,
+					value: None,
+					fields: VecDeque::new(),
+					finished: VecDeque::new(),
+					pending_channel: None,
+					finish_all: true,
+					last_finished: None,
+				});
+			}
 			return Ok(());
 		}
 		if self.events.len() >= self.max_events {
@@ -884,7 +936,7 @@ impl CommittedChatInspection {
 		let mut fields = VecDeque::new();
 		let mut finished = VecDeque::new();
 		let mut wait_keys = Vec::new();
-		let mut terminal = false;
+		let mut terminal = finish_at_eof;
 		let mut value = None;
 		let mut mask = None;
 		match frame {
@@ -897,6 +949,7 @@ impl CommittedChatInspection {
 					terminal = true;
 				},
 				Protocol::Messages(_) => return Err(error("Messages does not support DONE")),
+				Protocol::GenerateContent(_) => return Err(error("GenerateContent does not support DONE")),
 				Protocol::Responses(protocol) => {
 					protocol.observe_done(event_type)?;
 					terminal = true;
@@ -929,9 +982,9 @@ impl CommittedChatInspection {
 						let choices = protocol.observe_json(&parsed, self.max_choices, |text| {
                             if text.text.is_empty() { return Ok(()); }
                             if mask_fields_only && !matches!(text.field, "content" | "refusal") { return Err(error("incremental built-in masking does not support nonempty reasoning fields; use content and refusal")); }
-                            classified.push(ClassifiedField {key: Key::Chat(text.choice_index, text.field),
+                            classified.push(ClassifiedWork::Text(ClassifiedField {key: Key::Chat(text.choice_index, text.field),
                                 location: FieldLocation::Chat {choice: text.choice_position, field: text.field},
-                                fresh: 0..text.text.len(), source: None});
+                                fresh: 0..text.text.len(), source: None}));
                             Ok(())
                         })?;
 						finished.extend(
@@ -963,12 +1016,48 @@ impl CommittedChatInspection {
 								continue;
 							}
 							let len = field.destination.text(&parsed).len();
-							classified.push(ClassifiedField {
+							classified.push(ClassifiedWork::Text(ClassifiedField {
 								key: Key::Messages(field.index),
 								location: FieldLocation::Messages(field.destination),
 								fresh: 0..len,
 								source: Some(field.source),
-							});
+							}));
+						}
+					},
+					Protocol::GenerateContent(protocol) => {
+						let observation = protocol.observe(&parsed, id, event_type)?;
+						for index in protocol.newly_immutable() {
+							if let Some(channel) = self.channels.get_mut(&Key::GenerateContent(*index)) {
+								if let Some(guard) = channel.first_mask_hit {
+									self.sequence.as_mut().expect("native sequence").observe(
+										guard,
+										None,
+										BuiltinGuardAction::Reject,
+									)?;
+								}
+								if let Some(pipeline) = channel.text.ordered_mask_mut() {
+									pipeline.reject_masking();
+								}
+							}
+						}
+						for work in observation.work {
+							match work {
+								super::streaming_generate_content::Work::Finish(key) => {
+									classified.push(ClassifiedWork::Finish(Key::GenerateContent(key)))
+								},
+								super::streaming_generate_content::Work::Text(field) => {
+									if field.source.is_empty() {
+										continue;
+									}
+									let len = field.destination.text(&parsed).len();
+									classified.push(ClassifiedWork::Text(ClassifiedField {
+										key: Key::GenerateContent(field.key),
+										location: FieldLocation::GenerateContent(field.destination),
+										fresh: 0..len,
+										source: Some(field.source),
+									}));
+								},
+							}
 						}
 					},
 					Protocol::Responses(protocol) => {
@@ -995,7 +1084,7 @@ impl CommittedChatInspection {
 							if copy.source.end == 0 {
 								continue;
 							}
-							classified.push(ClassifiedField {
+							classified.push(ClassifiedWork::Text(ClassifiedField {
 								key: Key::Responses(copy.key),
 								location: FieldLocation::Responses {
 									destination: copy.copy,
@@ -1003,11 +1092,21 @@ impl CommittedChatInspection {
 								},
 								fresh: copy.fresh,
 								source: Some(copy.source),
-							});
+							}));
 						}
 					},
 				}
-				for field in classified {
+				let deferred_registration = matches!(self.protocol, Protocol::GenerateContent(_));
+				// One reservation per classified run, bounded by the existing field/channel limits.
+				let mut reserved_ends = BTreeMap::<Key, u64>::new();
+				for work in classified {
+					let field = match work {
+						ClassifiedWork::Text(field) => field,
+						ClassifiedWork::Finish(key) => {
+							fields.push_back(ActiveWork::Finish(key));
+							continue;
+						},
+					};
 					let key = field.key;
 					let text = &field.location.text(&parsed)[field.fresh.clone()];
 					if !self.channels.contains_key(&key) && self.channels.len() >= self.max_channels {
@@ -1018,6 +1117,9 @@ impl CommittedChatInspection {
 							Protocol::Chat(_) => "verified Chat field association limit exceeded",
 							Protocol::Responses(_) => "verified Responses field association limit exceeded",
 							Protocol::Messages(_) => "verified Messages field association limit exceeded",
+							Protocol::GenerateContent(_) => {
+								"verified GenerateContent field association limit exceeded"
+							},
 						}));
 					}
 					let suppressed = self.suppressing();
@@ -1056,12 +1158,21 @@ impl CommittedChatInspection {
 					let immutable = match (key, &self.protocol) {
 						(Key::Responses(key), Protocol::Responses(native)) => native.immutable(key),
 						(Key::Messages(index), Protocol::Messages(native)) => native.immutable(index),
+						(Key::GenerateContent(key), Protocol::GenerateContent(native)) => {
+							native.immutable(&key)
+						},
 						_ => false,
 					};
 					if immutable && let Some(pipeline) = channel.text.ordered_mask_mut() {
 						pipeline.reject_masking();
 					}
-					let start = channel.text.observed();
+					let start = if deferred_registration {
+						*reserved_ends
+							.entry(key)
+							.or_insert_with(|| channel.text.observed())
+					} else {
+						channel.text.observed()
+					};
 					let end = start
 						.checked_add(text.len() as u64)
 						.ok_or_else(|| error("verified stream field offset overflow"))?;
@@ -1072,7 +1183,11 @@ impl CommittedChatInspection {
 					{
 						return Err(error("native fresh source disagrees with scanner"));
 					}
-					if !text.is_empty()
+					if deferred_registration {
+						reserved_ends.insert(key, end);
+					}
+					if !deferred_registration
+						&& !text.is_empty()
 						&& let Some(pipeline) = channel.text.ordered_mask_mut()
 					{
 						pipeline.set_limits(
@@ -1106,14 +1221,15 @@ impl CommittedChatInspection {
 						wait_keys.push(key);
 					}
 					if !text.is_empty() {
-						fields.push_back(ActiveField {
+						fields.push_back(ActiveWork::Text(ActiveField {
 							key,
+							registration_end: deferred_registration.then_some(end),
 							location: field.location,
 							fresh: field.fresh,
 							offset: 0,
 							round_end: 0,
 							detector_index: 0,
-						});
+						}));
 					}
 				}
 				value = Some(parsed);
@@ -1137,7 +1253,7 @@ impl CommittedChatInspection {
 		}
 		if active {
 			self.active = Some(ActiveEvent {
-				id,
+				id: Some(id),
 				value,
 				fields,
 				finished,
@@ -1308,11 +1424,12 @@ impl CommittedChatInspection {
 	/// One bounded semantic step. A phone row requests a yield before any other semantic work.
 	pub(super) fn advance(&mut self) -> Result<Advance, crate::http::Error> {
 		if self.suppressing()
-			&& self
-				.events
-				.first_key_value()
-				.is_some_and(|(id, _)| self.active.as_ref().is_none_or(|active| active.id != *id))
-		{
+			&& self.events.first_key_value().is_some_and(|(id, _)| {
+				self
+					.active
+					.as_ref()
+					.is_none_or(|active| active.id != Some(*id))
+			}) {
 			if let Some((_, event)) = self.events.pop_first()
 				&& let Some(mask) = event.mask
 			{
@@ -1336,7 +1453,7 @@ impl CommittedChatInspection {
 		if let Some(key) = active
 			.pending_channel
 			.map(|p| p.key)
-			.or_else(|| active.fields.front().map(|f| f.key))
+			.or_else(|| active.fields.front().and_then(ActiveWork::text_key))
 		{
 			self.set_pipeline_limits(key);
 		}
@@ -1434,7 +1551,27 @@ impl CommittedChatInspection {
 			if progress.evaluated_row {
 				outcome = Advance::WorkYield;
 			}
-		} else if let Some(field) = active.fields.front_mut() {
+		} else if matches!(active.fields.front(), Some(ActiveWork::Finish(_))) {
+			let Some(ActiveWork::Finish(key)) = active.fields.pop_front() else {
+				unreachable!()
+			};
+			if self.finish_channel(key, &mut active.pending_channel)? {
+				return Ok(Advance::Rejected);
+			}
+		} else if let Some(ActiveWork::Text(field)) = active.fields.front_mut() {
+			if let Some(end) = field.registration_end.take() {
+				let before = self.channels[&field.key].text.retained_len();
+				if let Some(pipeline) = self
+					.channels
+					.get_mut(&field.key)
+					.expect("registered channel")
+					.text
+					.ordered_mask_mut()
+				{
+					pipeline.register_event_field(end, active.id.expect("data event"))?;
+				}
+				self.account_channel(field.key, before)?;
+			}
 			let text = &field
 				.location
 				.text(active.value.as_ref().expect("data event"))[field.fresh.clone()];
@@ -1580,11 +1717,13 @@ impl CommittedChatInspection {
 				active.finish_all = false;
 			}
 		} else {
-			let event = self.events.get_mut(&active.id).expect("active event");
-			if let Some(mask) = &mut event.mask {
-				mask.value = active.value.take();
+			if let Some(id) = active.id {
+				let event = self.events.get_mut(&id).expect("active event");
+				if let Some(mask) = &mut event.mask {
+					mask.value = active.value.take();
+				}
+				event.complete = true;
 			}
-			event.complete = true;
 			return Ok(Advance::Continue);
 		}
 		self.active = Some(active);
@@ -1782,6 +1921,15 @@ impl CommittedChatInspection {
 							}
 							fresh_projection
 						},
+						(Protocol::GenerateContent(native), FieldLocation::GenerateContent(_)) => {
+							if fresh_projection.is_some() {
+								let Key::GenerateContent(index) = field.key else {
+									unreachable!()
+								};
+								native.record_projection(index)?;
+							}
+							fresh_projection
+						},
 						_ => fresh_projection,
 					};
 					if let Some(projected) = projected {
@@ -1892,6 +2040,8 @@ fn project_field(
 
 #[cfg(test)]
 mod component_tests;
+#[cfg(test)]
+mod generate_content_tests;
 
 /// Actual logical ownership after each pipeline operation, across every channel.
 /// Transient finite context/tail copies use the separate allocation-site observer.

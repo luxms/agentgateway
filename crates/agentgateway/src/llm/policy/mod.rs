@@ -106,6 +106,7 @@ mod streaming_chat;
 mod streaming_committed_chat;
 mod streaming_email;
 mod streaming_finite;
+mod streaming_generate_content;
 pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_mask_pipeline;
@@ -602,6 +603,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),
 	/// Native Messages text and visible thinking, using the ordered built-in engine.
 	VerifiedMessagesBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native GenerateContent visible and thought runs, using the ordered built-in engine.
+	VerifiedGenerateContentBuiltinSequence(VerifiedBuiltinSequence),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
