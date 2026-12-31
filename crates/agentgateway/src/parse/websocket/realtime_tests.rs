@@ -12,12 +12,12 @@ use crate::telemetry::metrics::GuardrailAction;
 const B: usize = 65_536;
 
 // This wire reader deliberately does not use the guarded production accumulator.
-struct PeerFrame {
-	opcode: u8,
-	masked: bool,
-	payload: Vec<u8>,
+pub(super) struct PeerFrame {
+	pub(super) opcode: u8,
+	pub(super) masked: bool,
+	pub(super) payload: Vec<u8>,
 }
-async fn frame(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<PeerFrame> {
+pub(super) async fn frame(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<PeerFrame> {
 	let mut header = [0; 2];
 	io.read_exact(&mut header).await?;
 	assert_ne!(
@@ -49,7 +49,7 @@ async fn frame(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<PeerFrame> 
 		payload,
 	})
 }
-fn encoded(payload: &[u8], opcode: u8, fin: bool, masked: bool) -> Vec<u8> {
+pub(super) fn encoded(payload: &[u8], opcode: u8, fin: bool, masked: bool) -> Vec<u8> {
 	let mut out = vec![(if fin { 128 } else { 0 }) | opcode];
 	let bit = if masked { 128 } else { 0 };
 	match payload.len() {
@@ -75,7 +75,7 @@ fn encoded(payload: &[u8], opcode: u8, fin: bool, masked: bool) -> Vec<u8> {
 	);
 	out
 }
-async fn send(io: &mut (impl AsyncWrite + Unpin), value: &Value, masked: bool) {
+pub(super) async fn send(io: &mut (impl AsyncWrite + Unpin), value: &Value, masked: bool) {
 	io.write_all(&encoded(
 		&serde_json::to_vec(value).unwrap(),
 		1,
@@ -85,13 +85,13 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), value: &Value, masked: bool) {
 	.await
 	.unwrap();
 }
-async fn next(io: &mut (impl AsyncRead + Unpin)) -> PeerFrame {
+pub(super) async fn next(io: &mut (impl AsyncRead + Unpin)) -> PeerFrame {
 	tokio::time::timeout(Duration::from_secs(3), frame(io))
 		.await
 		.expect("proxy made no wire progress")
 		.unwrap()
 }
-async fn through_ping(io: &mut (impl AsyncRead + Unpin), token: &[u8]) -> Vec<Value> {
+pub(super) async fn through_ping(io: &mut (impl AsyncRead + Unpin), token: &[u8]) -> Vec<Value> {
 	let mut values = vec![];
 	loop {
 		let f = next(io).await;
@@ -103,7 +103,7 @@ async fn through_ping(io: &mut (impl AsyncRead + Unpin), token: &[u8]) -> Vec<Va
 		values.push(serde_json::from_slice(&f.payload).unwrap());
 	}
 }
-fn event(mut value: Value) -> Value {
+pub(super) fn event(mut value: Value) -> Value {
 	static NEXT: AtomicUsize = AtomicUsize::new(0);
 	value["event_id"] = json!(format!("test-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
 	value
@@ -111,22 +111,22 @@ fn event(mut value: Value) -> Value {
 fn rule(action: &str) -> Value {
 	json!({"regex":{"action":action,"rules":[{"builtin":"email"}]},"rejection":{"body":"realtime blocked","status":451}})
 }
-fn guard(request: Vec<Value>, response: Vec<Value>) -> PromptGuard {
+pub(super) fn guard(request: Vec<Value>, response: Vec<Value>) -> PromptGuard {
 	serde_json::from_value(json!({"streaming":"Enabled","request":request,"response":response}))
 		.unwrap()
 }
-struct Harness {
-	client: DuplexStream,
-	provider: DuplexStream,
-	task: tokio::task::JoinHandle<()>,
-	log: GuardrailLog,
-	policy_client: PolicyClient,
+pub(super) struct Harness {
+	pub(super) client: DuplexStream,
+	pub(super) provider: DuplexStream,
+	pub(super) task: tokio::task::JoinHandle<()>,
+	pub(super) log: GuardrailLog,
+	pub(super) policy_client: PolicyClient,
 }
 impl Harness {
-	fn new(guard: PromptGuard, limit: usize) -> Self {
+	pub(super) fn new(guard: PromptGuard, limit: usize) -> Self {
 		Self::with_client_capacity(guard, limit, 4 * B)
 	}
-	fn with_client_capacity(guard: PromptGuard, limit: usize, capacity: usize) -> Self {
+	pub(super) fn with_client_capacity(guard: PromptGuard, limit: usize, capacity: usize) -> Self {
 		let (client, client_proxy) = tokio::io::duplex(capacity);
 		let (provider, provider_proxy) = tokio::io::duplex(4 * B);
 		let log = GuardrailLog::default();
@@ -150,7 +150,7 @@ impl Harness {
 			policy_client,
 		}
 	}
-	async fn stop(&mut self) {
+	pub(super) async fn stop(&mut self) {
 		self.client.shutdown().await.unwrap();
 		self.provider.shutdown().await.unwrap();
 		tokio::time::timeout(Duration::from_secs(3), &mut self.task)
@@ -158,7 +158,7 @@ impl Harness {
 			.expect("proxy retained a disconnected owner")
 			.unwrap();
 	}
-	fn actions(&self) -> Vec<GuardrailAction> {
+	pub(super) fn actions(&self) -> Vec<GuardrailAction> {
 		self
 			.log
 			.load_clone()
@@ -181,23 +181,23 @@ fn request(text: &str) -> Value {
 fn response(id: &str, status: &str, output: Vec<Value>) -> Value {
 	json!({"id":id,"object":"realtime.response","status":status,"status_details":null,"output":output,"output_modalities":["text"],"max_output_tokens":"inf","usage":null})
 }
-fn created(id: &str) -> Value {
+pub(super) fn created(id: &str) -> Value {
 	event(json!({"type":"response.created","response":response(id,"in_progress",vec![])}))
 }
-fn item(id: &str, text: &str) -> Value {
+pub(super) fn item(id: &str, text: &str) -> Value {
 	json!({"id":id,"type":"message","role":"assistant","status":"completed","content":[{"type":"text","text":text}]})
 }
-fn delta(response: &str, item: &str, content: usize, text: &str) -> Value {
+pub(super) fn delta(response: &str, item: &str, content: usize, text: &str) -> Value {
 	event(
 		json!({"type":"response.output_text.delta","response_id":response,"item_id":item,"output_index":0,"content_index":content,"delta":text}),
 	)
 }
-fn text_done(response: &str, item: &str, content: usize, text: &str) -> Value {
+pub(super) fn text_done(response: &str, item: &str, content: usize, text: &str) -> Value {
 	event(
 		json!({"type":"response.output_text.done","response_id":response,"item_id":item,"output_index":0,"content_index":content,"text":text}),
 	)
 }
-fn done(id: &str, output: Vec<Value>) -> Value {
+pub(super) fn done(id: &str, output: Vec<Value>) -> Value {
 	event(json!({"type":"response.done","response":response(id,"completed",output)}))
 }
 
@@ -517,9 +517,20 @@ async fn realtime_final_only_and_residual_text_are_inspected_before_terminal_for
 						.unwrap()
 						.contains("alice@example.com")
 				);
-				let cancellation: Value =
-					serde_json::from_slice(&next(&mut h.provider).await.payload).unwrap();
-				assert_eq!(cancellation["response_id"], "r");
+				if !final_only {
+					let cancellation: Value =
+						serde_json::from_slice(&next(&mut h.provider).await.payload).unwrap();
+					assert_eq!(cancellation["response_id"], "r");
+				}
+				h.client
+					.write_all(&encoded(b"terminal-cancel-check", 9, true, true))
+					.await
+					.unwrap();
+				assert!(
+					through_ping(&mut h.provider, b"terminal-cancel-check")
+						.await
+						.is_empty()
+				);
 			} else {
 				assert!(values.contains(&final_value));
 				assert!(h.actions().contains(&GuardrailAction::Audit));
@@ -919,9 +930,7 @@ async fn realtime_completed_text_retires_but_later_copies_are_reinspected() {
 		json!({"type":"conversation.item.retrieved","item":item("retired-item-0","alice@example.com")}),
 	);
 	send(&mut h.provider, &late, false).await;
-	let cancel: Value = serde_json::from_slice(&next(&mut h.provider).await.payload).unwrap();
-	assert_eq!(cancel["type"], "response.cancel");
-	assert_eq!(cancel["response_id"], "retired-0");
+
 	h.provider
 		.write_all(&encoded(b"late-copy", 9, true, false))
 		.await
@@ -940,6 +949,16 @@ async fn realtime_completed_text_retires_but_later_copies_are_reinspected() {
 			.contains("alice@example.com")
 	);
 	assert_eq!(h.actions(), [GuardrailAction::Reject]);
+	h.client
+		.write_all(&encoded(b"retired-no-cancel", 9, true, true))
+		.await
+		.unwrap();
+	assert!(
+		through_ping(&mut h.provider, b"retired-no-cancel")
+			.await
+			.is_empty(),
+		"a retired copy cannot cancel a completed response"
+	);
 	h.stop().await;
 }
 

@@ -1,9 +1,12 @@
-//! Realtime response containment. Windows remain legacy inspection, not verified
-//! incremental frontiers; previously released text/audio cannot be recalled.
-//! Active original text and identity strings each have an aggregate B bound. Retained
-//! wire has a separate 2B bound; provisional parsed items have a separate B bound
-//! (replacement can temporarily retain old and new snapshots). Lifetime identities
-//! and pending copy references have B-derived caps; completed text is retired.
+//! Realtime identity, copy projection and connection-wide wire ownership.
+//! Admitted built-in sequences use the shared commitment pipeline; other admitted
+//! guards retain explicitly legacy windows. Audio bytes remain uninspected.
+//! Active original and transformed histories each have an aggregate B bound;
+//! shared pipeline text has a separate B bound and one derived Phone workspace.
+//! Held wire and parsed JSON each have a 2B bound; provisional parsed items have
+//! a B bound (replacement may temporarily retain old and new snapshots). Identity,
+//! pipeline metadata and pending copy references have B-derived caps. Completed
+//! scopes retire; later complete retrievals are fresh bounded policy operations.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -12,15 +15,47 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use crate::cel::RequestSnapshot;
+use crate::llm::policy::realtime_sequence::{Charges, Limits, RealtimeSequence};
 use crate::llm::policy::streaming_guardrails::{
 	DEFAULT_EVAL_THRESHOLD, OVERLAP_BYTES, evaluate_window,
 };
-use crate::llm::policy::{PromptGuard, StreamingEvaluator, StreamingGuardrailOutcome};
+use crate::llm::policy::{
+	PromptGuard, StreamingEvaluator, StreamingGuardrailOutcome, VerifiedBuiltinSequence,
+};
 use crate::proxy::httpproxy::PolicyClient;
 use crate::telemetry::log::GuardrailLog;
 
 fn error(message: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(message))
+}
+// One process call can release old held snapshots plus its current event. Each
+// nonempty raw text copy can grow to one maximum marker per source byte, including
+// early partial snapshots of a match completed later. Markers have no @ or digits
+// and real <> boundaries, so none of the five detectors can remask/cross them.
+// Reserve at most ten bytes for each newly encoded unmasked WebSocket frame.
+fn forward_allowance(
+	held_wire: usize,
+	current_wire: usize,
+	held_records: usize,
+) -> Result<usize, crate::http::Error> {
+	held_wire
+		.checked_add(current_wire)
+		.and_then(|n| n.checked_mul(crate::llm::policy::realtime_sequence::max_marker_len()))
+		.and_then(|n| {
+			held_records
+				.checked_add(1)
+				.and_then(|records| records.checked_mul(10))
+				.and_then(|headers| n.checked_add(headers))
+		})
+		.ok_or_else(|| error("Realtime prepared output budget exceeded"))
+}
+fn charge_forward(used: &mut usize, limit: usize, bytes: usize) -> Result<(), crate::http::Error> {
+	let next = used
+		.checked_add(bytes)
+		.filter(|n| *n <= limit)
+		.ok_or_else(|| error("Realtime prepared output budget exceeded"))?;
+	*used = next;
+	Ok(())
 }
 fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, crate::http::Error> {
 	value
@@ -45,7 +80,10 @@ fn index(value: &Value, field: &str, limit: usize) -> Result<usize, crate::http:
 }
 // Count canonical bytes before retaining a provisional parsed snapshot. The
 // parser already bounds depth/nodes; this adds an aggregate retained-copy bound.
-fn json_size(value: &Value, limit: usize) -> Result<usize, crate::http::Error> {
+fn json_size(
+	value: &(impl serde::Serialize + ?Sized),
+	limit: usize,
+) -> Result<usize, crate::http::Error> {
 	struct Counter {
 		bytes: usize,
 		limit: usize,
@@ -66,6 +104,25 @@ fn json_size(value: &Value, limit: usize) -> Result<usize, crate::http::Error> {
 	let mut counter = Counter { bytes: 0, limit };
 	serde_json::to_writer(&mut counter, value).map_err(crate::http::Error::new)?;
 	Ok(counter.bytes)
+}
+fn replace_charge(
+	total: &mut Charges,
+	before: Charges,
+	after: Charges,
+) -> Result<(), crate::http::Error> {
+	for (value, old, new) in [
+		(&mut total.bytes, before.bytes, after.bytes),
+		(&mut total.records, before.records, after.records),
+		(&mut total.edits, before.edits, after.edits),
+		(&mut total.workspace, before.workspace, after.workspace),
+		(&mut total.metadata, before.metadata, after.metadata),
+	] {
+		*value = value
+			.checked_sub(old)
+			.and_then(|n| n.checked_add(new))
+			.ok_or_else(|| error("Realtime sequence accounting overflow"))?;
+	}
+	Ok(())
 }
 type ChannelKey = (usize, usize);
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +149,7 @@ struct Item {
 	done: bool,
 }
 struct Response {
+	operation: Option<u64>,
 	evaluators: Vec<Box<dyn StreamingEvaluator>>,
 	items: BTreeMap<usize, Item>,
 	channels: BTreeMap<ChannelKey, Channel>,
@@ -104,7 +162,68 @@ struct Unbound {
 	complete: bool,
 	blocked: bool,
 }
+#[derive(Clone, Copy)]
+enum Location {
+	Root(&'static str),
+	Part(&'static str),
+	Item(usize, &'static str),
+	Response(usize, usize, &'static str),
+}
+impl Location {
+	fn get(self, value: &Value) -> &str {
+		self.at(value).as_str().expect("validated text")
+	}
+	fn at(self, value: &Value) -> &Value {
+		match self {
+			Self::Root(field) => &value[field],
+			Self::Part(field) => &value["part"][field],
+			Self::Item(part, field) => &value["item"]["content"][part][field],
+			Self::Response(output, part, field) => {
+				&value["response"]["output"][output]["content"][part][field]
+			},
+		}
+	}
+	fn set(self, value: &mut Value, text: String) {
+		let target = match self {
+			Self::Root(field) => &mut value[field],
+			Self::Part(field) => &mut value["part"][field],
+			Self::Item(part, field) => &mut value["item"]["content"][part][field],
+			Self::Response(output, part, field) => {
+				&mut value["response"]["output"][output]["content"][part][field]
+			},
+		};
+		*target = Value::String(text);
+	}
+}
+struct Copy {
+	key: ChannelKey,
+	start: u64,
+	end: u64,
+	fresh: bool,
+	append: bool,
+	location: Location,
+}
+struct History {
+	end: u64,
+	text: String,
+}
+struct Operation {
+	sequence: RealtimeSequence,
+	owner: Option<String>,
+	unbound: Option<String>,
+	completed: bool,
+	inspected: bool,
+	histories: BTreeMap<ChannelKey, History>,
+	intervened: bool,
+	queued_events: usize,
+	retirement_queued: bool,
+}
 struct Held {
+	event: u64,
+	operation: Option<u64>,
+	value: Option<Value>,
+	json_charge: usize,
+	copies: Vec<Copy>,
 	raw: Bytes,
 	owner: Option<String>,
 	needs: Vec<(ChannelKey, usize)>,
@@ -149,6 +268,19 @@ pub(super) struct RealtimeResponses {
 	held_refs: usize,
 	limit: usize,
 	max_records: usize,
+	verified: Option<VerifiedBuiltinSequence>,
+	operations: BTreeMap<u64, Operation>,
+	next_operation: u64,
+	next_event: u64,
+	json_bytes: usize,
+	transformed_bytes: usize,
+	sequence_charges: Charges,
+	retiring: VecDeque<u64>,
+	prepared: Vec<(u64, u64)>,
+	settled_reports: Vec<u64>,
+	work_since_yield: usize,
+	forward_limit: usize,
+	forward_bytes: usize,
 }
 impl RealtimeResponses {
 	pub(super) fn new(
@@ -177,6 +309,640 @@ impl RealtimeResponses {
 			held_refs: 0,
 			limit,
 			max_records: (limit / 64).max(1),
+			verified: VerifiedBuiltinSequence::from_guards(&guard.response),
+			operations: BTreeMap::new(),
+			next_operation: 0,
+			next_event: 0,
+			json_bytes: 0,
+			transformed_bytes: 0,
+			sequence_charges: Charges::default(),
+			retiring: VecDeque::new(),
+			prepared: Vec::new(),
+			settled_reports: Vec::new(),
+			work_since_yield: 0,
+			forward_limit: 0,
+			forward_bytes: 0,
+		}
+	}
+	fn forward(&mut self, out: &mut Vec<Directive>, wire: Bytes) -> Result<(), crate::http::Error> {
+		charge_forward(&mut self.forward_bytes, self.forward_limit, wire.len())?;
+		out.push(Directive::Forward(wire));
+		Ok(())
+	}
+	#[cfg(test)]
+	pub(super) fn forward_budget(&self) -> (usize, usize) {
+		(self.forward_limit, self.forward_bytes)
+	}
+	fn validate_mask_metadata(&self, value: &Value) -> Result<(), crate::http::Error> {
+		use crate::llm::policy::realtime_sequence::immutable_metadata;
+		if !self
+			.verified
+			.as_ref()
+			.is_some_and(|capability| capability.has_mask)
+		{
+			return Ok(());
+		}
+		let check = |value: &Value| {
+			if immutable_metadata(value) {
+				Err(error(
+					"Realtime Mask signed or annotated metadata is unsupported",
+				))
+			} else {
+				Ok(())
+			}
+		};
+		let item = |value: &Value| -> Result<(), crate::http::Error> {
+			if value.get("type").and_then(Value::as_str) == Some("message")
+				&& value.get("role").and_then(Value::as_str) == Some("assistant")
+			{
+				check(value)?;
+				if let Some(parts) = value.get("content").and_then(Value::as_array) {
+					for part in parts {
+						check(part)?;
+					}
+				}
+			}
+			Ok(())
+		};
+		let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+		if kind.starts_with("response.") {
+			check(value)?;
+		}
+		if matches!(kind, "response.created" | "response.done") {
+			check(&value["response"])?;
+			if let Some(items) = value["response"].get("output").and_then(Value::as_array) {
+				for value in items {
+					item(value)?;
+				}
+			}
+		} else if kind.starts_with("response.content_part.") {
+			check(&value["part"])?;
+		}
+		if let Some(value) = value.get("item") {
+			item(value)?;
+		}
+		Ok(())
+	}
+	#[cfg(test)]
+	pub(super) fn has_pending_card(&self) -> bool {
+		self
+			.operations
+			.values()
+			.any(|op| op.sequence.has_pending_card())
+	}
+	#[cfg(test)]
+	pub(super) fn has_phone_workspace(&self) -> bool {
+		self.sequence_charges.workspace > 0
+	}
+	fn new_operation(
+		&mut self,
+		owner: Option<String>,
+		unbound: Option<String>,
+	) -> Result<u64, crate::http::Error> {
+		if self.operations.len() >= self.max_records {
+			return Err(error("Realtime operation record budget exceeded"));
+		}
+		let capability = self.verified.as_ref().expect("verified");
+		let metadata = capability
+			.actions
+			.len()
+			.checked_mul(96)
+			.and_then(|n| self.sequence_charges.metadata.checked_add(n))
+			.filter(|n| *n <= self.limit)
+			.ok_or_else(|| error("Realtime sequence metadata budget exceeded"))?;
+		let sequence = RealtimeSequence::new(capability, self.limit)?;
+		self.sequence_charges.metadata = metadata;
+		let id = self.next_operation;
+		self.next_operation = id
+			.checked_add(1)
+			.ok_or_else(|| error("Realtime operation ordinal overflow"))?;
+		self.operations.insert(
+			id,
+			Operation {
+				sequence,
+				owner,
+				unbound,
+				completed: false,
+				inspected: false,
+				histories: BTreeMap::new(),
+				intervened: false,
+				queued_events: 0,
+				retirement_queued: false,
+			},
+		);
+		Ok(id)
+	}
+	fn operation_limits(&self, id: u64) -> Result<Limits, crate::http::Error> {
+		let own = self.operations[&id].sequence.charges();
+		let all = self.sequence_charges;
+		Ok(Limits {
+			bytes: self.limit.saturating_sub(
+				all
+					.bytes
+					.checked_sub(own.bytes)
+					.ok_or_else(|| error("Realtime sequence accounting overflow"))?,
+			),
+			records: self.max_records.saturating_sub(
+				all
+					.records
+					.checked_sub(own.records)
+					.ok_or_else(|| error("Realtime sequence accounting overflow"))?,
+			),
+			edits: self.max_records.saturating_sub(
+				all
+					.edits
+					.checked_sub(own.edits)
+					.ok_or_else(|| error("Realtime sequence accounting overflow"))?,
+			),
+			metadata: self.limit.saturating_sub(
+				all
+					.metadata
+					.checked_sub(own.metadata)
+					.ok_or_else(|| error("Realtime sequence accounting overflow"))?,
+			),
+		})
+	}
+	fn account_operation(&mut self, id: u64, before: Charges) -> Result<(), crate::http::Error> {
+		replace_charge(
+			&mut self.sequence_charges,
+			before,
+			self.operations[&id].sequence.charges(),
+		)
+	}
+	fn queue_retirement(&mut self, id: u64) {
+		let op = self.operations.get_mut(&id).expect("operation");
+		if (op.completed || op.intervened) && op.queued_events == 0 && !op.retirement_queued {
+			op.retirement_queued = true;
+			self.retiring.push_back(id);
+		}
+	}
+	async fn drive(&mut self, id: u64, out: &mut Vec<Directive>) -> Result<(), crate::http::Error> {
+		loop {
+			let limits = self.operation_limits(id)?;
+			let before = self.operations[&id].sequence.charges();
+			let progress = self
+				.operations
+				.get_mut(&id)
+				.expect("operation")
+				.sequence
+				.advance(limits)?;
+			self.account_operation(id, before)?;
+			if !progress.worked {
+				break;
+			}
+			self.work_since_yield += 1;
+			if progress.evaluated_row || self.work_since_yield >= 32 {
+				self.work_since_yield = 0;
+				tokio::task::yield_now().await;
+			}
+		}
+		self.settle_operation(id, out);
+		Ok(())
+	}
+	async fn feed_standalone(
+		&mut self,
+		op: u64,
+		value: &Value,
+		event: u64,
+		complete: bool,
+		out: &mut Vec<Directive>,
+	) -> Result<Vec<Copy>, crate::http::Error> {
+		let parts = value["item"]["content"]
+			.as_array()
+			.ok_or_else(|| error("invalid Realtime message content"))?;
+		let mut copies = Vec::new();
+		for (index, part) in parts.iter().enumerate() {
+			let update = self.part((0, index), part, complete, false, false)?;
+			let before = usize::try_from(self.operations[&op].sequence.observed(update.key))
+				.map_err(|_| error("Realtime source offset overflow"))?;
+			let suffix = update
+				.text
+				.get(before..)
+				.ok_or_else(|| error("Realtime unbound source offset invalid"))?;
+			let (start, fresh) = self
+				.feed_verified(
+					op,
+					update.key,
+					suffix,
+					update.text.len() as u64,
+					event,
+					complete,
+					out,
+				)
+				.await?;
+			copies.push(Copy {
+				key: update.key,
+				start,
+				end: update.text.len() as u64,
+				fresh,
+				append: false,
+				location: Location::Item(
+					index,
+					if update.kind == TextKind::Transcript {
+						"transcript"
+					} else {
+						"text"
+					},
+				),
+			});
+		}
+		Ok(copies)
+	}
+	async fn inspect_pending_unbound(
+		&mut self,
+		id: &str,
+		op: u64,
+		binding: Option<(&str, usize)>,
+		out: &mut Vec<Directive>,
+	) -> Result<(), crate::http::Error> {
+		// Move one already-bounded JSON owner out while inspecting it; never clone a
+		// complete queue. Old field boundaries remain original event boundaries.
+		for position in 0..self.held.len() {
+			if self.held[position].unbound.as_deref() != Some(id)
+				|| self.held[position].operation.is_some()
+			{
+				continue;
+			}
+			let value = self.held[position]
+				.value
+				.take()
+				.expect("retained provisional JSON");
+			let event = self.held[position].event;
+			let copies = if let Some((response, output)) = binding {
+				let updates = self.item(response, output, &value["item"], false, false, false)?;
+				let mut copies = Vec::new();
+				for update in &updates {
+					let old = self.responses[response]
+						.channels
+						.get(&update.key)
+						.map_or(0, |channel| channel.text.len());
+					let end = self.update(response, update)?;
+					let (start, fresh) = self
+						.feed_verified(
+							op,
+							update.key,
+							&update.text[old..],
+							end as u64,
+							event,
+							false,
+							out,
+						)
+						.await?;
+					copies.push(Copy {
+						key: update.key,
+						start,
+						end: end as u64,
+						fresh,
+						append: false,
+						location: Self::location("conversation.item.added", update),
+					});
+				}
+				copies
+			} else {
+				self.feed_standalone(op, &value, event, false, out).await?
+			};
+			self.held_refs = self
+				.held_refs
+				.checked_add(copies.len())
+				.filter(|n| *n <= (self.limit / 16).max(1))
+				.ok_or_else(|| error("Realtime held reference budget exceeded"))?;
+			let entry = &mut self.held[position];
+			entry.value = Some(value);
+			entry.operation = Some(op);
+			self
+				.operations
+				.get_mut(&op)
+				.expect("operation")
+				.queued_events += 1;
+			entry.needs = copies
+				.iter()
+				.map(|copy| (copy.key, copy.end as usize))
+				.collect();
+			entry.copies = copies;
+			if let Some((response, _)) = binding {
+				entry.owner = Some(response.to_owned());
+				entry.unbound = None;
+			}
+		}
+		Ok(())
+	}
+	fn settle_operation(&mut self, id: u64, out: &mut Vec<Directive>) {
+		let operation = self.operations.get_mut(&id).expect("operation");
+		if operation.intervened || operation.sequence.winner(operation.completed).is_none() {
+			return;
+		}
+		let outcome = operation
+			.sequence
+			.rejection(&self.guard.response, self.original.as_deref(), true)
+			.expect("settled winner");
+		self.settled_reports.push(id);
+		operation.intervened = true;
+		let owner = operation.owner.clone();
+		if let Some(item) = &operation.unbound
+			&& let Some(state) = self.unbound.get_mut(item)
+		{
+			state.blocked = true;
+		}
+		if let Some(owner) = &owner {
+			self.responses.get_mut(owner).expect("response").blocked = true;
+			self.retire_text(owner);
+		}
+		out.push(Directive::Intervene {
+			response_id: owner,
+			outcome,
+		});
+		self.queue_retirement(id);
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn feed_verified(
+		&mut self,
+		id: u64,
+		key: ChannelKey,
+		source: &str,
+		end: u64,
+		event: u64,
+		close: bool,
+		out: &mut Vec<Directive>,
+	) -> Result<(u64, bool), crate::http::Error> {
+		let start = self.operations[&id].sequence.observed(key);
+		let fresh = !source.is_empty();
+		if fresh {
+			self.operations.get_mut(&id).expect("operation").inspected = true;
+			let limits = self.operation_limits(id)?;
+			let before = self.operations[&id].sequence.charges();
+			self
+				.operations
+				.get_mut(&id)
+				.expect("operation")
+				.sequence
+				.register_field(key, end, event, limits)
+				.await?;
+			self.account_operation(id, before)?;
+			let mut offset = 0;
+			while offset < source.len() {
+				let limits = self.operation_limits(id)?;
+				let before = self.operations[&id].sequence.charges();
+				let sequence = &mut self.operations.get_mut(&id).expect("operation").sequence;
+				let amount = sequence.input_len(key, &source[offset..], limits)?;
+				sequence.append(key, &source[offset..offset + amount], limits)?;
+				self.account_operation(id, before)?;
+				offset += amount;
+				self.drive(id, out).await?;
+			}
+		}
+		if close {
+			self
+				.operations
+				.get_mut(&id)
+				.expect("operation")
+				.sequence
+				.finish_channel(key)?;
+			self.drive(id, out).await?;
+		}
+		Ok((start, fresh))
+	}
+	fn location(kind: &str, update: &Update<'_>) -> Location {
+		let field = if update.kind == TextKind::Transcript {
+			"transcript"
+		} else {
+			"text"
+		};
+		if matches!(kind, "response.created" | "response.done") {
+			Location::Response(update.key.0, update.key.1, field)
+		} else if kind.starts_with("response.content_part.") {
+			Location::Part(field)
+		} else if kind.starts_with("response.output_text.")
+			|| kind.starts_with("response.output_audio_transcript.")
+		{
+			Location::Root(if update.append { "delta" } else { field })
+		} else {
+			Location::Item(update.key.1, field)
+		}
+	}
+	fn prepare_verified(&mut self, entry: &mut Held) -> Result<(), crate::http::Error> {
+		let Some(id) = entry.operation else {
+			return Ok(());
+		};
+		let operation = self.operations.get_mut(&id).expect("operation");
+		let value = entry.value.as_mut().expect("retained verified JSON");
+		// One bounded scratch copy of the ready field outputs. Full snapshots borrow
+		// the archive in preflight; they are not cloned once per destination here.
+		let mut outputs = Vec::with_capacity(entry.copies.len());
+		let mut removed = 0usize;
+		let mut inserted = 0usize;
+		let mut changed = false;
+		for copy in &entry.copies {
+			if copy.end == 0 {
+				outputs.push(None);
+				continue;
+			}
+			let fresh = if copy.fresh {
+				Some(
+					operation
+						.sequence
+						.field_text(copy.key, copy.end, self.limit)?,
+				)
+			} else {
+				None
+			};
+			if let Some(fresh) = &fresh {
+				let history = operation
+					.histories
+					.entry(copy.key)
+					.or_insert_with(|| History {
+						end: 0,
+						text: String::new(),
+					});
+				if history.end != copy.start {
+					return Err(error("Realtime transformed history is out of order"));
+				}
+				self.transformed_bytes = self
+					.transformed_bytes
+					.checked_add(fresh.len())
+					.filter(|n| *n <= self.limit)
+					.ok_or_else(|| error("Realtime transformed history budget exceeded"))?;
+				history.text.push_str(fresh);
+				history.end = copy.end;
+			}
+			let history = operation
+				.histories
+				.get(&copy.key)
+				.ok_or_else(|| error("Realtime transformed history missing"))?;
+			if history.end != copy.end {
+				return Err(error("Realtime snapshot precedes transformed frontier"));
+			}
+			let replacement = if copy.append {
+				fresh.as_deref().unwrap_or("")
+			} else {
+				&history.text
+			};
+			let original = copy.location.get(value);
+			if replacement != original {
+				removed = removed
+					.checked_add(json_size(original, self.limit)?)
+					.ok_or_else(|| error("Realtime projected event budget exceeded"))?;
+				inserted = inserted
+					.checked_add(json_size(replacement, self.limit)?)
+					.ok_or_else(|| error("Realtime projected event budget exceeded"))?;
+				changed = true;
+			}
+			outputs.push(fresh);
+		}
+		// Check final simultaneous ownership, not a field-order-dependent temporary
+		// expansion before another field in this same event shrinks.
+		let next = entry
+			.json_charge
+			.checked_sub(removed)
+			.and_then(|n| n.checked_add(inserted))
+			.filter(|n| *n <= self.limit)
+			.ok_or_else(|| error("Realtime projected event budget exceeded"))?;
+		let global = self
+			.json_bytes
+			.checked_sub(entry.json_charge)
+			.and_then(|n| n.checked_add(next))
+			.filter(|n| *n <= self.limit.saturating_mul(2))
+			.ok_or_else(|| error("Realtime retained JSON budget exceeded"))?;
+		for (copy, fresh) in entry.copies.iter().zip(&outputs) {
+			if copy.end == 0 {
+				continue;
+			}
+			let replacement = if copy.append {
+				fresh.as_deref().unwrap_or("")
+			} else {
+				&operation.histories[&copy.key].text
+			};
+			if replacement != copy.location.get(value) {
+				copy.location.set(value, replacement.to_owned());
+			}
+		}
+		self.json_bytes = global;
+		entry.json_charge = next;
+		if changed {
+			let bytes = serde_json::to_vec(value).map_err(crate::http::Error::new)?;
+			if bytes.len() > self.limit {
+				return Err(error("Realtime projected event budget exceeded"));
+			}
+			entry.raw = super::encode_ws_text_frame(&bytes);
+		}
+		for copy in &entry.copies {
+			if copy.fresh {
+				let before = operation.sequence.charges();
+				operation.sequence.release_field(copy.key, copy.end)?;
+				replace_charge(
+					&mut self.sequence_charges,
+					before,
+					operation.sequence.charges(),
+				)?;
+			}
+		}
+		// Only the successful process handoff commits these tickets. A later error
+		// in this call discards its local output vector and must not publish Mask.
+		self.prepared.push((id, entry.event));
+		Ok(())
+	}
+	fn drain_verified(&mut self, out: &mut Vec<Directive>) -> Result<(), crate::http::Error> {
+		while let Some(entry) = self.held.front() {
+			let blocked = entry
+				.owner
+				.as_ref()
+				.is_some_and(|owner| self.responses[owner].blocked)
+				|| entry
+					.unbound
+					.as_ref()
+					.is_some_and(|id| self.unbound[id].blocked)
+				|| entry
+					.operation
+					.is_some_and(|id| self.operations[&id].sequence.suppressing());
+			if !blocked {
+				if entry
+					.unbound
+					.as_ref()
+					.is_some_and(|id| !self.unbound[id].complete)
+					&& entry.operation.is_none()
+				{
+					break;
+				}
+				if let Some(id) = entry.operation {
+					if !entry
+						.copies
+						.iter()
+						.all(|copy| self.operations[&id].sequence.committed(copy.key) >= copy.end)
+					{
+						break;
+					}
+				} else if !entry.needs.is_empty() {
+					break;
+				}
+			}
+			let mut entry = self.held.pop_front().expect("front");
+			let original_wire = entry.raw.len();
+			if !blocked {
+				self.prepare_verified(&mut entry)?;
+			}
+			self.wire_bytes -= original_wire;
+			self.held_refs -= entry.needs.len();
+			self.json_bytes -= entry.json_charge;
+			if let Some(id) = entry.operation {
+				let op = self.operations.get_mut(&id).expect("operation");
+				op.queued_events = op
+					.queued_events
+					.checked_sub(1)
+					.ok_or_else(|| error("Realtime event ownership underflow"))?;
+				self.queue_retirement(id);
+			}
+			if !blocked {
+				self.forward(out, entry.raw)?;
+			}
+		}
+		Ok(())
+	}
+	fn plan_retirement(&mut self) -> Result<(Vec<u64>, Charges, usize), crate::http::Error> {
+		let mut ids = Vec::new();
+		let mut charges = self.sequence_charges;
+		let mut history = self.transformed_bytes;
+		while let Some(id) = self.retiring.pop_front() {
+			let operation = self.operations.get_mut(&id).expect("retirement owner");
+			operation.retirement_queued = false;
+			if operation.queued_events != 0 {
+				continue;
+			}
+			replace_charge(
+				&mut charges,
+				operation.sequence.charges(),
+				Charges::default(),
+			)?;
+			for field in operation.histories.values() {
+				history = history
+					.checked_sub(field.text.len())
+					.ok_or_else(|| error("Realtime history accounting underflow"))?;
+			}
+			ids.push(id);
+		}
+		Ok((ids, charges, history))
+	}
+	fn retire_operations(&mut self, plan: (Vec<u64>, Charges, usize)) {
+		let (ids, charges, history) = plan;
+		self.sequence_charges = charges;
+		self.transformed_bytes = history;
+		for id in ids {
+			let mut operation = self
+				.operations
+				.remove(&id)
+				.expect("prevalidated retirement");
+			if operation.inspected {
+				let _ = operation.sequence.report(
+					&self.guard.response,
+					&self.client,
+					self.original.as_deref(),
+					&self.log,
+					operation.completed,
+				);
+			}
+			if let Some(owner) = operation.owner
+				&& self.responses[&owner].operation == Some(id)
+			{
+				self.responses.get_mut(&owner).expect("response").operation = None;
+			}
 		}
 	}
 	fn charge_record(&mut self, bytes: usize) -> Result<(), crate::http::Error> {
@@ -196,16 +962,26 @@ impl RealtimeResponses {
 			return Err(error("duplicate Realtime response identity"));
 		}
 		self.charge_record(id.len())?;
+		let operation = if self.verified.is_some() {
+			Some(self.new_operation(Some(id.to_owned()), None)?)
+		} else {
+			None
+		};
 		self.responses.insert(
 			id.to_owned(),
 			Response {
-				evaluators: self.guard.begin_streaming_response_guard(
-					&self.client,
-					&self.headers,
-					self.original.clone(),
-					None,
-					self.log.clone(),
-				),
+				operation,
+				evaluators: if self.verified.is_some() {
+					Vec::new()
+				} else {
+					self.guard.begin_streaming_response_guard(
+						&self.client,
+						&self.headers,
+						self.original.clone(),
+						None,
+						self.log.clone(),
+					)
+				},
 				items: BTreeMap::new(),
 				channels: BTreeMap::new(),
 				blocked: false,
@@ -498,7 +1274,10 @@ impl RealtimeResponses {
 		}
 		Ok(())
 	}
-	fn drain(&mut self, out: &mut Vec<Directive>) {
+	fn drain(&mut self, out: &mut Vec<Directive>) -> Result<(), crate::http::Error> {
+		if self.verified.is_some() {
+			return self.drain_verified(out);
+		}
 		while let Some(entry) = self.held.front() {
 			let state = entry.owner.as_ref().map(|id| &self.responses[id]);
 			let unbound = entry.unbound.as_ref().map(|id| &self.unbound[id]);
@@ -522,11 +1301,16 @@ impl RealtimeResponses {
 			self.wire_bytes -= entry.raw.len();
 			self.held_refs -= entry.needs.len();
 			if !blocked {
-				out.push(Directive::Forward(entry.raw));
+				self.forward(out, entry.raw)?;
 			}
 		}
+		Ok(())
 	}
 	async fn flush_pending(&mut self, out: &mut Vec<Directive>) -> Result<(), crate::http::Error> {
+		if self.verified.is_some() {
+			self.drain(out)?;
+			return Ok(());
+		}
 		let work = self
 			.responses
 			.iter()
@@ -541,7 +1325,7 @@ impl RealtimeResponses {
 		for (id, key) in work {
 			self.evaluate(&id, key, false, out).await?;
 		}
-		self.drain(out);
+		self.drain(out)?;
 		Ok(())
 	}
 	fn retire_text(&mut self, response: &str) {
@@ -621,6 +1405,14 @@ impl RealtimeResponses {
 		}
 		let old_bytes = self.unbound[id].bytes;
 		if complete {
+			if self.verified.is_some() {
+				self.provisional_bytes -= old_bytes;
+				let state = self.unbound.get_mut(id).expect("item");
+				state.item = None;
+				state.bytes = 0;
+				state.complete = true;
+				return Ok(());
+			}
 			let mut evaluators = self.guard.begin_streaming_response_guard(
 				&self.client,
 				&self.headers,
@@ -670,18 +1462,36 @@ impl RealtimeResponses {
 		id: &str,
 		out: &mut Vec<Directive>,
 	) -> Result<(), crate::http::Error> {
-		if !self.unbound.contains_key(id) {
+		if !self.unbound.contains_key(id) || self.owners.contains_key(id) {
 			return Ok(());
 		}
 		self.bind_item(response, output, id, "message")?;
+		for entry in &mut self.held {
+			if entry.unbound.as_deref() == Some(id) && entry.operation.is_some() {
+				entry.owner = Some(response.to_owned());
+			}
+		}
 		let state = self.unbound.get_mut(id).expect("item");
 		let pending = state.item.take();
 		self.provisional_bytes -= state.bytes;
 		state.bytes = 0;
 		let blocked = state.blocked;
+		if self.verified.is_some() && !blocked && !self.blocked(response)? {
+			let operation = self.responses[response]
+				.operation
+				.ok_or_else(|| error("Realtime response operation missing"))?;
+			self
+				.inspect_pending_unbound(id, operation, Some((response, output)), out)
+				.await?;
+			return Ok(());
+		}
 		let mut needs = Vec::new();
 		if blocked && !self.blocked(response)? {
 			self.responses.get_mut(response).expect("response").blocked = true;
+			if let Some(id) = self.responses[response].operation {
+				self.operations.get_mut(&id).expect("operation").intervened = true;
+				self.queue_retirement(id);
+			}
 			self.retire_text(response);
 			out.push(Directive::Cancel {
 				response_id: response.to_owned(),
@@ -726,10 +1536,76 @@ impl RealtimeResponses {
 		value: &Value,
 		raw: Bytes,
 	) -> Result<Vec<Directive>, crate::http::Error> {
+		self.forward_limit = forward_allowance(self.wire_bytes, raw.len(), self.held.len())?;
+		self.forward_bytes = 0;
+		self.validate_mask_metadata(value)?;
+		let mut result = self.process_inner(value, raw).await;
+		if let Ok(directives) = &mut result {
+			// The ID on a directive controls only provider cancellation. Final-copy
+			// findings still block and report, but cancelling a completed response can
+			// produce a provider error that disrupts an unrelated active response.
+			directives.retain_mut(|directive| match directive {
+				Directive::Intervene { response_id, .. } => {
+					if response_id
+						.as_ref()
+						.is_some_and(|id| self.responses.get(id).is_some_and(|state| state.terminal))
+					{
+						*response_id = None;
+					}
+					true
+				},
+				Directive::Cancel { response_id } => !self
+					.responses
+					.get(response_id)
+					.is_some_and(|state| state.terminal),
+				Directive::Forward(_) => true,
+			});
+			let retirement = self.plan_retirement()?;
+			for (operation, event) in self.prepared.drain(..) {
+				self
+					.operations
+					.get_mut(&operation)
+					.expect("preparation owner")
+					.sequence
+					.mark_prepared(event);
+			}
+			for id in self.settled_reports.drain(..) {
+				let _ = self
+					.operations
+					.get_mut(&id)
+					.expect("settled operation")
+					.sequence
+					.report(
+						&self.guard.response,
+						&self.client,
+						self.original.as_deref(),
+						&self.log,
+						true,
+					);
+			}
+			self.retire_operations(retirement);
+		} else {
+			self.prepared.clear();
+			self.settled_reports.clear();
+		}
+		result
+	}
+	async fn process_inner(
+		&mut self,
+		value: &Value,
+		raw: Bytes,
+	) -> Result<Vec<Directive>, crate::http::Error> {
 		if self.guard.response.is_empty() {
-			return Ok(vec![Directive::Forward(raw)]);
+			let mut out = Vec::new();
+			self.forward(&mut out, raw)?;
+			return Ok(out);
 		}
 		let kind = string(value, "type")?;
+		let event = self.next_event;
+		self.next_event = self
+			.next_event
+			.checked_add(1)
+			.ok_or_else(|| error("Realtime event ordinal overflow"))?;
 		let mut out = Vec::new();
 		let mut owner = None;
 		let mut updates = Vec::new();
@@ -1036,19 +1912,96 @@ impl RealtimeResponses {
 			_ => return Err(error("unsupported Realtime server event")),
 		}
 		let mut needs = Vec::new();
+		let mut copies = Vec::new();
+		let mut operation = None;
+		if self.verified.is_some()
+			&& value.get("item").is_some()
+			&& let Some(id) = unbound_owner.as_deref()
+			&& self.unbound[id].complete
+			&& !self.unbound[id].blocked
+		{
+			let op = self.new_operation(None, Some(id.to_owned()))?;
+			self.inspect_pending_unbound(id, op, None, &mut out).await?;
+			copies = self
+				.feed_standalone(op, value, event, true, &mut out)
+				.await?;
+			needs = copies
+				.iter()
+				.map(|copy| (copy.key, copy.end as usize))
+				.collect();
+			self.operations.get_mut(&op).expect("operation").completed = true;
+			self.queue_retirement(op);
+			self.drive(op, &mut out).await?;
+			operation = Some(op);
+		}
 		if let Some(id) = owner.as_deref() {
+			if self.verified.is_some() && !self.blocked(id)? {
+				operation = Some(if self.responses[id].terminal {
+					self.new_operation(Some(id.to_owned()), None)?
+				} else {
+					self.responses[id].operation.expect("response operation")
+				});
+			}
 			if !self.blocked(id)? {
 				for update in &updates {
+					let old = self.responses[id]
+						.channels
+						.get(&update.key)
+						.map_or(0, |channel| {
+							if channel.retired {
+								0
+							} else {
+								channel.text.len()
+							}
+						});
 					let end = self.update(id, update)?;
 					needs.push((update.key, end));
-					let channel = &self.responses[id].channels[&update.key];
-					if update.close
-						|| channel.text.len().saturating_sub(channel.ready)
-							>= DEFAULT_EVAL_THRESHOLD.min(self.limit.max(1))
-					{
-						self
-							.evaluate(id, update.key, update.close, &mut out)
+					if let Some(op) = operation {
+						let source = if update.append {
+							update.text
+						} else {
+							&update.text[old..]
+						};
+						let (start, fresh) = self
+							.feed_verified(
+								op,
+								update.key,
+								source,
+								end as u64,
+								event,
+								update.close,
+								&mut out,
+							)
 							.await?;
+						copies.push(Copy {
+							key: update.key,
+							start,
+							end: end as u64,
+							fresh,
+							append: update.append,
+							location: Self::location(kind, update),
+						});
+						let committed = self.operations[&op].sequence.committed(update.key);
+						self
+							.responses
+							.get_mut(id)
+							.expect("response")
+							.channels
+							.get_mut(&update.key)
+							.expect("channel")
+							.ready = usize::try_from(committed)
+							.map_err(|_| error("Realtime source offset overflow"))?
+							.max(old);
+					} else {
+						let channel = &self.responses[id].channels[&update.key];
+						if update.close
+							|| channel.text.len().saturating_sub(channel.ready)
+								>= DEFAULT_EVAL_THRESHOLD.min(self.limit.max(1))
+						{
+							self
+								.evaluate(id, update.key, update.close, &mut out)
+								.await?;
+						}
 					}
 					if self.blocked(id)? {
 						break;
@@ -1056,18 +2009,22 @@ impl RealtimeResponses {
 				}
 			}
 			if terminal {
-				let state = self.responses.get_mut(id).expect("response");
-				state.terminal = true;
+				self.responses.get_mut(id).expect("response").terminal = true;
 			}
 			if self.responses[id].terminal {
+				if let Some(op) = operation {
+					self.operations.get_mut(&op).expect("operation").completed = true;
+					self.queue_retirement(op);
+					self.drive(op, &mut out).await?;
+				}
 				self.retire_text(id);
 			}
 			if self.blocked(id)? {
-				self.drain(&mut out);
+				self.drain(&mut out)?;
 				return Ok(out);
 			}
 		}
-		self.drain(&mut out);
+		self.drain(&mut out)?;
 		if self
 			.wire_bytes
 			.checked_add(raw.len())
@@ -1099,13 +2056,35 @@ impl RealtimeResponses {
 		if self.held.len() >= self.max_records {
 			return Err(error("Realtime held event budget exceeded"));
 		}
+		let json_charge = if self.verified.is_some() {
+			json_size(value, self.limit)?
+		} else {
+			0
+		};
+		self.json_bytes = self
+			.json_bytes
+			.checked_add(json_charge)
+			.filter(|n| *n <= self.limit.saturating_mul(2))
+			.ok_or_else(|| error("Realtime retained JSON budget exceeded"))?;
+		if let Some(id) = operation {
+			self
+				.operations
+				.get_mut(&id)
+				.expect("operation")
+				.queued_events += 1;
+		}
 		self.held.push_back(Held {
+			event,
+			operation,
+			copies,
+			json_charge,
+			value: self.verified.is_some().then(|| value.clone()),
 			raw,
 			owner,
 			needs,
 			unbound: unbound_owner,
 		});
-		self.drain(&mut out);
+		self.drain(&mut out)?;
 		Ok(out)
 	}
 	pub(super) fn finish(&self) -> Result<(), crate::http::Error> {
@@ -1116,6 +2095,22 @@ impl RealtimeResponses {
 			return Err(error("Realtime connection ended with unfinished response"));
 		}
 		Ok(())
+	}
+}
+
+impl Drop for RealtimeResponses {
+	fn drop(&mut self) {
+		for operation in self.operations.values_mut() {
+			if operation.inspected {
+				let _ = operation.sequence.report(
+					&self.guard.response,
+					&self.client,
+					self.original.as_deref(),
+					&self.log,
+					false,
+				);
+			}
+		}
 	}
 }
 
@@ -1159,6 +2154,18 @@ mod tests {
 			.count()
 	}
 
+	#[test]
+	fn realtime_forward_charge_is_fixed_until_next_process_call() {
+		let limit = forward_allowance(80, 20, 3).unwrap();
+		assert_eq!(limit, 15 * 100 + 10 * 4);
+		let mut used = 0;
+		charge_forward(&mut used, limit, 100).unwrap();
+		charge_forward(&mut used, limit, limit - 100).unwrap();
+		assert!(charge_forward(&mut used, limit, 1).is_err());
+		assert_eq!(used, limit);
+		assert!(forward_allowance(usize::MAX, 1, 0).is_err());
+		assert!(forward_allowance(0, 0, usize::MAX).is_err());
+	}
 	#[tokio::test]
 	async fn realtime_completed_text_retires_and_retrieval_is_reinspected() {
 		let mut state = inspection(4096);
@@ -1182,7 +2189,14 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		assert!(matches!(&out[..],[Directive::Intervene{response_id:Some(id),..}] if id=="r0"));
+		assert!(matches!(
+			&out[..],
+			[Directive::Intervene {
+				response_id: None,
+				..
+			}]
+		));
+		assert!(state.responses["r0"].blocked && state.responses["r0"].terminal);
 		assert!(
 			send(
 				&mut state,
@@ -1250,6 +2264,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn realtime_terminal_binding_drops_only_the_obsolete_cancel() {
+		let mut state = inspection(8192);
+		let out = send(
+			&mut state,
+			json!({"type":"conversation.item.done","item":item("i","alice@example.com","completed")}),
+		)
+		.await
+		.unwrap();
+		assert!(matches!(
+			&out[..],
+			[Directive::Intervene {
+				response_id: None,
+				..
+			}]
+		));
+		send(&mut state, created("r")).await.unwrap();
+		let out = send(
+			&mut state,
+			done("r", vec![item("i", "alice@example.com", "completed")]),
+		)
+		.await
+		.unwrap();
+		assert!(out.is_empty());
+		assert!(state.responses["r"].blocked && state.responses["r"].terminal);
+		state.finish().unwrap();
+	}
+	#[tokio::test]
 	async fn realtime_unbound_prefixes_wait_for_binding_and_cannot_be_replaced() {
 		let mut state = inspection(8192);
 		assert!(
@@ -1268,11 +2309,13 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		assert!(
-			out
-				.iter()
-				.any(|d| matches!(d,Directive::Intervene{response_id:Some(id),..} if id=="r"))
-		);
+		assert!(out.iter().any(|d| matches!(
+			d,
+			Directive::Intervene {
+				response_id: None,
+				..
+			}
+		)));
 		assert!(
 			!out
 				.iter()

@@ -3617,6 +3617,11 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
+			policy::StreamingResponseGuardPlan::VerifiedRealtimeBuiltinSequence(_) => {
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"Realtime guards require the WebSocket response path"
+				)));
+			},
 		};
 		let verified_builtin = match &response_policies.streaming_prompt_guard {
 			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)

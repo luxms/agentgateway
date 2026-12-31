@@ -10,6 +10,8 @@ use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder};
 
 mod message;
 use message::{WsCompletedFrame, WsFrameAccumulator};
+#[cfg(test)]
+mod realtime_incremental_tests;
 mod realtime_response;
 #[cfg(test)]
 mod realtime_tests;

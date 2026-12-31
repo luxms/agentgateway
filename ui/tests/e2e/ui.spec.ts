@@ -2704,6 +2704,10 @@ for (const builtin of ['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber']) {
 			await expect(
 				page.getByText(/ordinary released text does not accumulate as complete history/)
 			).toBeVisible();
+			await expect(
+				page.getByText(/Realtime Enabled inspection supports built-in Reject, Audit and Mask/)
+			).toBeVisible();
+			await expect(page.getByText(/Audio bytes are not inspected or masked/)).toBeVisible();
 			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 			await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 			expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({

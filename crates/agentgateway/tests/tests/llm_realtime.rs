@@ -28,10 +28,10 @@ fn wire(value: &Value, masked: bool) -> Vec<u8> {
 	);
 	out
 }
-async fn send(io: &mut (impl AsyncWrite + Unpin), value: &Value, masked: bool) {
+pub(super) async fn send(io: &mut (impl AsyncWrite + Unpin), value: &Value, masked: bool) {
 	io.write_all(&wire(value, masked)).await.unwrap();
 }
-async fn receive(io: &mut (impl AsyncRead + Unpin), masked: bool) -> Value {
+pub(super) async fn receive(io: &mut (impl AsyncRead + Unpin), masked: bool) -> Value {
 	tokio::time::timeout(Duration::from_secs(5), async {
 		let mut header = [0; 2];
 		io.read_exact(&mut header).await.unwrap();
@@ -59,10 +59,11 @@ async fn receive(io: &mut (impl AsyncRead + Unpin), masked: bool) -> Value {
 	.await
 	.expect("upgraded peer received no frame")
 }
-struct Exchange {
+pub(super) struct Exchange {
 	_bind: TestBind,
-	client: Socket,
-	provider: Socket,
+	pub(super) client: Socket,
+	pub(super) provider: Socket,
+	pub(super) upstream_headers: ::http::HeaderMap,
 	server: tokio::task::JoinHandle<()>,
 }
 impl Drop for Exchange {
@@ -76,23 +77,49 @@ async fn gateway(
 	request: Value,
 	response: Value,
 ) -> (TestBind, MemoryClient) {
+	gateway_with_backend(addr, mode, request, response, None).await
+}
+pub(super) async fn gateway_with_backend(
+	addr: std::net::SocketAddr,
+	mode: &str,
+	request: Value,
+	response: Value,
+	backend_policy: Option<Value>,
+) -> (TestBind, MemoryClient) {
+	let name = if backend_policy.is_some() {
+		addr.to_string()
+	} else {
+		"realtime".to_owned()
+	};
 	let mut bind = setup_proxy_test("{}")
 		.unwrap()
 		.with_bind(simple_bind())
 		.with_raw_backend(custom_llm_backend(
-			"realtime",
+			&name,
 			SimpleBackendReference::InlineBackend(Target::Address(addr)),
 			vec![custom::ProviderFormat::Realtime],
 		))
-		.with_route(basic_named_route("/realtime".into()));
+		.with_route(basic_named_route(format!("/{name}").into()));
 	bind.attach_route_policy(json!({"ai":{"routes":{"/v1/realtime":"realtime"},"promptGuard":{"streaming":mode,"request":request,"response":response}}})).await;
 	bind
 		.attach_frontend_policy(json!({"http":{"maxBufferSize":65536}}))
 		.await;
+	if let Some(policy) = backend_policy {
+		bind.attached_backend_policy(&addr, policy).await;
+	}
 	let io = bind.serve_http(BIND_KEY);
 	(bind, io)
 }
-async fn connect(mode: &str, request: Value, response: Value) -> Exchange {
+pub(super) async fn connect(mode: &str, request: Value, response: Value) -> Exchange {
+	connect_with_backend(mode, request, response, None, false).await
+}
+pub(super) async fn connect_with_backend(
+	mode: &str,
+	request: Value,
+	response: Value,
+	backend_policy: Option<Value>,
+	offer: bool,
+) -> Exchange {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
 	let (ready, upgraded) = oneshot::channel();
@@ -103,11 +130,12 @@ async fn connect(mode: &str, request: Value, response: Value) -> Exchange {
 			let ready = ready.lock().unwrap().take().unwrap();
 			async move {
 				let uri = req.uri().clone();
+				let headers = req.headers().clone();
 				assert_eq!(req.headers()[header::UPGRADE], "websocket");
 				let upgrade = hyper::upgrade::on(&mut req);
 				tokio::spawn(async move {
 					let upgraded = upgrade.await.unwrap();
-					let _ = ready.send((TokioIo::new(upgraded), uri));
+					let _ = ready.send((TokioIo::new(upgraded), uri, headers));
 				});
 				Ok::<_, Infallible>(
 					::http::Response::builder()
@@ -126,26 +154,30 @@ async fn connect(mode: &str, request: Value, response: Value) -> Exchange {
 			.await
 			.unwrap();
 	});
-	let (bind, io) = gateway(addr, mode, request, response).await;
-	let mut response = RequestBuilder::new(Method::GET, "http://lo/v1/realtime?model=realtime-test")
+	let (bind, io) = gateway_with_backend(addr, mode, request, response, backend_policy).await;
+	let request = RequestBuilder::new(Method::GET, "http://lo/v1/realtime?model=realtime-test")
 		.header(header::CONNECTION, "Upgrade")
 		.header(header::UPGRADE, "websocket")
 		.header("x-realtime-tenant", "tenant42")
 		.header("x-not-forwarded", "private-metadata")
 		.header("sec-websocket-version", "13")
-		.header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-		.send(io)
-		.await
-		.unwrap();
+		.header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+	let request = if offer {
+		request.header("sec-websocket-extensions", "permessage-deflate")
+	} else {
+		request
+	};
+	let mut response = request.send(io).await.unwrap();
 	assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 	let client = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
-	let (provider, uri) = upgraded.await.unwrap();
+	let (provider, uri, upstream_headers) = upgraded.await.unwrap();
 	assert_eq!(uri.path(), "/v1/realtime");
 	assert!(uri.query().unwrap().contains("model=realtime-test"));
 	Exchange {
 		_bind: bind,
 		client,
 		provider,
+		upstream_headers,
 		server,
 	}
 }
@@ -155,10 +187,10 @@ fn guard(action: &str) -> Value {
 fn user(text: &str) -> Value {
 	json!({"type":"conversation.item.create","event_id":"client-1","previous_item_id":"previous","item":{"id":"user-1","type":"message","role":"user","content":[{"type":"input_text","text":text}],"metadata":{"trace":"keep"}}})
 }
-fn created(id: &str) -> Value {
+pub(super) fn created(id: &str) -> Value {
 	json!({"type":"response.created","event_id":format!("create-{id}"),"response":{"id":id,"object":"realtime.response","status":"in_progress","output":[],"output_modalities":["text"],"max_output_tokens":"inf"}})
 }
-fn terminal(id: &str, text: &str) -> Value {
+pub(super) fn terminal(id: &str, text: &str) -> Value {
 	json!({"type":"response.done","event_id":format!("done-{id}"),"response":{"id":id,"object":"realtime.response","status":"completed","output_modalities":["text"],"max_output_tokens":"inf","output":[{"id":format!("item-{id}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"text","text":text}]}]}})
 }
 
@@ -200,11 +232,14 @@ async fn realtime_http101_response_cancel_is_targeted_and_terminal_copies_do_not
 		send(&mut h.provider, &created(id), false).await;
 	}
 	let bad = terminal("blocked", "alice@example.com");
-	send(&mut h.provider, &bad, false).await;
+	// This response is still active when its text channel closes.
+	send(&mut h.provider,&json!({"type":"response.output_text.delta","event_id":"active-delta","response_id":"blocked","item_id":"item-blocked","output_index":0,"content_index":0,"delta":"alice@example.com"}),false).await;
+	send(&mut h.provider,&json!({"type":"response.output_text.done","event_id":"active-text-done","response_id":"blocked","item_id":"item-blocked","output_index":0,"content_index":0,"text":"alice@example.com"}),false).await;
 	let cancel = receive(&mut h.provider, true).await;
 	assert_eq!(cancel["type"], "response.cancel");
 	assert_eq!(cancel["response_id"], "blocked");
-	// Even a repeated final snapshot cannot revive the blocked response.
+	// Even repeated final snapshots cannot revive the blocked response.
+	send(&mut h.provider, &bad, false).await;
 	send(&mut h.provider, &bad, false).await;
 	let good = terminal("safe", "harmless");
 	send(&mut h.provider, &good, false).await;

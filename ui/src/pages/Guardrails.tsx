@@ -685,8 +685,15 @@ function StreamingGuardDrawer(props: {
 							boundaries or outside supported fields. Other streaming masks are unsupported: a
 							remote mask verdict rejects the response instead. Disabled skips streaming response
 							inspection at this level; ordinary HTTP request and nonstreaming response guards are
-							unchanged. Enabled also controls supported Realtime WebSocket guards; Realtime
-							coverage remains limited.
+							unchanged.
+						</p>
+						<p>
+							Realtime Enabled inspection supports built-in Reject, Audit and Mask guards on
+							response text and transcripts, including repeated complete copies. Safe text can
+							arrive before response completion. Active text history and session identities are
+							bounded. Audio bytes are not inspected or masked; checking a transcript cannot protect
+							audio already delivered. Realtime tool-input guards, signed text mutations and
+							Buffered execution are unsupported.
 						</p>
 					</StatusBanner>
 				)}

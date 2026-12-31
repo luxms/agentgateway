@@ -652,6 +652,11 @@ fn streaming_response_guard_plan(
 					strng::literal!("Realtime request ToolInput guards are not supported"),
 				)));
 			}
+			if input_format == InputFormat::Realtime
+				&& let Some(capability) = llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response)
+			{
+				return Ok(Plan::VerifiedRealtimeBuiltinSequence(capability));
+			}
 			if let Some(capability) =
 				llm::policy::VerifiedBuiltinSequence::from_tool_guards(&guard.response)
 			{
@@ -1902,18 +1907,10 @@ impl HTTPProxy {
 				return Err(ProxyError::UpgradeFailed(None, None));
 			};
 			resp.extensions_mut().insert(upgrade);
-			// Store prompt guard + policy client for the WebSocket upgrade path.
-			if let Some(prompt_guard) = route_policies
-				.llm
-				.as_deref()
-				.and_then(|p| p.prompt_guard.clone())
-				.filter(|g| g.streaming.is_enabled() && (!g.request.is_empty() || !g.response.is_empty()))
-				.filter(|_| {
-					log
-						.llm_request
-						.as_ref()
-						.is_some_and(|r| r.input_format == InputFormat::Realtime)
-				}) {
+			// Use the selected backend's admitted effective policy, including overrides.
+			if let Some(EffectiveRealtimeGuard(prompt_guard)) =
+				resp.extensions_mut().remove::<EffectiveRealtimeGuard>()
+			{
 				// The protected parser only accepts unextended WebSocket frames.
 				if resp
 					.headers()
@@ -3322,6 +3319,7 @@ async fn send_backend_call(
 		backend_call.static_target.then_some(&backend_call.target),
 	);
 
+	let mut realtime_guard = None;
 	let (mut req, llm_response_policies, llm_request) =
 		if let Some(llm) = &backend_call.backend_policies.llm_provider {
 			// LLM requires CEL execution after the snapshot so we do not clear extensions
@@ -3498,13 +3496,16 @@ async fn send_backend_call(
 						)
 						.map_err(ProxyError::Processing)?;
 					if route_type == RouteType::Realtime {
-						if llm_request_policies
+						realtime_guard = llm_request_policies
 							.llm
 							.as_deref()
 							.and_then(|p| p.prompt_guard.as_ref())
-							.is_some_and(|g| {
+							.filter(|g| {
 								g.streaming.is_enabled() && (!g.request.is_empty() || !g.response.is_empty())
-							}) {
+							})
+							.cloned()
+							.map(EffectiveRealtimeGuard);
+						if realtime_guard.is_some() {
 							// Disable optional compression only on the guarded upgrade path.
 							req.headers_mut().remove(header::SEC_WEBSOCKET_EXTENSIONS);
 						}
@@ -3788,6 +3789,11 @@ async fn send_backend_call(
 	}
 	if let Some(log) = log.as_ref() {
 		dtrace::snapshot!(Response, "backend response ready", log, &resp);
+	}
+	if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+		&& let Some(realtime_guard) = realtime_guard
+	{
+		resp.extensions_mut().insert(realtime_guard);
 	}
 	let response_body_limit = crate::http::response_buffer_limit(&resp);
 	let resp = resp.map(|b| dtrace::TracingBody::maybe_wrap("response", b, response_body_limit));
@@ -4624,7 +4630,8 @@ mod tests {
 				llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 			)
 		);
-		for format in [llm::InputFormat::Realtime, llm::InputFormat::Detect(None)] {
+		{
+			let format = llm::InputFormat::Detect(None);
 			assert_eq!(select(&guard, format, true), Plan::Windowed);
 		}
 		guard.streaming = PromptGuardStreamingMode::Disabled;
@@ -4736,7 +4743,12 @@ mod tests {
 			}
 		}
 		for streaming in [false, true] {
-			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
+			assert_eq!(
+				select(&guard, llm::InputFormat::Realtime, streaming).unwrap(),
+				Plan::VerifiedRealtimeBuiltinSequence(
+					llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
+				)
+			);
 		}
 		guard.response.push(guard.response[0].clone());
 		assert_eq!(
@@ -4814,7 +4826,12 @@ mod tests {
 			Plan::Disabled
 		);
 		for streaming in [true, false] {
-			assert!(select(&guard, llm::InputFormat::Realtime, streaming).is_err());
+			assert_eq!(
+				select(&guard, llm::InputFormat::Realtime, streaming).unwrap(),
+				Plan::VerifiedRealtimeBuiltinSequence(
+					llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
+				)
+			);
 		}
 		guard.response.push(guard.response[0].clone());
 		assert_eq!(
@@ -4888,7 +4905,8 @@ mod tests {
 						llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 					)
 				);
-				for format in [llm::InputFormat::Detect(None), llm::InputFormat::Realtime] {
+				{
+					let format = llm::InputFormat::Detect(None);
 					let result = select(&guard, format, true);
 					if action == "mask" {
 						assert!(result.is_err());
@@ -4947,7 +4965,8 @@ mod tests {
 				llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 			)
 		);
-		for format in [llm::InputFormat::Detect(None), llm::InputFormat::Realtime] {
+		{
+			let format = llm::InputFormat::Detect(None);
 			assert_eq!(select(&guard, format, true).unwrap(), Plan::Windowed);
 		}
 		assert_eq!(
@@ -5010,7 +5029,8 @@ mod tests {
 				llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 			)
 		);
-		for format in [llm::InputFormat::Detect(None), llm::InputFormat::Realtime] {
+		{
+			let format = llm::InputFormat::Detect(None);
 			assert_eq!(
 				select(&guard, format, true).unwrap(),
 				Plan::Windowed,
@@ -5070,7 +5090,8 @@ mod tests {
 				llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 			)
 		);
-		for format in [llm::InputFormat::Detect(None), llm::InputFormat::Realtime] {
+		{
+			let format = llm::InputFormat::Detect(None);
 			assert!(
 				select(&guard, format, true).is_err(),
 				"unreviewed native masks must not fall back to windows"
@@ -5162,7 +5183,8 @@ mod tests {
 					llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
 				)
 			);
-			for format in [llm::InputFormat::Detect(None), llm::InputFormat::Realtime] {
+			{
+				let format = llm::InputFormat::Detect(None);
 				if action == "mask" {
 					assert!(select(&guard, format, true).is_err());
 				} else {
@@ -5246,6 +5268,96 @@ mod tests {
 				Plan::Windowed
 			);
 		}
+	}
+
+	#[test]
+	fn realtime_plan_admits_only_verified_message_builtins_and_keeps_explicit_modes() {
+		use llm::policy::{StreamingResponseGuardPlan as Plan, VerifiedBuiltinSequence};
+		for action in ["reject", "mask", "audit"] {
+			for detector in ["email", "phoneNumber", "creditCard", "ssn", "caSin"] {
+				let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+					"streaming":"Enabled", "response":[
+						{"regex":{"action":action,"rules":[{"builtin":detector}]}},
+						{"regex":{"action":"audit","rules":[{"builtin":"email"}]}}
+					]
+				}))
+				.unwrap();
+				let select = |guard: &PromptGuard, streaming| {
+					super::streaming_response_guard_plan(
+						Some(guard),
+						llm::InputFormat::Realtime,
+						streaming,
+						None,
+					)
+				};
+				let expected = Plan::VerifiedRealtimeBuiltinSequence(
+					VerifiedBuiltinSequence::from_guards(&guard.response).unwrap(),
+				);
+				// Realtime is an upgraded stream regardless of the HTTP body stream flag.
+				assert_eq!(select(&guard, true).unwrap(), expected);
+				assert_eq!(select(&guard, false).unwrap(), expected);
+				guard.response.reverse();
+				if action != "audit" || detector != "email" {
+					assert_ne!(select(&guard, true).unwrap(), expected);
+				}
+				guard.streaming = PromptGuardStreamingMode::Disabled;
+				assert_eq!(select(&guard, true).unwrap(), Plan::Disabled);
+				guard.streaming = PromptGuardStreamingMode::Buffered;
+				assert!(
+					select(&guard, true).is_err(),
+					"Realtime has no whole-connection Buffered execution"
+				);
+			}
+		}
+		for action in ["reject", "mask", "audit"] {
+			let custom: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming":"Enabled", "response":[{"regex":{"action":action,"rules":[{"pattern":"secret.*end"}]}}]
+			})).unwrap();
+			let plan =
+				super::streaming_response_guard_plan(Some(&custom), llm::InputFormat::Realtime, true, None);
+			if action == "mask" {
+				assert!(plan.is_err(), "unproved Mask cannot use legacy windows");
+			} else {
+				assert_eq!(plan.unwrap(), Plan::Windowed);
+			}
+		}
+		for phase in ["request", "response"] {
+			let scoped: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming":"Enabled", phase:[{"scope":["toolInput"],"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]
+			})).unwrap();
+			assert!(
+				super::streaming_response_guard_plan(Some(&scoped), llm::InputFormat::Realtime, true, None)
+					.is_err()
+			);
+		}
+		let request_only: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "request":[{"regex":{"action":"mask","rules":[{"builtin":"email"}]}}]
+		}))
+		.unwrap();
+		assert_eq!(
+			super::streaming_response_guard_plan(
+				Some(&request_only),
+				llm::InputFormat::Realtime,
+				true,
+				None
+			)
+			.unwrap(),
+			Plan::Windowed
+		);
+		assert_eq!(
+			super::streaming_response_guard_plan(
+				Some(&PromptGuard {
+					streaming: PromptGuardStreamingMode::Enabled,
+					request: vec![],
+					response: vec![]
+				}),
+				llm::InputFormat::Realtime,
+				true,
+				None
+			)
+			.unwrap(),
+			Plan::Disabled
+		);
 	}
 
 	#[test]
@@ -6066,6 +6178,10 @@ struct ConnectTunnel {
 	upgrade: OnUpgrade,
 	upstream: Arc<Mutex<Option<Socket>>>,
 }
+
+// Attempt-local ownership: retries and backend overrides must not reuse a route-only policy.
+#[derive(Clone)]
+struct EffectiveRealtimeGuard(crate::llm::policy::PromptGuard);
 
 #[derive(Clone)]
 struct RealtimeGuardContext {

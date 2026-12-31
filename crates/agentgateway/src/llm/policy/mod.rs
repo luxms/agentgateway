@@ -102,6 +102,7 @@ mod moderation;
 mod multiguard_reference_tests;
 mod pii;
 pub(crate) mod realtime_request;
+pub(crate) mod realtime_sequence;
 mod responses_events;
 mod streaming_channel;
 mod streaming_chat;
@@ -658,6 +659,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedMessagesBuiltinSequence(VerifiedBuiltinSequence),
 	/// Native GenerateContent visible and thought runs, using the ordered built-in engine.
 	VerifiedGenerateContentBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native Realtime text/transcript fields using the ordered built-in engine.
+	VerifiedRealtimeBuiltinSequence(VerifiedBuiltinSequence),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},
