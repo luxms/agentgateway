@@ -119,6 +119,7 @@ mod streaming_projection;
 mod streaming_replay;
 mod streaming_responses;
 mod streaming_responses_tools;
+mod streaming_sequence_evidence;
 mod tool_arguments;
 pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
