@@ -5896,3 +5896,5 @@ mod mask_guard_plan_tests;
 mod mixed_guard_plan_tests;
 
 mod buffered_remote_tests;
+
+mod buffered_responses_tests;

@@ -38,3 +38,5 @@ mod llm_streaming_mask_guards;
 mod llm_streaming_mixed_guards;
 
 mod llm_buffered_remote;
+
+mod llm_buffered_responses;

@@ -3812,13 +3812,12 @@ impl AIProvider {
 			};
 			check_deadline()?;
 			let verdict = tokio::time::timeout_at(deadline, async {
-				let mut collected = policy::buffered_chat::collect(resp.body_mut(), buffer)
+				let mut collected = policy::buffered_stream::collect(resp.body_mut(), buffer, input_format)
 					.await
 					.map_err(AIError::ResponseDecoding)?;
 				check_deadline()?;
-				let mut completed = collected
-					.response
-					.to_llm_response(LogContentFields::default());
+				let mut guarded = collected.guard_response();
+				let mut completed = guarded.to_llm_response(LogContentFields::default());
 				if let Some(provider_response) = buffered_provider_response {
 					completed.service_tier = completed.service_tier.or(provider_response.service_tier);
 					completed.served_model = completed.served_model.or(provider_response.served_model);
@@ -3828,14 +3827,14 @@ impl AIProvider {
 
 				let rejection = Policy::apply_response_prompt_guard(
 					&client,
-					&mut collected.guard_response(),
+					guarded.as_mut(),
 					&prompt_guard_headers,
 					&guards,
 					snapshot.as_deref(),
 					&context,
 					Some(&guard_log),
 					Some(buffer),
-					Some(policy::buffered_chat::validate_guard_mutation),
+					Some(policy::buffered_stream::validate_guard_mutation),
 				)
 				.await
 				.map_err(|error| {
@@ -3846,6 +3845,7 @@ impl AIProvider {
 				if let Some(rejection) = rejection {
 					return Ok::<_, AIError>(Err(rejection));
 				}
+				drop(guarded);
 				let replay = collected.replay().map_err(AIError::ResponseDecoding)?;
 				// Synchronous parsing, matching, and serialization cannot be preempted by
 				// timeout_at. Refuse to release their result if they exhausted the deadline.

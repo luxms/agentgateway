@@ -226,6 +226,22 @@ impl ResponseType for BufferedGuardResponse<'_> {
 				_ => anyhow::bail!("buffered webhook mutation has no original content position"),
 			}
 		}
+		let mut total = Some(0usize);
+		self.response.visit_text_mut(&mut |_, text| {
+			total = total.and_then(|n| n.checked_add(text.len()));
+		});
+		for before in &self.response.choices {
+			if let Some(completions::ResponseContent::Text(text)) = &before.message.content {
+				total = total.and_then(|n| n.checked_sub(text.len()));
+			}
+		}
+		for after in &choices {
+			total = total.and_then(|n| n.checked_add(after.message.content.len()));
+		}
+		anyhow::ensure!(
+			total.is_some_and(|n| n <= self.limit),
+			"buffered guard text limit exceeded"
+		);
 		for (before, after) in self.response.choices.iter_mut().zip(choices) {
 			if let Some(completions::ResponseContent::Text(content)) = &mut before.message.content {
 				*content = after.message.content.to_string();
@@ -242,12 +258,6 @@ impl ResponseType for BufferedGuardResponse<'_> {
 	fn visit_text_mut(&mut self, visitor: &mut dyn FnMut(ResponseText, &mut String)) {
 		self.response.visit_text_mut(visitor);
 	}
-}
-
-/// Used after every applied mutation, before its outcome is recorded or another guard runs.
-pub(crate) fn validate_guard_mutation(response: &dyn ResponseType) -> anyhow::Result<()> {
-	response.serialize()?;
-	Ok(())
 }
 
 fn changed_fields(

@@ -87,7 +87,9 @@ pub mod webhook;
 mod azure_content_safety;
 mod bedrock_guardrails;
 pub(crate) mod buffered_chat;
+pub(crate) mod buffered_responses;
 mod buffered_sse;
+pub(crate) mod buffered_stream;
 mod chat_events;
 mod google_model_armor;
 mod moderation;
@@ -1280,14 +1282,9 @@ impl Policy {
 				);
 			},
 			ResponseGuardMutation::Choices(choices) => {
-				// Webhooks replace content only; include untouched refusal/reasoning in
-				// the aggregate allowance before the adapter applies positional changes.
-				resp.visit_text_mut(&mut |_, text| {
-					total = total.and_then(|n| n.checked_add(text.len()));
-				});
-				for choice in resp.to_webhook_choices() {
-					total = total.and_then(|n| n.checked_sub(choice.message.content.len()));
-				}
+				// Bound the returned content here. Protocol adapters check prospective
+				// aggregate text before assigning: webhook views can join native parts
+				// with separators that do not belong to the semantic text budget.
 				for choice in choices {
 					total = total.and_then(|n| n.checked_add(choice.message.content.len()));
 				}

@@ -687,10 +687,13 @@ fn streaming_response_guard_plan(
 		},
 		Mode::Buffered if !streaming && input_format != InputFormat::Realtime => Ok(Plan::Disabled),
 		Mode::Buffered => {
-			if input_format != InputFormat::Completions {
+			if !matches!(
+				input_format,
+				InputFormat::Completions | InputFormat::Responses
+			) {
 				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 					strng::literal!(
-						"Buffered response guards currently support streaming Chat Completions messages only"
+						"Buffered response guards currently support streaming Chat Completions and Responses messages only"
 					),
 				)));
 			}
@@ -5023,37 +5026,33 @@ mod tests {
 	}
 
 	#[test]
-	fn buffered_guard_plan_requires_a_future_absolute_deadline() {
+	fn buffered_responses_and_chat_require_the_original_future_deadline() {
 		use llm::policy::StreamingResponseGuardPlan as Plan;
 		let guard = PromptGuard {
 			streaming: PromptGuardStreamingMode::Buffered,
 			request: vec![],
 			response: vec![response_regex_guard()],
 		};
-		let plan = |deadline| {
-			super::streaming_response_guard_plan(
-				Some(&guard),
-				llm::InputFormat::Completions,
-				true,
-				deadline,
-			)
-		};
-		assert!(plan(None).is_err());
 		let deadline = http::filters::RequestDeadline(
 			std::time::Instant::now() + std::time::Duration::from_secs(30),
 		);
-		assert_eq!(
-			plan(Some(&deadline)).unwrap(),
-			Plan::Buffered {
-				deadline: deadline.0.into()
-			}
-		);
 		let expired =
 			http::filters::RequestDeadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
-		assert!(matches!(
-			plan(Some(&expired)),
-			Err(super::ProxyError::RequestTimeout)
-		));
+		for format in [llm::InputFormat::Completions, llm::InputFormat::Responses] {
+			let plan =
+				|deadline| super::streaming_response_guard_plan(Some(&guard), format, true, deadline);
+			assert!(plan(None).is_err());
+			assert_eq!(
+				plan(Some(&deadline)).unwrap(),
+				Plan::Buffered {
+					deadline: deadline.0.into()
+				}
+			);
+			assert!(matches!(
+				plan(Some(&expired)),
+				Err(super::ProxyError::RequestTimeout)
+			));
+		}
 	}
 
 	#[test]
@@ -5074,12 +5073,18 @@ mod tests {
 				Plan::Disabled
 			);
 		}
+		let deadline = http::filters::RequestDeadline(
+			std::time::Instant::now() + std::time::Duration::from_secs(30),
+		);
 		for input in [
 			llm::InputFormat::Messages,
-			llm::InputFormat::Responses,
+			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Realtime,
+			llm::InputFormat::Detect(None),
 		] {
-			assert!(super::streaming_response_guard_plan(Some(&guard), input, true, None).is_err());
+			assert!(
+				super::streaming_response_guard_plan(Some(&guard), input, true, Some(&deadline)).is_err()
+			);
 		}
 		let empty = PromptGuard {
 			response: vec![],
