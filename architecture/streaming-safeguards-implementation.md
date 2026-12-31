@@ -23,9 +23,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
 | S2 | Small protocol/channel/release helpers | Shared bounded SSE scheduling/replay, Chat and Responses identities, SSN/SIN/card/email/phone commitments, ordered pipelines and semantic-error reporting implemented; other protocol/helper integration remains open |
-| S3 | Explicit Buffered execution | Local and remote messages-scope guards implemented for Chat Completions and native Responses and locally validated below; native Messages reference in progress |
+| S3 | Explicit Buffered execution | Local and remote messages-scope guards implemented for Chat Completions, native Responses and native Messages and locally validated below; other representations remain open |
 | S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for Chat and native Responses; Chat reasoning mutation, remote/custom and other protocol cells remain open |
-| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages](streaming-safeguards-messages.md) next; Gemini, structured tools, Realtime and separate token-restoration integration remain open |
+| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages Buffered](streaming-safeguards-messages.md) delivered (SG-32), incremental Messages next; Gemini, structured tools, Realtime and separate token-restoration integration remain open |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
 Implement stages in small independently reviewable commits. A stage may be split further; tests and truthful capability declarations ship with the behavior they describe.
@@ -921,3 +921,35 @@ cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExtern
 The architect approved the shared native adapter, immutable-action/guard-priority contract and managed error-reporter ownership at source level. The independent test engineer authored and corrected the behavioral fixtures. These reviews complement the executed gates above; they do not replace them.
 
 Remaining work retains the original scope: broader protocol/tool/annotation/signed-field contracts, separate reversible email-token restoration integration, detector accuracy and the remaining S2–S6 gates. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.
+
+## S5 increment — Native Messages Buffered reference (SG-32)
+
+Delivered in [58cd604a](https://github.com/luxms/agentgateway/commit/58cd604a) (runtime/tests) and [4267789f](https://github.com/luxms/agentgateway/commit/4267789f) (UI), following the reviewed [Messages contract](streaming-safeguards-messages.md). Local gates completed on 31 December 2026. This does not enable verified incremental Messages or complete S2–S6.
+
+The concrete Messages ledger and bounded adapter reuse the existing wire collector, SSE decoder, duplicate-key parser, ordered complete guard loop, deadline ownership and replay writer. New runtime dispatch consists of explicit Messages admission and one native variant in the Buffered facade. There is no new body wrapper, evaluator or lossy conversion through Chat. Native text/thinking blocks remain independent; sparse wire indices map to sorted canonical slots without rewriting the original indices.
+
+Matching signed/annotated fields turn built-in Mask into the configured Reject; nonmatching immutable content stays intact while another block can be masked. Official singular citation deltas are handled directly instead of relying on the existing plural typed conversion field. The bounded webhook setter preflights every positional change before assignment: only existing mutable text blocks can change. Tools, thinking and opaque blocks cannot acquire manufactured text. Stop reasons, cumulative usage and native lifecycle are retained; resumption families and unsupported content shapes fail explicitly. This is a messages-scope operation, not generic JSON sanitization.
+
+### SG-32 validation
+
+| Gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,403 passed, 0 failed, 7 ignored**, 19 default-member harnesses |
+| Gateway unit / integration | **3,340 / 600 passed**, 2 / 4 ignored |
+| Added Rust tests | **28**: 19 native runtime functions and nine HTTP cases; existing admission tests updated for the newly supported format |
+| Clippy | Passed with `--locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields` |
+| Formatting | Passed with `imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true` |
+| UI | Lint/typecheck/schema/Biome, **53 unit tests**, **two relevant browser cases**, production build passed |
+
+Runtime cases cover all five built-ins across text/thinking and Mask/Reject/Audit against the native complete evaluator, ordered overlapping rules, original nonempty strings, semantic/transport boundaries, sparse/interleaved blocks, exact no-op wire, signatures/citations, opaque tool JSON, strict lifecycle and limits, cumulative usage, local webhooks, terminal tails, cancellation and owner/log cleanup. An explicit two-block webhook regression proves atomic refusal before the next guard. Another control proves immutable nonmatching text does not block unrelated masking. The empty-thinking webhook case proves remote verdict handling only; it explicitly asserts that the webhook does not receive hidden thinking text.
+
+HTTP cases prove delayed headers, configured rejection/CEL context, missing-terminal and absolute-deadline failure, real Chat/Responses-to-Messages conversion, and native Anthropic/Vertex processing with local mock endpoints. The Vertex case explicitly enables canonical path generation and asserts the recorded `streamRawPredict` path. Bedrock coverage exercises the actual binary response converter and native collector/evaluator; it is not authenticated HTTP provider coverage. No paid provider calls or live-cloud interoperability result is claimed.
+
+The first targeted run found two fixture errors: independent Bedrock conversions generate different IDs, and a synthetic Responses stream omitted required typed-event fields. The corrected controls assert each stream's ID and exact no-op replay, compare the other canonical fields, and validate the reused Responses transcript through the actual typed converter schema. The first full run found an obsolete unsupported-Messages expectation and a host-override fixture that preserved the incoming path. The deadline test now verifies predispatch refusal for all three supported protocols, and the Vertex fixture exercises the canonical provider path. All final tests were rerun after these corrections and the immutable coexistence control.
+
+The architect approved the source and final test followups independently; the test engineer authored the native/HTTP fixtures. All **13** changed Rust/test/UI source digests match the final gates; UI files also match their completed checks. Evidence files use `/tmp/streaming-safeguards-m1-`: `full-final.log`, `clippy.log`, `fmt.log`, `source-digests-final.json`, `final-results.json`, `ui-lint-final.log`, `ui-browser-final.log`, `ui-build.log`. Earlier failing runs remain as `first.log` and `full-first.log`.
+
+> [!NOTE]
+> Rust 1.100.0 was selected explicitly. Node 26.13.0/pnpm 12.18.0 differ from repository pins; no lockfile/toolchain changes. PostgreSQL/Keycloak and live-provider checks were not enabled, and internal dependency skips can exceed the seven ignored cases. Default members exclude xtask/fuzz; browser APIs are mocked. Native cloud guard transports inherit shared-path evidence rather than new live service tests. Exact block/copy cardinality limits are source-reviewed, not independently exhaustively enumerated. Logical storage bounds do not establish RSS or hard CPU-preemption limits. GitHub CI is reported separately from these local results.
+
+M2 remains the next delivery: reuse this ledger with incremental retention, event-owned text and the shared committed scheduler. Gemini/Vertex-Gemini, decoded tool JSON scopes, Realtime request mutation/terminal copies, separate token-restoration helper integration and recognizer accuracy remain open. No main/dranik merge, upstream publication, deployment or production configuration change occurred.

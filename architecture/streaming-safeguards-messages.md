@@ -1,7 +1,7 @@
 # Native Messages streaming safeguards
 
 > [!IMPORTANT]
-> Implementation and tests are in progress on `feat/streaming-safeguards`. This is the acceptance contract, not a claim of verified coverage. M1 adds explicit YAML `streaming: Buffered`; M2 then reuses its ledger for verified built-in `streaming: Enabled`. No automatic fallback changes the selected mode.
+> M1 explicit YAML `streaming: Buffered` is implemented as SG-32 and locally validated on `feat/streaming-safeguards`; see the stage evidence. M2 incremental `streaming: Enabled` remains pending and will reuse this ledger. The incremental sections below are acceptance requirements, not delivered guarantees. No automatic fallback changes the selected mode.
 
 Tracking: [issue #4](https://github.com/luxms/agentgateway/issues/4) and [draft PR #5](https://github.com/luxms/agentgateway/pull/5). Keep the [review map](streaming-safeguards-review-map.md) and [stage evidence](streaming-safeguards-implementation.md) synchronized with executed tests and published commits.
 
@@ -31,7 +31,7 @@ Keep the managed translated body alive through collection, guard execution and f
 
 Only original mutable protected string locations may change. Identity, type, role, block order/count, usage, stop metadata, tool values, citations and signatures remain unchanged. Webhook choices preserve the existing positional getter contract, but changes are allowed only for existing mutable text blocks. Unchanged empty choices for thinking, tools or opaque blocks must not manufacture text. Reject count/role changes and unrepresentable edits.
 
-For each changed channel, put the whole inspected result in its first original supported string position and empty later append fragments. An originally empty string can own an insertion from a rule such as `^$`. Do not add events or duplicate initial block text. Preserve all other data and SSE envelope fields through the shared replay helper. A no-op result must be byte exact, including comments, line endings and event names.
+For each changed channel, put the whole inspected result in its first original supported string position and empty later append fragments. An originally empty text string can own a representable webhook replacement. Preserve the complete evaluator's existing rule semantics, including its exclusion of zero-length regex matches from Mask replacements. Do not add events or duplicate initial block text. Preserve all other data and SSE envelope fields through the shared replay helper. A no-op result must be byte exact, including comments, line endings and event names.
 
 All retained wire, semantic text, parsed metadata, block/copy counts, intermediate mutations and serialized replay remain bounded by documented response-buffer components. A limit or deadline failure never releases held originals or switches modes. Trailers do not establish EOF; late errors/data/duplicate trailers fail before replay.
 
@@ -42,6 +42,10 @@ M2 uses the same strict native ledger to classify new text, block closure and ne
 An earlier Mask guard can still reject on later immutable content. Its first positive mask therefore does not settle rejection precedence before a later Reject guard. Wait for the earlier guard's final reachable outcome; abort telemetry must exclude speculative downstream outcomes, as in the native Responses path.
 
 Messages has no mandatory final full-text copies, so it does not need a duplicate of the Responses transformed-snapshot archive. Retain only the source/changed-state evidence needed for lifecycle, late metadata and correct pending-event projection. Bound every retained component. Valid ordinary text must make progress before block/message stop when the selected recognizer has committed it.
+
+The concrete shared ledger uses explicit Buffered versus incremental retention. Incremental blocks retain metadata, empty protected-string placeholders and checked lifetime source offsets; classified text refers to the pending original event. Do not append a complete string merely to clear it afterward or mix serialized metadata charges with text-retirement subtraction. `content_block_stop` supplies an explicit finish key even though it contains no new text. Retire each consumed copy descriptor after handing its destination to the scheduler. Lifetime block-count limits remain explicit; ordinary released text may exceed the per-operation pending budget.
+
+Canonical assembly remains Buffered-only. Metadata checks previously enforced by native canonical deserialization must still run in incremental inspection, without exposing placeholder text as a fabricated complete response or guard context. Native error rendering selects a concrete protocol variant: Responses retains its sequence rules, while Messages uses its nested error object. Both keep the existing managed reporter and HTTP lifecycle.
 
 Use the native Messages error shape for post-header failures, with the existing semantic-error reporter and clean HTTP EOF so the payload remains deliverable. No fake `message_stop`, successful completion or fabricated guard outcome may follow an inspection failure. Header-delayed Buffered rejection retains the configured HTTP status; incremental status is already committed.
 
