@@ -359,3 +359,19 @@ The [delimiter contract](streaming-safeguards-delimiters.md) applies only to the
 - Actual HTTP: all five detectors with Reject and Mask must deliver `<EMAIL_ADDRESS>` before the provider can continue. Subsequent split sensitive text must be replaced or yield the exact configured error without leaking source or forwarding DONE after rejection.
 
 Dropping a body while a Card drain itself is pending is source-reviewed, not directly exercised by these new tests. Existing cancellation tests cover retained Card candidates and the Card-to-Phone handoff. Add the exact pending-Card lifecycle case before ordered pipeline admission; do not claim it as executed coverage now. No UI, schema, detector accuracy or additional protocol admission changes belong to this gate.
+
+
+### Ordered built-in Mask composition gate (SG-22)
+
+The [ordered Mask contract](streaming-safeguards-ordered-masks.md) requires a real per-channel chain inside the existing Chat body, not independent matches over original text. Its compiled capability must retain raw rule order and duplicates through effective-policy admission and runtime consistency checks.
+
+- Compare all 25 detector pairs with the complete ordered-rule/Buffered oracle, plus anchored SSN-before-Email and reversed results, duplicate and three-stage sequences. Independently vary semantic delta cuts and HTTP byte partitions; keep unchanged wire exact.
+- Preserve choice/content/refusal identities, already-empty fields, covered continuation fields and barrier ownership. Genuine completion must pass through every stage; field boundaries must not finish detectors. Errors, nonempty reasoning and trailers retain the existing explicit behavior.
+- Gate real HTTP provider continuation on first-marker observation, for both long Email and connected Card components followed by each of the five detectors. Continue beyond the configured buffer with exactly one marker. Additional order/duplicate/three-stage HTTP cases check transformed semantics before provider completion.
+- Observe aggregate scanner, queued and final-output bytes and shared records/edits at real ownership transitions. Observe temporary finite copies at their actual internal allocation scopes. Test grouped/split source, independent channels, retirement, and distinct source/record/output exhaustion diagnostics.
+- Check raw duplicate stage metadata before scanner-vector allocation at the exact constructor limit and immediately below it. Duplicates cannot be replaced by a set to evade the charge.
+- Count actual Phone rows per body poll and distinguish pending targets from live workspace. Drop the concrete body only after observing an actual pending Card drain; assert upstream-owner release and no invented guard verdict.
+- Direct helper reservation test: drive the actual pipeline to a pending Card/projectable prefix, constrain only the private projection allowance, assert deferral preserves complete owned state, then resume under the original valid budget and compare with the complete oracle. This is deliberately a helper transaction test, not a claim of a reachable production failure.
+- UI persistence must preserve raw Mask order and duplicates, default/explicit Mask, complete effective-policy constraints and request masks. Existing custom-mask/multiple-guard negatives must remain meaningful after built-in composition becomes supported.
+
+Multiple response guards, custom/remote incremental mutations, reasoning masks, other native protocols and reversible token restoration remain separate gates. No automatic Buffered fallback is permitted.

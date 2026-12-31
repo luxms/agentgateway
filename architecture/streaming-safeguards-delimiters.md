@@ -1,7 +1,7 @@
 # Built-in delimiter commitment and bounded card draining
 
 > [!IMPORTANT]
-> SG-21 implements and locally validates this prerequisite for ordered Mask pipelines. It does not admit those pipelines or expand existing policy/protocol coverage. Buffered remains an explicit operator choice; there is no silent fallback.
+> SG-21 implements and locally validates this prerequisite for ordered Mask pipelines. SG-21 itself does not admit those pipelines; the subsequent [SG-22 integration](streaming-safeguards-ordered-masks.md) uses this prerequisite. Buffered remains an explicit operator choice; there is no silent fallback.
 
 The existing Mask markers end in actual `>` text: `<SSN>`, `<CA_SIN>`, `<CREDIT_CARD>`, `<EMAIL_ADDRESS>` and `<PHONE_NUMBER>`. A downstream detector must inspect each marker normally, then release its harmless bytes before the upstream masked component necessarily ends. Otherwise a long email domain or connected card component may produce only one short marker, while the next detector waits for its conservative lookahead and the original event queue grows.
 
@@ -54,4 +54,4 @@ These tests prepare the ordered Mask pipeline. That later pipeline must still pr
 
 The delimiter gate covers all real markers at the scanner/body layer and ten actual HTTP cases (five built-ins, Reject and Mask). HTTP provider continuation waits for the client to observe `<EMAIL_ADDRESS>`, then supplies split sensitive text. A small-budget Card+Phone fixture forces multiple raw-candidate drain steps through choice completion and DONE across fields/choices, observes actual work/copy sites and checks the later Phone verdict.
 
-Cancellation is executed with unresolved retained Card data and after the first actual Phone row following a Card drain. Dropping the body midway through an owned Card drain is source-reviewed through ordinary owned values, not directly exercised by this stage. Add that exact lifecycle test before admitting ordered Mask pipelines. No process-RSS or hard per-poll latency guarantee is claimed.
+Cancellation is executed with unresolved retained Card data and after the first actual Phone row following a Card drain. Dropping the body midway through an owned Card drain is source-reviewed through ordinary owned values, not directly exercised by this stage. SG-22 subsequently adds an actual guarded-body test that observes and cancels an owned pending Card drain. No process-RSS or hard per-poll latency guarantee is claimed.

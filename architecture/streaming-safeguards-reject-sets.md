@@ -7,7 +7,7 @@
 
 A single Reject guard returns the same configured rejection body when any of its rules finds a match. No replacement is made between rules. The gateway can therefore evaluate each selected detector against the same original text and stop at the first settled finding without changing this guard's result. Detection accuracy remains that of the existing complete recognizers.
 
-The internal capability stores a closed, canonical set of SSN, Canadian SIN, credit-card, email and phone detectors. Duplicate Reject rules do not allocate or execute duplicate scanners. The original guard still supplies the rejection/CEL response and one recorded guard outcome. Empty rules, custom regexes, Audit and multiple response guards do not select this capability. Mask still requires exactly one raw built-in rule; duplicate Mask rules are not silently collapsed.
+The internal capability stores a closed, canonical set of SSN, Canadian SIN, credit-card, email and phone detectors. Duplicate Reject rules do not allocate or execute duplicate scanners. The original guard still supplies the rejection/CEL response and one recorded guard outcome. Empty rules, custom regexes, Audit and multiple response guards do not select this capability. Mask has a separate [ordered sequence capability](streaming-safeguards-ordered-masks.md) in SG-22; its raw rule order and duplicates are never collapsed into this Reject set.
 
 The client operation is streamed Chat Completions. Content, refusal, reasoning and reasoning_content are separate channels for each choice. Native Responses, Anthropic, Gemini and Realtime retain their existing paths and are not certified by this capability. Tool payloads and vendor metadata remain outside messages scope.
 

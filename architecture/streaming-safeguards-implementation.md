@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling and single-rule source edits implemented; ordered mutation pipelines remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and one-guard ordered built-in Mask pipelines implemented; broader protocol/helper integration remains open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Built-in Reject sets in one messages guard and singleton content/refusal Mask implemented; ordered masks, multiple guards and reasoning mutation remain open |
+| S4 | Proven incremental built-ins and masks | Built-in Reject sets and ordered built-in content/refusal Mask rules in one messages guard implemented; multiple guards and reasoning mutation remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -560,7 +560,7 @@ cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExtern
 
 PostgreSQL/Keycloak dependencies were not enabled, and tests can skip internally beyond the ignored count. The manual phone timing probe remains ignored. No UI source changed; SG-19's UI results remain historical evidence, not new runs. Cargo's default members exclude `xtask` and fuzz packages. These are local gates; remote CI, production deployment and additional protocol coverage are separate claims.
 
-## Next composition slice — Ordered built-in masks (planned)
+## Ordered built-in masks — original plan (implemented by SG-22 below)
 
 Sequential masks require transformed text: SSN then Email and Email then SSN produce different results for `123456789@example.com`. Original-source match union is not equivalent. The next proposed seam is a per-channel ordered stage pipeline reusing each existing `ChannelState` and the source-edit projector. Each stage passes only committed transformed pieces to the next, preserving original field ownership through replacements. Field-end barriers must survive empty/deleted fields but must never become lexical boundaries or detector EOF. Final-stage field output feeds the existing JSON/SSE writer.
 
@@ -600,3 +600,46 @@ cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExtern
 Rust 1.100.0 was selected explicitly in `PATH`. All 11 changed Rust/test files matched the digests used for the focused/full gates. PostgreSQL/Keycloak dependencies were not enabled; some tests skip internally in addition to the seven ignored tests. The manual phone timing probe remains ignored. Cargo default members exclude `xtask` and fuzz packages. No UI changed; SG-19 UI checks remain historical evidence. These are local checks, not remote CI or deployment evidence.
 
 The new lifecycle tests execute cancellation after the first actual Phone row following a Card drain; existing tests cancel unresolved retained Card candidates. Mid-CardDrain cancellation itself is source-reviewed through ordinary owned values and has not been directly executed. This explicit gap belongs in the next ordered-pipeline gate. The current evidence does not certify other API protocols, reversible email-token restoration, detector accuracy, process RSS or hard latency limits.
+
+
+## S4 increment — Ordered built-in Mask rules (SG-22)
+
+SG-22 is implemented in [`d3a6ad51`](https://github.com/luxms/agentgateway/commit/d3a6ad51), with UI admission and persistence regressions in [`8bb9519e`](https://github.com/luxms/agentgateway/commit/8bb9519e). One messages Regex Mask guard can contain any nonempty ordered sequence of the five reviewed built-ins. Raw order and duplicates survive compilation: each stage inspects the preceding stage's transformed text. `123456789@example.com` therefore becomes `<SSN>@example.com` under SSN then Email, and `<EMAIL_ADDRESS>` under the reverse order. This is one-way masking, not reversible tokenization.
+
+The [ordered Mask contract](streaming-safeguards-ordered-masks.md) describes the implementation. It reuses the existing singleton scanners, one body/parser/scheduler and a source-edit projector shared by real singleton and pipeline consumers. Stage-local offsets and original field ownership remain separate. Field-end barriers carry ownership but never supply a lexical boundary or EOF. Actual marker delimiters from SG-21 permit progressive long Email/Card components through every downstream detector. Unchanged wire and singleton execution remain preserved.
+
+All stages/channels share logical retained-text and record/edit budgets. Raw duplicate-stage metadata is checked before scanner-vector allocation. Newly copied queued slabs are at most 4096 bytes, so a global fragment-count bound also bounds pinned backing geometry; logical slice lengths are not a process-RSS measurement. Finite context/tail copy scopes are checked at their actual allocation sites. One pending Card/Phone operation and one actual Phone DP row per poll retain the existing cooperative scheduling contract.
+
+Two review checks must not be overstated as reproduced old production defects. The Card reservation regression constrains a private projection allowance, verifies no owned-state mutation on deferral, then resumes under the original valid budget and compares with complete masking. It proves a helper transaction, not external reachability of that temporary allowance. Cached per-channel Phone-workspace deltas preserve accounting across release; current scheduler review did not establish a reachable old live-workspace overwrite. Tests distinguish pending targets from live candidate workspace.
+
+The concrete guarded-body cancellation test does observe an actual pending Card drain before dropping the body. It verifies owner release and no invented verdict, closing the specific executed-coverage gap left by SG-21. Already-recorded Mask outcomes for previously released sanitized output remain legitimate. Malformed/duplicate/late-reasoning, cancellation and trailer cases have new chain fixtures. Oversized-input and upstream-error behavior retains existing shared-body regression coverage; it is not newly parameterized over every ordered chain.
+
+### SG-22 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| Focused ordered Mask tests | **15 unit/body tests and 16 HTTP cases passed**, all 31 new |
+| Repository default-member tests/benches/examples | **5,119 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration harnesses | **3,146 / 520 passed** |
+| Repository formatting / diff whitespace | Passed |
+| All-target Clippy | Passed without warnings |
+| UI lint, typecheck, schema generation, Biome / unit tests | Passed / **53 tests** |
+| Selected streaming/Buffered browser cases | **27 passed** |
+| UI production build | Passed |
+
+The new tests cover all 25 ordered detector pairs against complete/Buffered evaluation, order witnesses, duplicates and three stages, semantic cuts independently of HTTP partitions, per-choice content/refusal, empty/covered fields, actual pending-Card cancellation, observed logical resources, raw-stage allocation limits, and distinct budget failures. Six HTTP cases gate order/duplicate/three-stage output before provider completion. Ten more gate the first real marker from long Email/Card components through all five downstream detectors and continue beyond the working budget with one marker. UI tests preserve raw order/duplicates and explicit/default Mask while retaining meaningful custom/multiple-guard negatives.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast ordered_mask
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+# From ui/:
+pnpm lint
+CI=true pnpm test:e2e --grep 'streaming guardrail|streaming response guard editor|buffered inspection|global Enabled masks|response guard editor permits masks'
+pnpm build
+```
+
+Rust 1.100.0 was selected explicitly. All 19 Rust/test and two UI source hashes matched the final tested versions. UI gates used Node 26.13.0 and pnpm 12.18.0; repository pins are Node 26.15.0 and pnpm 12.29.0, so these are not claims of pinned-toolchain CI validation. No lockfile/toolchain change was made. PostgreSQL/Keycloak dependencies were not enabled; tests can skip internally beyond the seven ignored tests. The manual Phone timing probe remains ignored, and Cargo default members exclude `xtask` and fuzz packages. Browser configuration APIs were mocked. Architect and independent test engineer found no scoped source/test blocker. These are local checks; remote CI and deployment are separate evidence.
+
+Next work is multiple-response-guard ordering, rejection/logging precedence and its capability matrix, with custom/remote mutation, reasoning and native protocol coverage still separate. No automatic Buffered fallback is introduced. S2–S6 remain open; this increment does not publish upstream, merge a release branch or change production configuration.
