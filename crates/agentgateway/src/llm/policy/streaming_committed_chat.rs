@@ -27,12 +27,17 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
 	Chat(u64, &'static str),
+	ChatTool((u64, u64), usize),
 	Responses(super::responses_events::Key),
 	Messages(u64),
 	GenerateContent(super::generate_content_events::Key),
 }
 enum Protocol {
 	Chat(ChatEventState),
+	ChatTools {
+		state: ChatEventState,
+		tools: Box<super::streaming_chat_tools::ChatToolsInspection>,
+	},
 	Responses(Box<super::streaming_responses::ResponsesInspection>),
 	Messages(Box<super::streaming_messages::MessagesInspection>),
 	GenerateContent(Box<super::streaming_generate_content::GenerateContentInspection>),
@@ -176,6 +181,7 @@ struct EventField {
 }
 
 struct MaskEvent {
+	tool_changed: bool,
 	value: Option<Value>,
 	fields: Vec<EventField>,
 	json_charge: usize,
@@ -189,12 +195,22 @@ struct RetainedEvent {
 	terminal: bool,
 }
 
+enum FieldSource {
+	Event(FieldLocation),
+	ToolLeaf(usize),
+}
+
+struct ActiveTool {
+	info: super::streaming_chat_tools::ToolJobInfo,
+	next_leaf: usize,
+}
+
 struct ActiveField {
 	key: Key,
 	// Gemini can append several parts to one run in this event. Register each
 	// input owner only after the preceding part and pending scanner work finish.
 	registration_end: Option<u64>,
-	location: FieldLocation,
+	source: FieldSource,
 	fresh: Range<usize>,
 	offset: usize,
 	round_end: usize,
@@ -211,17 +227,19 @@ struct PendingChannel {
 enum ActiveWork {
 	Text(ActiveField),
 	Finish(Key),
+	CollectToolLeaf { key: Key, ordinal: usize, end: u64 },
 }
 impl ActiveWork {
 	fn text_key(&self) -> Option<Key> {
 		match self {
 			Self::Text(field) => Some(field.key),
-			Self::Finish(_) => None,
+			Self::Finish(_) | Self::CollectToolLeaf { .. } => None,
 		}
 	}
 }
 
 struct ActiveEvent {
+	tool: Option<ActiveTool>,
 	// None represents bounded EOF finishing work with no synthetic wire event.
 	id: Option<u64>,
 	value: Option<Value>,
@@ -516,6 +534,19 @@ impl CommittedChatInspection {
 		});
 		Ok(inspection)
 	}
+	pub(super) fn new_chat_tools_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+	) -> Result<Self, crate::http::Error> {
+		Self::new_native_sequence(
+			limit,
+			capability,
+			Protocol::ChatTools {
+				state: ChatEventState::new(Some(limit)),
+				tools: Box::new(super::streaming_chat_tools::ChatToolsInspection::new(limit)),
+			},
+		)
+	}
 	pub(super) fn new_responses_sequence(
 		limit: usize,
 		capability: VerifiedBuiltinSequence,
@@ -573,7 +604,10 @@ impl CommittedChatInspection {
 	pub(super) fn native_error_sequence(&self) -> Option<u64> {
 		match &self.protocol {
 			Protocol::Responses(native) => native.next_sequence(),
-			Protocol::Chat(_) | Protocol::Messages(_) | Protocol::GenerateContent(_) => None,
+			Protocol::Chat(_)
+			| Protocol::ChatTools { .. }
+			| Protocol::Messages(_)
+			| Protocol::GenerateContent(_) => None,
 		}
 	}
 
@@ -791,9 +825,10 @@ impl CommittedChatInspection {
 					completed
 						|| (ledger.evidence[index].hit
 							&& match self.protocol {
-								Protocol::Responses(_) | Protocol::Messages(_) | Protocol::GenerateContent(_) => {
-									*action == BuiltinGuardAction::Audit
-								},
+								Protocol::Responses(_)
+								| Protocol::Messages(_)
+								| Protocol::GenerateContent(_)
+								| Protocol::ChatTools { .. } => *action == BuiltinGuardAction::Audit,
 								Protocol::Chat(_) => *action != BuiltinGuardAction::Reject,
 							})
 				})
@@ -860,7 +895,18 @@ impl CommittedChatInspection {
 	}
 
 	pub(super) fn pending_bytes(&self) -> usize {
-		self.pending_bytes.saturating_add(self.phone_work_bytes)
+		let tools = match &self.protocol {
+			Protocol::ChatTools { tools, .. } => tools
+				.source_bytes()
+				.saturating_add(tools.decoded_bytes())
+				.saturating_add(tools.metadata_bytes())
+				.saturating_add(tools.record_count().saturating_mul(16)),
+			_ => 0,
+		};
+		self
+			.pending_bytes
+			.saturating_add(self.phone_work_bytes)
+			.saturating_add(tools)
 	}
 
 	pub(super) fn is_complete(&self) -> bool {
@@ -905,16 +951,25 @@ impl CommittedChatInspection {
 		if final_unit {
 			match &self.protocol {
 				Protocol::Chat(protocol) => protocol.validate_eof()?,
+				Protocol::ChatTools { state, .. } => state.validate_eof()?,
 				Protocol::Responses(protocol) => protocol.validate_eof()?,
 				Protocol::Messages(protocol) => protocol.validate_eof()?,
 				Protocol::GenerateContent(protocol) => protocol.validate_eof()?,
 			}
+			if let Protocol::ChatTools { tools, .. } = &mut self.protocol {
+				tools.finish_eof()?;
+			}
 			self.eof_validated = true;
 		}
-		let finish_at_eof = final_unit && matches!(self.protocol, Protocol::GenerateContent(_));
+		let finish_at_eof = final_unit
+			&& matches!(
+				self.protocol,
+				Protocol::GenerateContent(_) | Protocol::ChatTools { .. }
+			);
 		if frame.is_none() && !progress {
 			if finish_at_eof {
 				self.active = Some(ActiveEvent {
+					tool: None,
 					id: None,
 					value: None,
 					fields: VecDeque::new(),
@@ -936,6 +991,7 @@ impl CommittedChatInspection {
 		let mut fields = VecDeque::new();
 		let mut finished = VecDeque::new();
 		let mut wait_keys = Vec::new();
+		let mut tool_dependencies = 0;
 		let mut terminal = finish_at_eof;
 		let mut value = None;
 		let mut mask = None;
@@ -946,6 +1002,10 @@ impl CommittedChatInspection {
 			Some(SseFrame::Event(data)) if data.as_ref() == b"[DONE]" => match &mut self.protocol {
 				Protocol::Chat(protocol) => {
 					protocol.observe_done()?;
+					terminal = true;
+				},
+				Protocol::ChatTools { state, .. } => {
+					state.observe_done()?;
 					terminal = true;
 				},
 				Protocol::Messages(_) => return Err(error("Messages does not support DONE")),
@@ -963,6 +1023,7 @@ impl CommittedChatInspection {
 						.filter(|n| *n <= self.wire_limit)
 						.ok_or_else(|| error("verified stream retained JSON budget exceeded"))?;
 					mask = Some(MaskEvent {
+						tool_changed: false,
 						value: None,
 						fields: Vec::new(),
 						json_charge: data.len(),
@@ -992,6 +1053,21 @@ impl CommittedChatInspection {
 								.into_iter()
 								.flat_map(|choice| FIELDS.map(|field| Key::Chat(choice, field))),
 						);
+					},
+					Protocol::ChatTools { state, tools } => {
+						state.observe_json(&parsed, self.max_choices, |_| Ok(()))?;
+						let observation = tools.observe(&parsed, id)?;
+						tool_dependencies = observation.positions.len();
+						if let Some(mask) = &mut mask {
+							// Establish one canonical event charge. Later tool overlays use exact
+							// JSON-string size deltas rather than reserialize for every call.
+							let canonical = bounded_json(&parsed, self.limit)?.len();
+							self.json_bytes = self.json_bytes - mask.json_charge + canonical;
+							if self.json_bytes > self.wire_limit {
+								return Err(error("Chat tool retained JSON budget exceeded"));
+							}
+							mask.json_charge = canonical;
+						}
 					},
 					Protocol::Messages(protocol) => {
 						let observation = protocol.observe(&parsed, id, event_type)?;
@@ -1114,7 +1190,9 @@ impl CommittedChatInspection {
 					}
 					if self.associations >= self.max_fields {
 						return Err(error(match self.protocol {
-							Protocol::Chat(_) => "verified Chat field association limit exceeded",
+							Protocol::Chat(_) | Protocol::ChatTools { .. } => {
+								"verified Chat field association limit exceeded"
+							},
 							Protocol::Responses(_) => "verified Responses field association limit exceeded",
 							Protocol::Messages(_) => "verified Messages field association limit exceeded",
 							Protocol::GenerateContent(_) => {
@@ -1224,7 +1302,7 @@ impl CommittedChatInspection {
 						fields.push_back(ActiveWork::Text(ActiveField {
 							key,
 							registration_end: deferred_registration.then_some(end),
-							location: field.location,
+							source: FieldSource::Event(field.location),
 							fresh: field.fresh,
 							offset: 0,
 							round_end: 0,
@@ -1242,7 +1320,7 @@ impl CommittedChatInspection {
 			RetainedEvent {
 				wire: self.last_wire_end..wire_end,
 				mask,
-				unresolved: wait_keys.len(),
+				unresolved: wait_keys.len() + tool_dependencies,
 				complete: !active,
 				terminal,
 			},
@@ -1253,6 +1331,7 @@ impl CommittedChatInspection {
 		}
 		if active {
 			self.active = Some(ActiveEvent {
+				tool: None,
 				id: Some(id),
 				value,
 				fields,
@@ -1329,6 +1408,7 @@ impl CommittedChatInspection {
 
 	fn member_budget(&self, key: Key, index: usize) -> Result<usize, crate::http::Error> {
 		let channel = &self.channels[&key];
+
 		if matches!(channel.text.member(index), ChannelState::Inactive { .. }) {
 			return Ok(usize::MAX);
 		}
@@ -1572,9 +1652,18 @@ impl CommittedChatInspection {
 				}
 				self.account_channel(field.key, before)?;
 			}
-			let text = &field
-				.location
-				.text(active.value.as_ref().expect("data event"))[field.fresh.clone()];
+			let text = match field.source {
+				FieldSource::Event(location) => {
+					&location.text(active.value.as_ref().expect("data event"))[field.fresh.clone()]
+				},
+				FieldSource::ToolLeaf(ordinal) => {
+					let Protocol::ChatTools { tools, .. } = &self.protocol else {
+						unreachable!()
+					};
+					tools.leaf(ordinal)?
+				},
+			};
+			let text_len = text.len();
 			let remaining = &text[field.offset..];
 			let candidate_limit = self.candidate_limit();
 			let before = self.channels[&field.key].text.retained_len();
@@ -1694,10 +1783,21 @@ impl CommittedChatInspection {
 			if field.detector_index == self.detectors.len() {
 				field.detector_index = 0;
 				field.offset = field.round_end;
-				if field.offset == text.len() {
+				if field.offset == text_len {
 					active.fields.pop_front();
 				}
 			}
+		} else if matches!(
+			active.fields.front(),
+			Some(ActiveWork::CollectToolLeaf { .. })
+		) {
+			let Some(ActiveWork::CollectToolLeaf { key, ordinal, end }) = active.fields.pop_front()
+			else {
+				unreachable!()
+			};
+			self.collect_tool_leaf(key, ordinal, end)?;
+		} else if self.advance_tool_job(&mut active)? {
+			// A single call/leaf transition yields back to the shared scheduler.
 		} else if let Some(key) = active.finished.pop_front() {
 			if self.finish_channel(key, &mut active.pending_channel)? {
 				return Ok(Advance::Rejected);
@@ -1728,6 +1828,235 @@ impl CommittedChatInspection {
 		}
 		self.active = Some(active);
 		Ok(outcome)
+	}
+
+	/// Tool leaves reuse Text/Finish work. Only the source and atomic projection
+	/// differ from an event-backed message channel.
+	fn advance_tool_job(&mut self, active: &mut ActiveEvent) -> Result<bool, crate::http::Error> {
+		let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
+			return Ok(false);
+		};
+		if active.tool.is_none() {
+			if !tools.has_work() {
+				return Ok(false);
+			}
+			active.tool = tools
+				.begin_next()?
+				.map(|info| ActiveTool { info, next_leaf: 0 });
+			return Ok(true);
+		}
+		let job = active.tool.as_mut().expect("active tool job");
+		if job.next_leaf < job.info.leaf_count {
+			let ordinal = job.next_leaf;
+			job.next_leaf += 1;
+			let len = tools.leaf(ordinal)?.len();
+			if len == 0 {
+				return Ok(true);
+			}
+			let key = Key::ChatTool(job.info.key, ordinal);
+			if self.channels.len() >= self.max_channels {
+				return Err(error("Chat tool scanner channel budget exceeded"));
+			}
+			let ledger = self.sequence.as_ref().expect("tool sequence");
+			let mut pipeline = MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
+			while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| {
+				ledger.audit_hit(guard)
+			}) {}
+			if job.info.signed {
+				pipeline.reject_masking();
+			}
+			let mut channel = Channel::new(self.detectors);
+			channel.text = ChannelState::OrderedMask(Box::new(pipeline));
+			self.channels.insert(key, channel);
+			self.set_pipeline_limits(key);
+			self
+				.channels
+				.get_mut(&key)
+				.expect("tool channel")
+				.text
+				.ordered_mask_mut()
+				.expect("tool pipeline")
+				.register_event_field(len as u64, job.info.first_event)?;
+			self.account_channel(key, 0)?;
+			active.fields.push_back(ActiveWork::Text(ActiveField {
+				key,
+				registration_end: None,
+				source: FieldSource::ToolLeaf(ordinal),
+				fresh: 0..len,
+				offset: 0,
+				round_end: 0,
+				detector_index: 0,
+			}));
+			active.fields.push_back(ActiveWork::Finish(key));
+			active.fields.push_back(ActiveWork::CollectToolLeaf {
+				key,
+				ordinal,
+				end: len as u64,
+			});
+			return Ok(true);
+		}
+		if self.suppressing() {
+			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
+				unreachable!()
+			};
+			tools.discard_call()?;
+		} else {
+			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
+				unreachable!()
+			};
+			let prepared = tools.prepare_call()?;
+			self.apply_tool_call(active, prepared)?;
+		}
+		active.tool = None;
+		Ok(true)
+	}
+
+	fn collect_tool_leaf(
+		&mut self,
+		key: Key,
+		ordinal: usize,
+		end: u64,
+	) -> Result<(), crate::http::Error> {
+		if !self.suppressing() {
+			let Protocol::ChatTools { tools, .. } = &mut self.protocol else {
+				unreachable!()
+			};
+			let output = self.channels[&key]
+				.text
+				.ordered_mask()
+				.expect("tool pipeline")
+				.field_text(end, tools.leaf_budget(ordinal)?)?;
+			tools.replace_leaf(ordinal, output)?;
+			let before = self.channels[&key].text.retained_len();
+			self
+				.channels
+				.get_mut(&key)
+				.expect("tool channel")
+				.text
+				.ordered_mask_mut()
+				.expect("tool pipeline")
+				.release_field(end)?;
+			self.account_channel(key, before)?;
+		}
+		let channel = self.channels.remove(&key).expect("finished tool channel");
+		debug_assert!(
+			channel.finished && channel.waiters.is_empty() && !channel.text.has_pending_work()
+		);
+		self.pending_bytes -= channel.text.retained_len();
+		self.phone_work_bytes -= channel.work_charge;
+		self.pipeline_records -= channel.pipeline_records;
+		self.edits -= channel.pipeline_edits + channel.edits.len();
+		#[cfg(test)]
+		self.observe_ordered();
+		Ok(())
+	}
+
+	fn apply_tool_call(
+		&mut self,
+		active: &mut ActiveEvent,
+		prepared: super::streaming_chat_tools::PreparedToolCall,
+	) -> Result<(), crate::http::Error> {
+		use super::streaming_chat_tools::encoded_string_len;
+		if active
+			.tool
+			.as_ref()
+			.is_none_or(|job| job.info.key != prepared.key)
+			|| prepared.positions.iter().any(|p| p.key != prepared.key)
+		{
+			return Err(error("Chat tool prepared identity mismatch"));
+		}
+		// Check all destinations/dependencies even for unchanged calls. Exact JSON
+		// string deltas avoid serializing a shared event once for every tool call.
+		let mut dependencies = BTreeMap::<u64, usize>::new();
+		let mut charges = BTreeMap::new();
+		let first_size = prepared
+			.arguments
+			.as_deref()
+			.map(|text| encoded_string_len(text, self.limit))
+			.transpose()?;
+		for (ordinal, position) in prepared.positions.iter().enumerate() {
+			let event = self
+				.events
+				.get(&position.event)
+				.ok_or_else(|| error("missing Chat tool destination"))?;
+			let count = dependencies.entry(position.event).or_default();
+			*count = count
+				.checked_add(1)
+				.filter(|count| *count <= event.unresolved)
+				.ok_or_else(|| error("Chat tool dependency accounting invalid"))?;
+			let mask = event
+				.mask
+				.as_ref()
+				.ok_or_else(|| error("missing Chat tool JSON owner"))?;
+			let value = if active.id == Some(position.event) {
+				active.value.as_ref()
+			} else {
+				mask.value.as_ref()
+			}
+			.ok_or_else(|| error("missing Chat tool event JSON"))?;
+			let original = value["choices"][position.choice_position]["delta"]["tool_calls"]
+				[position.tool_position]["function"]["arguments"]
+				.as_str()
+				.ok_or_else(|| error("invalid Chat tool argument destination"))?;
+			if let Some(first_size) = first_size {
+				let old = encoded_string_len(original, self.limit)?;
+				let new = if ordinal == 0 { first_size } else { 2 };
+				let charge = charges.entry(position.event).or_insert(mask.json_charge);
+				*charge = charge
+					.checked_sub(old)
+					.and_then(|n| n.checked_add(new))
+					.filter(|n| *n <= self.limit)
+					.ok_or_else(|| error("Chat tool escaped event budget exceeded"))?;
+			}
+		}
+		// Later fragment removals fund the first fragment expansion atomically.
+		// Only the final aggregate is a retained representation.
+		let mut removed = 0usize;
+		let mut inserted = 0usize;
+		for (id, charge) in &charges {
+			removed = removed
+				.checked_add(
+					self.events[id]
+						.mask
+						.as_ref()
+						.expect("preflighted owner")
+						.json_charge,
+				)
+				.ok_or_else(|| error("Chat tool retained JSON accounting overflow"))?;
+			inserted = inserted
+				.checked_add(*charge)
+				.ok_or_else(|| error("Chat tool retained JSON accounting overflow"))?;
+		}
+		let total = self
+			.json_bytes
+			.checked_sub(removed)
+			.and_then(|n| n.checked_add(inserted))
+			.filter(|n| *n <= self.wire_limit)
+			.ok_or_else(|| error("Chat tool retained JSON budget exceeded"))?;
+		let changed = prepared.arguments.is_some();
+		let mut arguments = prepared.arguments;
+		for position in prepared.positions {
+			let event = self
+				.events
+				.get_mut(&position.event)
+				.expect("preflighted tool destination");
+			if changed {
+				let mask = event.mask.as_mut().expect("tool JSON owner");
+				let value = if active.id == Some(position.event) {
+					active.value.as_mut()
+				} else {
+					mask.value.as_mut()
+				}
+				.expect("tool event JSON");
+				value["choices"][position.choice_position]["delta"]["tool_calls"][position.tool_position]
+					["function"]["arguments"] = Value::String(arguments.take().unwrap_or_default());
+				mask.tool_changed = true;
+				mask.json_charge = charges[&position.event];
+			}
+			event.unresolved -= 1;
+		}
+		self.json_bytes = total;
+		Ok(())
 	}
 
 	fn finish_channel(
@@ -1873,6 +2202,7 @@ impl CommittedChatInspection {
 			}
 			let mut changed = false;
 			if let Some(mask) = &mut event.mask {
+				changed |= mask.tool_changed;
 				let value = mask.value.as_mut().expect("completed Mask event owns JSON");
 				let mut projected_bytes = 0usize;
 				for field in &mask.fields {
@@ -2039,9 +2369,13 @@ fn project_field(
 }
 
 #[cfg(test)]
+mod chat_tool_tests;
+#[cfg(test)]
 mod component_tests;
 #[cfg(test)]
 mod generate_content_tests;
+#[cfg(test)]
+mod tool_projection_tests;
 
 /// Actual logical ownership after each pipeline operation, across every channel.
 /// Transient finite context/tail copies use the separate allocation-site observer.

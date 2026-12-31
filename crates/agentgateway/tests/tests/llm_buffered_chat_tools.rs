@@ -4,13 +4,13 @@ use agentgateway::llm::custom;
 use super::llm_streaming_ssn::provider;
 use crate::common::prelude::*;
 
-fn request() -> Vec<u8> {
+pub(super) fn request() -> Vec<u8> {
 	serde_json::to_vec(&json!({"model":"test-model","stream":true,"messages":[{"role":"user","content":"look up contact"}]})).unwrap()
 }
-fn event(value: Value) -> bytes::Bytes {
+pub(super) fn event(value: Value) -> bytes::Bytes {
 	bytes::Bytes::from(format!("data: {value}\n\n"))
 }
-fn chat(arguments: &str, initial: bool, finish: bool) -> bytes::Bytes {
+pub(super) fn chat(arguments: &str, initial: bool, finish: bool) -> bytes::Bytes {
 	let call = if initial {
 		json!({"index":0,"id":"call-http","type":"function","function":{"name":"lookup","arguments":arguments}})
 	} else {
@@ -20,10 +20,10 @@ fn chat(arguments: &str, initial: bool, finish: bool) -> bytes::Bytes {
 		json!({"id":"chat-tools-http","object":"chat.completion.chunk","created":1,"model":"served-tools","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":if finish {json!("tool_calls")}else{Value::Null}}]}),
 	)
 }
-fn guard(action: &str) -> Value {
+pub(super) fn guard(action: &str) -> Value {
 	json!({"scope":["toolInput"],"regex":{"action":action,"rules":[{"builtin":"email"}]},"rejection":{"status":451,"body":"tool blocked"}})
 }
-fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	(
 		vec![chat(r#"{"email":"alice\u0040"#, true, false)],
 		bytes::Bytes::from(
@@ -35,7 +35,7 @@ fn native() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 		),
 	)
 }
-fn messages() -> (Vec<bytes::Bytes>, bytes::Bytes) {
+pub(super) fn messages() -> (Vec<bytes::Bytes>, bytes::Bytes) {
 	use super::llm_buffered_messages::event as message;
 	let before = vec![
 		message(
@@ -56,7 +56,7 @@ fn messages() -> (Vec<bytes::Bytes>, bytes::Bytes) {
     ].concat());
 	(before, after)
 }
-fn args(bytes: &[u8]) -> (String, Vec<Value>) {
+pub(super) fn args(bytes: &[u8]) -> (String, Vec<Value>) {
 	let events: Vec<Value> = std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()

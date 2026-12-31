@@ -642,6 +642,21 @@ fn streaming_response_guard_plan(
 	match guard.streaming {
 		Mode::Disabled => Ok(Plan::Disabled),
 		Mode::Enabled => {
+			if let Some(capability) =
+				llm::policy::VerifiedBuiltinSequence::from_tool_guards(&guard.response)
+			{
+				if !streaming && input_format != InputFormat::Realtime {
+					return Ok(Plan::Disabled);
+				}
+				if input_format != InputFormat::Completions {
+					return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
+						strng::literal!(
+							"Incremental toolInput-only built-in guards support Chat Completions function arguments only"
+						),
+					)));
+				}
+				return Ok(Plan::VerifiedChatToolSequence(capability));
+			}
 			if (streaming || input_format == InputFormat::Realtime)
 				&& guard.response.iter().any(|guard| {
 					guard
@@ -5321,15 +5336,20 @@ mod tests {
 					}
 				}
 				guard.streaming = PromptGuardStreamingMode::Enabled;
-				assert!(
-					super::streaming_response_guard_plan(
-						Some(&guard),
-						llm::InputFormat::Completions,
-						true,
-						None
-					)
-					.is_err()
+				let enabled = super::streaming_response_guard_plan(
+					Some(&guard),
+					llm::InputFormat::Completions,
+					true,
+					None,
 				);
+				if guard.response[0].scope == [agent_llm::ContentScope::ToolInput] {
+					assert!(matches!(
+						enabled.unwrap(),
+						Plan::VerifiedChatToolSequence(_)
+					));
+				} else {
+					assert!(enabled.is_err());
+				}
 				guard.streaming = PromptGuardStreamingMode::Disabled;
 				assert_eq!(
 					super::streaming_response_guard_plan(
@@ -5342,6 +5362,41 @@ mod tests {
 					Plan::Disabled
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn incremental_chat_tools_plan_rejects_other_streaming_formats_for_every_action() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		for action in ["mask", "reject", "audit"] {
+			let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"scope":["toolInput"],"regex":{"action":action,"rules":[{"builtin":"email"}]}}]})).unwrap();
+			for format in [
+				llm::InputFormat::Responses,
+				llm::InputFormat::Messages,
+				llm::InputFormat::GenerateContent,
+				llm::InputFormat::Realtime,
+				llm::InputFormat::Detect(None),
+			] {
+				let err =
+					super::streaming_response_guard_plan(Some(&guard), format, true, None).unwrap_err();
+				assert!(err.to_string().contains("function arguments only"));
+				if format != llm::InputFormat::Realtime {
+					assert_eq!(
+						super::streaming_response_guard_plan(Some(&guard), format, false, None).unwrap(),
+						Plan::Disabled
+					);
+				}
+			}
+			assert!(matches!(
+				super::streaming_response_guard_plan(
+					Some(&guard),
+					llm::InputFormat::Completions,
+					true,
+					None
+				)
+				.unwrap(),
+				Plan::VerifiedChatToolSequence(_)
+			));
 		}
 	}
 

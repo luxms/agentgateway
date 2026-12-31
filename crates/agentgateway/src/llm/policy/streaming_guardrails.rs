@@ -283,6 +283,7 @@ fn guardrail_blocked_sse_bytes(blocked: StreamingGuardrailOutcome) -> Bytes {
 
 #[derive(Clone, Copy)]
 pub(crate) enum NativeStreamFormat {
+	ChatTools,
 	Responses,
 	Messages,
 	GenerateContent,
@@ -290,6 +291,9 @@ pub(crate) enum NativeStreamFormat {
 impl NativeStreamFormat {
 	fn error_sse(self, sequence: Option<u64>, code: &str, message: &str) -> Option<Bytes> {
 		let event = match self {
+			Self::ChatTools => {
+				serde_json::json!({"error":{"type":"invalid_request_error","code":code,"message":message}})
+			},
 			Self::Responses => {
 				serde_json::json!({"type":"error", "sequence_number":sequence?, "code":code, "message":message, "param":null})
 			},
@@ -1027,6 +1031,33 @@ impl GuardedSseBody {
 		)
 	}
 
+	#[cfg(test)]
+	#[allow(clippy::too_many_arguments)]
+	fn configured_chat_tool_sequence(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinSequence,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+	) -> Self {
+		Self::configured_builtin_sequence(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+			Some(NativeStreamFormat::ChatTools),
+		)
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn verified_native_sequence(
 		inner: agent_http::RawBody,
@@ -1082,6 +1113,9 @@ impl GuardedSseBody {
 			body.sse_decoder = SseDecoder::new(buffer_limit).with_event_type();
 		}
 		let inspection = match match native_format {
+			Some(NativeStreamFormat::ChatTools) => {
+				CommittedChatInspection::new_chat_tools_sequence(buffer_limit, capability)
+			},
 			Some(NativeStreamFormat::Responses) => {
 				CommittedChatInspection::new_responses_sequence(buffer_limit, capability)
 			},
@@ -3111,3 +3145,6 @@ mod messages_lifecycle_tests;
 mod responses_lifecycle_tests;
 #[cfg(test)]
 mod transport_eof_tests;
+
+#[cfg(test)]
+mod chat_tool_tests;

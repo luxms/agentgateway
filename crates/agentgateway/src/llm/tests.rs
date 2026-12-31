@@ -5910,3 +5910,5 @@ mod buffered_generate_content_tests;
 mod streaming_generate_content_tests;
 
 mod buffered_chat_tools_tests;
+
+mod streaming_chat_tools_tests;

@@ -17,26 +17,26 @@ use crate::store::LLMResponsePolicies;
 use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
-const B: usize = 65536;
-fn tool(action: &str, builtin: &str) -> ResponseGuard {
+pub(super) const B: usize = 65536;
+pub(super) fn tool(action: &str, builtin: &str) -> ResponseGuard {
 	let mut guard = rule(action, builtin);
 	guard.scope = vec![ContentScope::ToolInput];
 	guard
 }
-fn call(index: u32, arguments: &str, initial: bool) -> Value {
+pub(super) fn call(index: u32, arguments: &str, initial: bool) -> Value {
 	if initial {
 		json!({"index":index,"id":format!("call-{index}"),"type":"function","function":{"name":format!("lookup_{index}"),"arguments":arguments}})
 	} else {
 		json!({"index":index,"function":{"arguments":arguments}})
 	}
 }
-fn choice(index: u32, calls: Vec<Value>, finish: bool) -> Value {
+pub(super) fn choice(index: u32, calls: Vec<Value>, finish: bool) -> Value {
 	json!({"index":index,"delta":{"role":"assistant","tool_calls":calls},"finish_reason":if finish {json!("tool_calls")}else{Value::Null}})
 }
-fn event(choices: Vec<Value>) -> Value {
+pub(super) fn event(choices: Vec<Value>) -> Value {
 	json!({"id":"chat-tools","model":"tool-model","object":"chat.completion.chunk","created":1,"choices":choices})
 }
-fn transcript(arguments: &str, cut: usize) -> Vec<Value> {
+pub(super) fn transcript(arguments: &str, cut: usize) -> Vec<Value> {
 	vec![
 		event(vec![choice(
 			0,
@@ -50,7 +50,7 @@ fn transcript(arguments: &str, cut: usize) -> Vec<Value> {
 		)]),
 	]
 }
-fn wire(events: &[Value]) -> Bytes {
+pub(super) fn wire(events: &[Value]) -> Bytes {
 	let mut bytes = String::from("\u{feff}: tool envelope\r\n\r\n");
 	for event in events {
 		bytes.push_str(&format!("data: {event}\r\n\r\n"));
@@ -58,7 +58,7 @@ fn wire(events: &[Value]) -> Bytes {
 	bytes.push_str("data: [DONE]\r\n\r\n");
 	Bytes::from(bytes)
 }
-fn parsed(bytes: &Bytes) -> Vec<Value> {
+pub(super) fn parsed(bytes: &Bytes) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()
@@ -67,7 +67,7 @@ fn parsed(bytes: &Bytes) -> Vec<Value> {
 		.map(|data| serde_json::from_str(data).unwrap())
 		.collect()
 }
-fn arguments(bytes: &Bytes) -> BTreeMap<(u64, u64), String> {
+pub(super) fn arguments(bytes: &Bytes) -> BTreeMap<(u64, u64), String> {
 	let mut result = BTreeMap::<(u64, u64), String>::new();
 	for event in parsed(bytes) {
 		for choice in event["choices"].as_array().into_iter().flatten() {
@@ -90,14 +90,14 @@ fn arguments(bytes: &Bytes) -> BTreeMap<(u64, u64), String> {
 	}
 	result
 }
-fn canonical(arguments: Value, content: Option<&str>) -> Value {
+pub(super) fn canonical(arguments: Value, content: Option<&str>) -> Value {
 	let mut message = json!({"role":"assistant","tool_calls":[{"id":"call-0","type":"function","function":{"name":"lookup_0","arguments":arguments}}]});
 	if let Some(content) = content {
 		message["content"] = json!(content);
 	}
 	json!({"id":"chat-tools","model":"tool-model","object":"chat.completion","created":1,"choices":[{"index":0,"message":message,"finish_reason":"tool_calls"}]})
 }
-async fn oracle(
+pub(super) async fn oracle(
 	guards: &[ResponseGuard],
 	canonical: Value,
 ) -> (Value, Vec<GuardrailAction>, Option<u16>) {
@@ -138,7 +138,7 @@ impl Drop for Owner {
 		self.seen.lock().unwrap().push(actions(&self.log));
 	}
 }
-async fn run(
+pub(super) async fn run(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	source: crate::http::RawBody,
@@ -197,7 +197,7 @@ async fn output(
 	);
 	(status, bytes, outcomes)
 }
-fn without_arguments(mut events: Vec<Value>) -> Vec<Value> {
+pub(super) fn without_arguments(mut events: Vec<Value>) -> Vec<Value> {
 	for event in &mut events {
 		for choice in event["choices"].as_array_mut().into_iter().flatten() {
 			for call in choice["delta"]["tool_calls"]

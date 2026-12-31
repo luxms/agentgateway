@@ -3612,6 +3612,7 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_) => false,
@@ -3622,10 +3623,16 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
 			| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_)) => {
 				let matches_policy = match plan {
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(capability) => {
+						policy::VerifiedBuiltinSequence::from_tool_guards(&response_policies.prompt_guard)
+							.as_ref()
+							== Some(capability)
+					},
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
 					},
@@ -3748,7 +3755,8 @@ impl AIProvider {
 			translated.map(|mut body| {
 				let error_reporter = matches!(
 					&plan,
-					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
+						| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
 						| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
 						| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_)
 				)
@@ -3807,6 +3815,21 @@ impl AIProvider {
 							context,
 							buffer,
 							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(capability) => {
+						GuardedSseBody::verified_native_sequence(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+							error_reporter.expect("Chat tool error reporter installed"),
+							NativeStreamFormat::ChatTools,
 						)
 					},
 					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability)

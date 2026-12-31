@@ -12,16 +12,18 @@ use super::buffered_sse::Event;
 use super::chat_events::{SIGNATURES, nonempty_signature};
 use super::streaming_replay::LimitedWriter;
 
-type Key = (u64, u64);
+pub(super) type Key = (u64, u64);
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
 }
 
-struct Position {
-	event: usize,
-	choice: usize,
-	tool: usize,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ArgumentPosition {
+	pub key: Key,
+	pub event: u64,
+	pub choice_position: usize,
+	pub tool_position: usize,
 }
 
 #[derive(Default)]
@@ -30,11 +32,11 @@ struct Call {
 	name: Option<String>,
 	kind: Option<String>,
 	arguments: String,
-	positions: Vec<Position>,
+	positions: Vec<ArgumentPosition>,
 	signed: bool,
-	tree: Option<Value>,
-	original: Option<Value>,
-	string_tokens: Vec<Range<usize>>,
+	decoded: Option<DecodedArguments>,
+	taken: bool,
+	retired: bool,
 }
 
 pub(super) struct ChatToolEvents {
@@ -42,6 +44,8 @@ pub(super) struct ChatToolEvents {
 	limit: usize,
 	encoded_bytes: usize,
 	positions: usize,
+	metadata_bytes: usize,
+	incremental: bool,
 }
 
 impl ChatToolEvents {
@@ -51,13 +55,27 @@ impl ChatToolEvents {
 			limit,
 			encoded_bytes: 0,
 			positions: 0,
+			metadata_bytes: 0,
+			incremental: false,
+		}
+	}
+
+	pub(super) fn new_incremental(limit: usize) -> Self {
+		Self {
+			incremental: true,
+			..Self::new(limit)
 		}
 	}
 
 	/// ChatEventState validates choices, completion, and event ordering first.
-	pub(super) fn observe(&mut self, value: &Value, event: usize) -> Result<(), crate::http::Error> {
+	pub(super) fn observe(
+		&mut self,
+		value: &Value,
+		event: usize,
+	) -> Result<Vec<ArgumentPosition>, crate::http::Error> {
+		let mut added = Vec::new();
 		let Some(choices) = value.get("choices").and_then(Value::as_array) else {
-			return Ok(());
+			return Ok(added);
 		};
 		for (choice_position, choice) in choices.iter().enumerate() {
 			let index = choice["index"]
@@ -100,8 +118,21 @@ impl ChatToolEvents {
 					return Err(error("Chat tool call count exceeds budget"));
 				}
 				let call = self.calls.entry(key).or_default();
-				bind(&mut call.id, object.get("id"))?;
-				bind(&mut call.kind, object.get("type"))?;
+				if call.taken || call.retired {
+					return Err(error("Chat tool data follows call closure"));
+				}
+				bind(
+					&mut call.id,
+					object.get("id"),
+					&mut self.metadata_bytes,
+					self.incremental.then_some(self.limit),
+				)?;
+				bind(
+					&mut call.kind,
+					object.get("type"),
+					&mut self.metadata_bytes,
+					self.incremental.then_some(self.limit),
+				)?;
 				if call.kind.as_deref().is_some_and(|kind| kind != "function") {
 					return Err(error("only Chat function tools support toolInput"));
 				}
@@ -124,7 +155,12 @@ impl ChatToolEvents {
 					let function = function
 						.as_object()
 						.ok_or_else(|| error("Chat tool function must be an object"))?;
-					bind(&mut call.name, function.get("name"))?;
+					bind(
+						&mut call.name,
+						function.get("name"),
+						&mut self.metadata_bytes,
+						self.incremental.then_some(self.limit),
+					)?;
 					call.signed |= signatures(function);
 					validate_signature_placements(function, &["arguments"], true)?;
 					for key in ["input", "custom", "content", "output"] {
@@ -145,60 +181,123 @@ impl ChatToolEvents {
 							return Err(error("Chat tool argument positions exceed budget"));
 						}
 						call.arguments.push_str(arguments);
-						call.positions.push(Position {
-							event,
-							choice: choice_position,
-							tool: tool_position,
-						});
+						let position = ArgumentPosition {
+							key,
+							event: u64::try_from(event).map_err(|_| error("Chat tool event offset overflow"))?,
+							choice_position,
+							tool_position,
+						};
+						call.positions.push(position);
+						if self.incremental {
+							added.push(position);
+						}
 						self.positions += 1;
 						self.encoded_bytes = encoded;
 					}
 				}
 			}
 		}
-		Ok(())
+		Ok(added)
 	}
 
 	/// Decode only at actual valid stream completion, never at a parseable prefix.
 	/// The strict parser's allocation is O(encoded bytes), already aggregate-bounded;
 	/// validate nodes/decoded bytes before retaining the separate mutation baseline.
 	pub(super) fn finish(&mut self, message_bytes: usize) -> Result<(), crate::http::Error> {
-		let mut nodes = 0usize;
-		let mut decoded = 0usize;
-		let mut text = message_bytes;
-		let mut leaves = 0usize;
+		let mut budget = DecodeBudget {
+			text: message_bytes,
+			..DecodeBudget::default()
+		};
 		for call in self.calls.values_mut() {
-			if call.id.is_none()
-				|| call.name.is_none()
-				|| call.kind.as_deref() != Some("function")
-				|| call.positions.is_empty()
-			{
-				return Err(error("incomplete Chat function tool identity or arguments"));
-			}
-			call.signed |= agent_llm::conversion::generate_content::has_tool_call_signature(
-				call.id.as_deref().expect("validated ID"),
-			);
-			let tree = super::streaming_json::from_slice(call.arguments.as_bytes())
-				.map_err(|_| error("invalid Chat tool argument JSON"))?;
-			measure(&tree, &mut nodes, &mut decoded, &mut text, self.limit)?;
-			let raw: &serde_json::value::RawValue = serde_json::from_str(&call.arguments)
-				.map_err(|_| error("invalid Chat tool argument JSON"))?;
-			collect_string_tokens(
-				&call.arguments,
-				raw,
-				&mut call.string_tokens,
-				&mut leaves,
+			validate_call(call)?;
+			call.decoded = Some(DecodedArguments::parse(
+				std::mem::take(&mut call.arguments),
 				self.limit,
-			)?;
-			call.original = Some(tree.clone());
-			call.tree = Some(tree);
+				&mut budget,
+			)?);
 		}
 		Ok(())
 	}
 
+	pub(super) fn first_in_choice(&self, choice: u64, after: Option<u64>) -> Option<Key> {
+		use std::ops::Bound::{Excluded, Included};
+		let lower = after.map_or(Included((choice, 0)), |index| Excluded((choice, index)));
+		self
+			.calls
+			.range((lower, Included((choice, u64::MAX))))
+			.next()
+			.map(|(key, _)| *key)
+	}
+	pub(super) fn next_call(&self, after: Option<Key>) -> Option<Key> {
+		use std::ops::Bound::{Excluded, Unbounded};
+		self
+			.calls
+			.range((after.map_or(Unbounded, Excluded), Unbounded))
+			.next()
+			.map(|(key, _)| *key)
+	}
+	pub(super) fn retired(&self, key: Key) -> bool {
+		self.calls.get(&key).is_some_and(|call| call.retired)
+	}
+	pub(super) fn seal(&mut self, key: Key) -> Result<SealedTool, crate::http::Error> {
+		let call = self
+			.calls
+			.get_mut(&key)
+			.ok_or_else(|| error("unknown Chat tool call"))?;
+		if call.taken || call.retired {
+			return Err(error("Chat tool call already sealed"));
+		}
+		validate_call(call)?;
+		let arguments = DecodedArguments::parse(
+			std::mem::take(&mut call.arguments),
+			self.limit,
+			&mut DecodeBudget::default(),
+		)?;
+		call.taken = true;
+		Ok(SealedTool {
+			key,
+			signed: call.signed,
+			positions: std::mem::take(&mut call.positions),
+			arguments,
+		})
+	}
+	pub(super) fn retire(
+		&mut self,
+		key: Key,
+		source_bytes: usize,
+		positions: usize,
+	) -> Result<(), crate::http::Error> {
+		let call = self
+			.calls
+			.get_mut(&key)
+			.ok_or_else(|| error("unknown Chat tool call"))?;
+		if !call.taken || call.retired {
+			return Err(error("invalid Chat tool retirement"));
+		}
+		self.encoded_bytes = self
+			.encoded_bytes
+			.checked_sub(source_bytes)
+			.ok_or_else(|| error("Chat tool source accounting underflow"))?;
+		self.positions = self
+			.positions
+			.checked_sub(positions)
+			.ok_or_else(|| error("Chat tool position accounting underflow"))?;
+		call.retired = true;
+		Ok(())
+	}
+	pub(super) fn source_bytes(&self) -> usize {
+		self.encoded_bytes
+	}
+	pub(super) fn metadata_bytes(&self) -> usize {
+		self.metadata_bytes
+	}
+	pub(super) fn record_count(&self) -> usize {
+		self.calls.len() + self.positions
+	}
+
 	pub(super) fn insert_canonical(&self, choice: u64, message: &mut Map<String, Value>) {
 		let calls: Vec<_> = self.calls.range((choice, 0)..=(choice, u64::MAX)).map(|(_, call)| {
-			json!({"id": call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments}})
+			json!({"id": call.id, "type":"function", "function":{"name":call.name,"arguments":call.decoded.as_ref().map_or(call.arguments.as_str(), |decoded| decoded.source.as_str())}})
 		}).collect();
 		if !calls.is_empty() {
 			message.insert("tool_calls".into(), Value::Array(calls));
@@ -207,57 +306,57 @@ impl ChatToolEvents {
 
 	pub(super) fn visit(&mut self, visitor: &mut dyn FnMut(ResponseText, &mut String)) {
 		for call in self.calls.values_mut() {
-			if let Some(tree) = &mut call.tree {
-				visit(
-					tree,
-					ResponseText {
-						scope: ContentScope::ToolInput,
-						signed: call.signed,
-					},
-					visitor,
-				);
+			if let Some(decoded) = &mut call.decoded {
+				for leaf in &mut decoded.leaves {
+					let before = leaf.current.len();
+					visitor(
+						ResponseText {
+							scope: ContentScope::ToolInput,
+							signed: call.signed,
+						},
+						&mut leaf.current,
+					);
+					decoded.current_bytes = decoded
+						.current_bytes
+						.and_then(|n| n.checked_sub(before))
+						.and_then(|n| n.checked_add(leaf.current.len()));
+				}
 			}
 		}
 	}
 
 	pub(super) fn text_bytes(&self) -> Option<usize> {
 		self.calls.values().try_fold(0usize, |total, call| {
-			text_bytes(call.tree.as_ref()?).and_then(|n| total.checked_add(n))
+			total.checked_add(call.decoded.as_ref()?.current_bytes()?)
 		})
 	}
 
-	/// Serialize each changed tree once; total transformed arguments are bounded
-	/// before cloning any replacements into canonical or wire event destinations.
 	fn replacements(&self) -> Result<BTreeMap<Key, String>, crate::http::Error> {
 		let mut result = BTreeMap::new();
 		let mut encoded = 0usize;
-		let mut nodes = 0usize;
-		let mut decoded = 0usize;
-		let mut text = 0usize;
+		let mut decoded_total = 0usize;
 		for (key, call) in &self.calls {
-			let tree = call
-				.tree
+			let decoded = call
+				.decoded
 				.as_ref()
 				.ok_or_else(|| error("unfinished Chat tool arguments"))?;
-			let original = call
-				.original
-				.as_ref()
-				.ok_or_else(|| error("unfinished Chat tool arguments"))?;
-			measure(tree, &mut nodes, &mut decoded, &mut text, self.limit)?;
-			if tree == original {
-				encoded = encoded
-					.checked_add(call.arguments.len())
-					.filter(|n| *n <= self.limit)
-					.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
-				continue;
-			}
-			if call.signed || !same_shape(original, tree) {
+			decoded_total = decoded_total
+				.checked_add(decoded.keys_bytes)
+				.and_then(|n| n.checked_add(decoded.current_bytes()?))
+				.filter(|n| *n <= self.limit)
+				.ok_or_else(|| error("Chat tool decoded JSON budget exceeded"))?;
+			if call.signed && decoded.changed() {
 				return Err(error("unrepresentable Chat tool argument mutation"));
 			}
-			let bytes = rewrite_strings(call, tree, self.limit.saturating_sub(encoded))?;
-			encoded += bytes.len();
-			let text = String::from_utf8(bytes).map_err(|_| error("invalid Chat tool JSON encoding"))?;
-			result.insert(*key, text);
+			if let Some(arguments) = decoded.rewrite(self.limit.saturating_sub(encoded))? {
+				encoded += arguments.len();
+				result.insert(*key, arguments);
+			} else {
+				encoded = encoded
+					.checked_add(decoded.source.len())
+					.filter(|n| *n <= self.limit)
+					.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
+			}
 		}
 		Ok(result)
 	}
@@ -289,17 +388,216 @@ impl ChatToolEvents {
 		for (key, arguments) in self.replacements()? {
 			let call = &self.calls[&key];
 			for (ordinal, position) in call.positions.iter().enumerate() {
-				events[position.event].value["choices"][position.choice]["delta"]["tool_calls"]
-					[position.tool]["function"]["arguments"] = Value::String(if ordinal == 0 {
+				events[position.event as usize].value["choices"][position.choice_position]["delta"]["tool_calls"]
+					[position.tool_position]["function"]["arguments"] = Value::String(if ordinal == 0 {
 					arguments.clone()
 				} else {
 					String::new()
 				});
-				changed.insert(position.event);
+				changed.insert(position.event as usize);
 			}
 		}
 		Ok(())
 	}
+}
+
+fn validate_call(call: &mut Call) -> Result<(), crate::http::Error> {
+	if call.id.is_none()
+		|| call.name.is_none()
+		|| call.kind.as_deref() != Some("function")
+		|| call.positions.is_empty()
+	{
+		return Err(error("incomplete Chat function tool identity or arguments"));
+	}
+	call.signed |= agent_llm::conversion::generate_content::has_tool_call_signature(
+		call.id.as_deref().expect("validated ID"),
+	);
+	Ok(())
+}
+
+pub(super) struct SealedTool {
+	pub key: Key,
+	pub signed: bool,
+	pub positions: Vec<ArgumentPosition>,
+	pub arguments: DecodedArguments,
+}
+struct ArgumentLeaf {
+	token: Range<usize>,
+	original: String,
+	current: String,
+}
+#[derive(Default)]
+struct DecodeBudget {
+	nodes: usize,
+	decoded: usize,
+	text: usize,
+	leaves: usize,
+}
+
+/// The mutation surface is exactly decoded string tokens. Structure, numeric
+/// lexemes, keys and punctuation remain authoritative in source, not a Value clone.
+pub(super) struct DecodedArguments {
+	source: String,
+	leaves: Vec<ArgumentLeaf>,
+	keys_bytes: usize,
+	original_bytes: usize,
+	current_bytes: Option<usize>,
+}
+impl DecodedArguments {
+	fn parse(
+		source: String,
+		limit: usize,
+		budget: &mut DecodeBudget,
+	) -> Result<Self, crate::http::Error> {
+		let tree = super::streaming_json::from_slice(source.as_bytes())
+			.map_err(|_| error("invalid Chat tool argument JSON"))?;
+		let previous_decoded = budget.decoded;
+		let previous_text = budget.text;
+		measure(
+			&tree,
+			&mut budget.nodes,
+			&mut budget.decoded,
+			&mut budget.text,
+			limit,
+		)?;
+		let original_bytes = budget.text - previous_text;
+		let keys_bytes = budget.decoded - previous_decoded - original_bytes;
+		drop(tree);
+		let raw: &serde_json::value::RawValue =
+			serde_json::from_str(&source).map_err(|_| error("invalid Chat tool argument JSON"))?;
+		let mut tokens = Vec::new();
+		collect_string_tokens(&source, raw, &mut tokens, &mut budget.leaves, limit)?;
+		let mut leaves = Vec::with_capacity(tokens.len());
+		for token in tokens {
+			let text: String = serde_json::from_str(&source[token.clone()])
+				.map_err(|_| error("invalid Chat tool string token"))?;
+			leaves.push(ArgumentLeaf {
+				token,
+				original: text.clone(),
+				current: text,
+			});
+		}
+		Ok(Self {
+			source,
+			leaves,
+			keys_bytes,
+			original_bytes,
+			current_bytes: Some(original_bytes),
+		})
+	}
+	pub(super) fn source_bytes(&self) -> usize {
+		self.source.len()
+	}
+	pub(super) fn leaf_count(&self) -> usize {
+		self.leaves.len()
+	}
+	pub(super) fn current_bytes(&self) -> Option<usize> {
+		self.current_bytes
+	}
+
+	pub(super) fn decoded_bytes(&self) -> Option<usize> {
+		self.current_bytes()?.checked_add(self.original_bytes)
+	}
+	pub(super) fn leaf(&self, ordinal: usize) -> Result<&str, crate::http::Error> {
+		self
+			.leaves
+			.get(ordinal)
+			.map(|leaf| leaf.current.as_str())
+			.ok_or_else(|| error("unknown Chat tool leaf"))
+	}
+	pub(super) fn leaf_budget(
+		&self,
+		ordinal: usize,
+		limit: usize,
+	) -> Result<usize, crate::http::Error> {
+		let old = self.leaf(ordinal)?.len();
+		self
+			.current_bytes()
+			.and_then(|n| n.checked_sub(old))
+			.and_then(|n| n.checked_add(self.keys_bytes))
+			.and_then(|n| limit.checked_sub(n))
+			.ok_or_else(|| error("Chat tool decoded JSON budget exceeded"))
+	}
+
+	pub(super) fn replace_leaf(
+		&mut self,
+		ordinal: usize,
+		text: String,
+		limit: usize,
+	) -> Result<(), crate::http::Error> {
+		let old = self.leaf(ordinal)?.len();
+		let current = self
+			.current_bytes()
+			.and_then(|n| n.checked_sub(old))
+			.and_then(|n| n.checked_add(text.len()))
+			.filter(|n| n.checked_add(self.keys_bytes).is_some_and(|n| n <= limit))
+			.ok_or_else(|| error("Chat tool decoded JSON budget exceeded"))?;
+		self.leaves[ordinal].current = text;
+		self.current_bytes = Some(current);
+		Ok(())
+	}
+
+	fn changed(&self) -> bool {
+		self.leaves.iter().any(|leaf| leaf.original != leaf.current)
+	}
+	pub(super) fn rewrite(&self, limit: usize) -> Result<Option<String>, crate::http::Error> {
+		if !self.changed() {
+			return Ok(None);
+		}
+		let mut removed = 0usize;
+		let mut inserted = 0usize;
+		for leaf in self
+			.leaves
+			.iter()
+			.filter(|leaf| leaf.original != leaf.current)
+		{
+			removed = removed
+				.checked_add(leaf.token.len())
+				.ok_or_else(|| error("Chat tool string size overflow"))?;
+			inserted = inserted
+				.checked_add(encoded_string_len(&leaf.current, limit)?)
+				.filter(|n| *n <= limit)
+				.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
+		}
+		self
+			.source
+			.len()
+			.checked_sub(removed)
+			.and_then(|n| n.checked_add(inserted))
+			.filter(|n| *n <= limit)
+			.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
+		let mut output = LimitedWriter::new(limit);
+		let mut offset = 0;
+		for leaf in self
+			.leaves
+			.iter()
+			.filter(|leaf| leaf.original != leaf.current)
+		{
+			if leaf.token.start < offset {
+				return Err(error("Chat tool string source order changed"));
+			}
+			output
+				.write_all(&self.source.as_bytes()[offset..leaf.token.start])
+				.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
+			serde_json::to_writer(&mut output, &leaf.current)
+				.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
+			offset = leaf.token.end;
+		}
+		output
+			.write_all(&self.source.as_bytes()[offset..])
+			.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
+		String::from_utf8(output.into_bytes())
+			.map(Some)
+			.map_err(|_| error("invalid Chat tool JSON encoding"))
+	}
+}
+
+/// Exact outer JSON string size, including quotes, with no output allocation.
+pub(super) fn encoded_string_len(text: &str, limit: usize) -> Result<usize, crate::http::Error> {
+	let mut counter = StringSize { bytes: 0, limit };
+	serde_json::to_writer(&mut counter, text)
+		.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
+	Ok(counter.bytes)
 }
 
 /// RawValue borrows exact token ranges from the already strict-validated source.
@@ -347,60 +645,6 @@ fn collect_string_tokens(
 	Ok(())
 }
 
-fn rewrite_strings(call: &Call, tree: &Value, limit: usize) -> Result<Vec<u8>, crate::http::Error> {
-	let mut ordinal = 0;
-	let mut changes = Vec::new();
-	changed_strings(
-		call.original.as_ref().expect("decoded baseline"),
-		tree,
-		&call.string_tokens,
-		&mut ordinal,
-		&mut changes,
-	)?;
-	if ordinal != call.string_tokens.len() {
-		return Err(error("Chat tool string source mapping changed"));
-	}
-	let mut removed = 0usize;
-	let mut inserted = 0usize;
-	for (token, text) in &changes {
-		removed = removed
-			.checked_add(token.len())
-			.ok_or_else(|| error("Chat tool string size overflow"))?;
-		let mut counter = StringSize { bytes: 0, limit };
-		serde_json::to_writer(&mut counter, text)
-			.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
-		inserted = inserted
-			.checked_add(counter.bytes)
-			.filter(|n| *n <= limit)
-			.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
-	}
-	call
-		.arguments
-		.len()
-		.checked_sub(removed)
-		.and_then(|n| n.checked_add(inserted))
-		.filter(|n| *n <= limit)
-		.ok_or_else(|| error("Chat tool transformed arguments exceed budget"))?;
-	// Exact escaped output size is proved before allocating the replacement buffer.
-	let mut output = LimitedWriter::new(limit);
-	let mut offset = 0;
-	for (token, text) in changes {
-		if token.start < offset {
-			return Err(error("Chat tool string source order changed"));
-		}
-		output
-			.write_all(&call.arguments.as_bytes()[offset..token.start])
-			.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
-		serde_json::to_writer(&mut output, text)
-			.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
-		offset = token.end;
-	}
-	output
-		.write_all(&call.arguments.as_bytes()[offset..])
-		.map_err(|_| error("Chat tool transformed arguments exceed budget"))?;
-	Ok(output.into_bytes())
-}
-
 struct StringSize {
 	bytes: usize,
 	limit: usize,
@@ -419,39 +663,12 @@ impl Write for StringSize {
 	}
 }
 
-fn changed_strings<'a>(
-	before: &Value,
-	after: &'a Value,
-	tokens: &'a [Range<usize>],
-	ordinal: &mut usize,
-	changes: &mut Vec<(&'a Range<usize>, &'a str)>,
+fn bind(
+	target: &mut Option<String>,
+	value: Option<&Value>,
+	metadata_bytes: &mut usize,
+	limit: Option<usize>,
 ) -> Result<(), crate::http::Error> {
-	match (before, after) {
-		(Value::String(old), Value::String(new)) => {
-			let token = tokens
-				.get(*ordinal)
-				.ok_or_else(|| error("Chat tool string source mapping changed"))?;
-			*ordinal += 1;
-			if old != new {
-				changes.push((token, new));
-			}
-		},
-		(Value::Array(a), Value::Array(b)) => {
-			for (a, b) in a.iter().zip(b) {
-				changed_strings(a, b, tokens, ordinal, changes)?;
-			}
-		},
-		(Value::Object(a), Value::Object(b)) => {
-			for (key, a) in a {
-				changed_strings(a, &b[key], tokens, ordinal, changes)?;
-			}
-		},
-		_ => {},
-	}
-	Ok(())
-}
-
-fn bind(target: &mut Option<String>, value: Option<&Value>) -> Result<(), crate::http::Error> {
 	let Some(value) = value.filter(|v| !v.is_null()) else {
 		return Ok(());
 	};
@@ -465,6 +682,10 @@ fn bind(target: &mut Option<String>, value: Option<&Value>) -> Result<(), crate:
 		return Err(error("conflicting Chat tool identity"));
 	}
 	if target.is_none() {
+		*metadata_bytes = metadata_bytes
+			.checked_add(value.len())
+			.filter(|n| limit.is_none_or(|limit| *n <= limit))
+			.ok_or_else(|| error("Chat tool identity metadata exceeds budget"))?;
 		*target = Some(value.to_owned());
 	}
 	Ok(())
@@ -506,40 +727,6 @@ fn signatures(object: &Map<String, Value>) -> bool {
 		.any(|key| object.get(*key).is_some_and(nonempty_signature))
 }
 
-fn visit(
-	value: &mut Value,
-	kind: ResponseText,
-	visitor: &mut dyn FnMut(ResponseText, &mut String),
-) {
-	match value {
-		Value::String(text) => visitor(kind, text),
-		Value::Array(values) => {
-			for value in values {
-				visit(value, kind, visitor);
-			}
-		},
-		Value::Object(values) => {
-			for value in values.values_mut() {
-				visit(value, kind, visitor);
-			}
-		},
-		_ => {},
-	}
-}
-
-fn text_bytes(value: &Value) -> Option<usize> {
-	match value {
-		Value::String(text) => Some(text.len()),
-		Value::Array(values) => values
-			.iter()
-			.try_fold(0usize, |sum, v| sum.checked_add(text_bytes(v)?)),
-		Value::Object(values) => values
-			.values()
-			.try_fold(0usize, |sum, v| sum.checked_add(text_bytes(v)?)),
-		_ => Some(0),
-	}
-}
-
 fn measure(
 	value: &Value,
 	nodes: &mut usize,
@@ -579,22 +766,6 @@ fn measure(
 		_ => {},
 	}
 	Ok(())
-}
-
-fn same_shape(before: &Value, after: &Value) -> bool {
-	match (before, after) {
-		(Value::String(_), Value::String(_)) => true,
-		(Value::Array(a), Value::Array(b)) => {
-			a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_shape(a, b))
-		},
-		(Value::Object(a), Value::Object(b)) => {
-			a.len() == b.len()
-				&& a
-					.iter()
-					.all(|(key, a)| b.get(key).is_some_and(|b| same_shape(a, b)))
-		},
-		_ => before == after,
-	}
 }
 
 #[cfg(test)]

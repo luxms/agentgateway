@@ -104,6 +104,7 @@ mod pii;
 mod responses_events;
 mod streaming_channel;
 mod streaming_chat;
+mod streaming_chat_tools;
 mod streaming_committed_chat;
 mod streaming_email;
 mod streaming_finite;
@@ -378,16 +379,19 @@ impl PromptGuard {
 
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		self.validate_fragment()?;
-		let verified_mask =
-			self.streaming.is_enabled() && VerifiedBuiltinSequence::from_guards(&self.response).is_some();
+		let verified_tools = self.streaming.is_enabled()
+			&& VerifiedBuiltinSequence::from_tool_guards(&self.response).is_some();
+		let verified_mask = self.streaming.is_enabled()
+			&& (verified_tools || VerifiedBuiltinSequence::from_guards(&self.response).is_some());
 		for (index, guard) in self.response.iter().enumerate() {
 			if !self.streaming.is_disabled() {
 				let buffered_tools = self.streaming == PromptGuardStreamingMode::Buffered
 					&& matches!(guard.kind, ResponseGuardKind::Regex(_));
 				if guard.scope.iter().any(|scope| {
-					*scope != ContentScope::Messages && !(buffered_tools && *scope == ContentScope::ToolInput)
+					*scope != ContentScope::Messages
+						&& !((buffered_tools || verified_tools) && *scope == ContentScope::ToolInput)
 				}) {
-					return Err("streaming response guards support messages; Buffered Chat local regex and built-in guards additionally support toolInput".into());
+					return Err("streaming response guards support messages; Chat supports toolInput-only built-in sequences in Enabled, or local toolInput rules in Buffered".into());
 				}
 			}
 			if self.streaming.is_enabled()
@@ -555,6 +559,12 @@ pub struct VerifiedBuiltinSequence {
 
 impl VerifiedBuiltinSequence {
 	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		Self::from_scope(guards, ContentScope::Messages)
+	}
+	pub(crate) fn from_tool_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		Self::from_scope(guards, ContentScope::ToolInput)
+	}
+	fn from_scope(guards: &[ResponseGuard], scope: ContentScope) -> Option<Self> {
 		if guards.is_empty() {
 			return None;
 		}
@@ -562,7 +572,7 @@ impl VerifiedBuiltinSequence {
 		let mut actions = Vec::with_capacity(guards.len());
 		let mut has_mask = false;
 		for (guard, configured) in guards.iter().enumerate() {
-			let rules = configured.messages_regex()?;
+			let rules = configured.scoped_regex(scope)?;
 			let action = match rules.action {
 				Action::Mask => {
 					has_mask = true;
@@ -602,6 +612,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
 	/// Ordered mixed built-in guards, including Audit, on streamed Chat Completions.
 	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
+	/// Local built-in ToolInput-only guards over sealed Chat function arguments.
+	VerifiedChatToolSequence(VerifiedBuiltinSequence),
 	/// Native Responses message fields, using the same ordered built-in engine.
 	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),
 	/// Native Messages text and visible thinking, using the ordered built-in engine.
@@ -3242,12 +3254,10 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 
 impl ResponseGuard {
 	fn messages_regex(&self) -> Option<&RegexRules> {
-		if self.scope.is_empty()
-			|| self
-				.scope
-				.iter()
-				.any(|scope| *scope != ContentScope::Messages)
-		{
+		self.scoped_regex(ContentScope::Messages)
+	}
+	fn scoped_regex(&self, selected: ContentScope) -> Option<&RegexRules> {
+		if self.scope.is_empty() || self.scope.iter().any(|scope| *scope != selected) {
 			return None;
 		}
 		let ResponseGuardKind::Regex(rules) = &self.kind else {

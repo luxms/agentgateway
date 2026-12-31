@@ -5334,7 +5334,7 @@ fn incremental_mask_requires_complete_builtin_sequence_policy() {
 		serde_json::json!([ssn.clone(), {"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}]),
 		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
 		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
-		serde_json::json!([{"scope":["toolInput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
+		serde_json::json!([{"scope":["toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
 	] {
 		let guard: PromptGuard =
 			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
@@ -5821,4 +5821,80 @@ fn buffered_chat_tools_scope_admission_preserves_modes_and_remote_restrictions()
 	remote["scope"] = serde_json::json!(["messages"]);
 	let guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[remote,{"scope":["toolInput"],"regex":{"rules":[{"builtin":"email"}]}}]})).unwrap();
 	guard.validate().unwrap();
+}
+
+#[test]
+fn incremental_chat_tool_sequence_retains_rule_order_and_rejects_scope_mixtures() {
+	let local = |scope, action, rules| serde_json::json!({"scope":scope,"regex":{"action":action,"rules":rules}});
+	let guards: Vec<ResponseGuard> = serde_json::from_value(serde_json::json!([
+		local(
+			serde_json::json!(["toolInput"]),
+			"mask",
+			serde_json::json!([{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}])
+		),
+		local(
+			serde_json::json!(["toolInput"]),
+			"audit",
+			serde_json::json!([{"builtin":"phoneNumber"}])
+		),
+		local(
+			serde_json::json!(["toolInput"]),
+			"reject",
+			serde_json::json!([{"builtin":"caSin"},{"builtin":"creditCard"}])
+		)
+	]))
+	.unwrap();
+	let capability = VerifiedBuiltinSequence::from_tool_guards(&guards).unwrap();
+	assert_eq!(
+		&*capability.actions,
+		&[
+			BuiltinGuardAction::Mask,
+			BuiltinGuardAction::Audit,
+			BuiltinGuardAction::Reject
+		]
+	);
+	assert_eq!(
+		capability
+			.stages
+			.iter()
+			.map(|stage| stage.guard)
+			.collect::<Vec<_>>(),
+		[0, 0, 0, 1, 2, 2]
+	);
+	assert_eq!(capability.stages[0].detector, capability.stages[2].detector);
+	for response in [
+		serde_json::json!([local(
+			serde_json::json!(["toolInput", "messages"]),
+			"audit",
+			serde_json::json!([{"builtin":"email"}])
+		)]),
+		serde_json::json!([
+			guards[0],
+			local(
+				serde_json::json!(["messages"]),
+				"reject",
+				serde_json::json!([{"builtin":"email"}])
+			)
+		]),
+		serde_json::json!([local(
+			serde_json::json!(["toolInput"]),
+			"reject",
+			serde_json::json!([{"pattern":"secret.*END"}])
+		)]),
+		serde_json::json!([local(
+			serde_json::json!(["toolOutput"]),
+			"audit",
+			serde_json::json!([{"builtin":"email"}])
+		)]),
+		serde_json::json!([{"scope":["toolInput"],"bedrockGuardrails":{"guardrailIdentifier":"g","guardrailVersion":"1","region":"us-east-1"}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		assert!(VerifiedBuiltinSequence::from_tool_guards(&guard.response).is_none());
+		assert!(guard.validate().is_err());
+	}
+	let valid: PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":guards})).unwrap();
+	valid.validate().unwrap();
 }

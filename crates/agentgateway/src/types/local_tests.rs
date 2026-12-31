@@ -60,7 +60,8 @@ async fn buffered_model_promotion_validates_all_effective_attachments() {
 }
 
 #[tokio::test]
-async fn buffered_chat_tools_model_promotion_preserves_scopes_and_rejects_unpromoted_sibling() {
+async fn buffered_chat_tools_model_promotion_preserves_scopes_and_allows_builtin_unpromoted_sibling()
+ {
 	let mut config = serde_json::json!({"llm":{
 		"policies":{"guardrails":{"streaming":"Enabled","response":[{"scope":["toolInput"],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]}},
 		"models":[{"name":"protected","provider":"openAI","guardrails":{"streaming":"Buffered"}}]
@@ -87,15 +88,12 @@ async fn buffered_chat_tools_model_promotion_preserves_scopes_and_rejects_unprom
 		.as_array_mut()
 		.unwrap()
 		.push(serde_json::json!({"name":"unpromoted","provider":"openAI"}));
-	let error = normalize_test_config(&config.to_string())
-		.await
-		.unwrap_err();
-	assert!(
-		error
-			.to_string()
-			.contains("streaming response guards support messages"),
-		"{error}"
-	);
+	normalize_test_config(&config.to_string()).await.unwrap();
+	// Custom regex retains the explicit Buffered requirement even though built-ins
+	// can now run on the unpromoted Chat model in Enabled mode.
+	config["llm"]["policies"]["guardrails"]["response"][0]["regex"]["rules"] =
+		serde_json::json!([{"pattern":"secret.*END"}]);
+	assert!(normalize_test_config(&config.to_string()).await.is_err());
 }
 
 #[test]
