@@ -2654,7 +2654,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		if (mode === 'Enabled') {
 			await expect(
 				page.getByText(
-					/contains exactly one built-in SSN or Canadian SIN rule using Reject or Mask/
+					/contains exactly one built-in SSN, Canadian SIN or credit-card rule using Reject or Mask/
 				)
 			).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
@@ -2672,7 +2672,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
 
-for (const builtin of ['ssn', 'caSin']) {
+for (const builtin of ['ssn', 'caSin', 'creditCard']) {
 	for (const action of [undefined, 'mask']) {
 		test(`streaming guardrail settings allow a single ${builtin} mask (${action ?? 'implicit'})`, async ({
 			page
