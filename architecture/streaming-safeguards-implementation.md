@@ -22,10 +22,10 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared bounded SSE scheduling/replay, Chat, Responses, Messages and Buffered GenerateContent identities, SSN/SIN/card/email/phone commitments, ordered pipelines and semantic-error reporting implemented; other protocol/helper integration remains open |
+| S2 | Small protocol/channel/release helpers | Shared bounded SSE scheduling/replay, Chat, Responses, Messages and GenerateContent identities, SSN/SIN/card/email/phone commitments, ordered pipelines and semantic-error reporting implemented; other protocol/helper integration remains open |
 | S3 | Explicit Buffered execution | Local and remote messages-scope guards implemented for Chat Completions, native Responses, native Messages and native GenerateContent and locally validated below; other representations remain open |
-| S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for Chat, native Responses and native Messages; Chat reasoning mutation, remote/custom and other protocol cells remain open |
-| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages Buffered and incremental](streaming-safeguards-messages.md) delivered (SG-32/33); [GenerateContent Buffered](streaming-safeguards-generate-content.md) delivered (SG-34); incremental Gemini, structured tools, Realtime and separate token-restoration integration remain open |
+| S4 | Proven incremental built-ins and masks | Ordered built-in Mask/Reject/Audit messages guards implemented for Chat, native Responses, native Messages and native GenerateContent; Chat reasoning mutation, remote/custom and other protocol cells remain open |
+| S5 | Additional protocols, tools and Realtime | Responses Buffered and incremental delivered (SG-28/31); [Messages Buffered and incremental](streaming-safeguards-messages.md) delivered (SG-32/33); [GenerateContent Buffered and incremental](streaming-safeguards-generate-content.md) delivered (SG-34/36); structured tools, Realtime and separate token-restoration integration remain open |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
 Implement stages in small independently reviewable commits. A stage may be split further; tests and truthful capability declarations ship with the behavior they describe.
@@ -975,7 +975,7 @@ Environment limits remain: default members exclude xtask/fuzz; optional PostgreS
 
 ## Native GenerateContent Buffered inspection — SG-34
 
-Delivered in [321182d9](https://github.com/luxms/agentgateway/commit/321182d9) (runtime/tests) and [4083cb8e](https://github.com/luxms/agentgateway/commit/4083cb8e) (UI). The [GenerateContent contract](streaming-safeguards-generate-content.md) defines this G1 explicit YAML `streaming: Buffered` cell. G2 incremental Gemini is still pending; this does not complete S5.
+Delivered in [321182d9](https://github.com/luxms/agentgateway/commit/321182d9) (runtime/tests) and [4083cb8e](https://github.com/luxms/agentgateway/commit/4083cb8e) (UI). The [GenerateContent contract](streaming-safeguards-generate-content.md) defines this G1 explicit YAML `streaming: Buffered` cell. G2 was pending at this G1 checkpoint and is delivered separately below as SG-36; this does not complete S5.
 
 The native adapter uses the existing bounded collector, strict JSON/SSE parsing, complete ordered guard evaluator, deadline and replay helpers. Candidate identity follows the resolved proto index; adjacent same-kind text fragments form exact semantic runs across chunks without invented separators. A signature is metadata rather than a detection boundary. Raw signed/opaque parts remain separate and unchanged, while signed or attributed runs cannot be mutated. Usage counters accumulate by replacement, finish markers do not terminate inspection, and actual EOF is required before headers are released. Webhook changes map only to one original mutable visible run per changed candidate and are validated atomically before the next guard.
 
@@ -992,4 +992,25 @@ Final local gates:
 
 Environment limits remain: default members exclude xtask/fuzz; optional PostgreSQL/Keycloak/live-provider prerequisites were not enabled and internal skips can exceed the reported ignored count. Native provider tests use local mocks; browser configuration APIs are mocked. Rust 1.100.0 was selected explicitly; existing Node/pnpm versions differ from repository pins, without lockfile changes. These are local gates, not GitHub CI or deployment evidence.
 
-Known opaque tool/code/media parts are preserved outside messages inspection. Transcript-bearing media, continuation protocols and unrepresented aliases fail explicitly. Annotation contents are not generically scanned. Incremental Gemini, decoded tool scopes, Realtime, separate token-restoration integration and recognizer accuracy remain open. Buffered stays explicit and there is no automatic mode fallback.
+Known opaque tool/code/media parts are preserved outside messages inspection. Transcript-bearing media, continuation protocols and unrepresented aliases fail explicitly. Annotation contents are not generically scanned. At this G1 checkpoint incremental Gemini remained open; SG-36 below delivers it. Decoded tool scopes, Realtime, separate token-restoration integration and recognizer accuracy remain open. Buffered stays explicit and there is no automatic mode fallback.
+
+## SG-36 native GenerateContent incremental inspection
+
+Delivered in [c4d08a3f](https://github.com/luxms/agentgateway/commit/c4d08a3f) (runtime/tests) and [aaa97960](https://github.com/luxms/agentgateway/commit/aaa97960) (UI). The [native contract](streaming-safeguards-generate-content.md#sg-36-implementation-and-evidence) records the exact admitted cell: existing ordered built-in Mask/Reject/Audit messages guards over visible/thought runs, native Gemini/Vertex SSE and streamed JSON arrays. This reuses the committed scheduler and detector pipeline; there is no second recognizer, whole-response text archive or automatic Buffered fallback.
+
+The shared scheduler now reserves repeated same-run offsets, defers each Gemini input-owner registration, processes real run boundaries in order within an event, and finishes at true EOF without consuming an event slot. Known immutable text preserves configured rejection precedence; newly incompatible metadata after changed output causes a native error before that metadata is released. Existing Chat/Responses/Messages controls remain in the full suite.
+
+New regression coverage totals **38 tests/cases**: ten native runtime functions, two actual pending Card/Phone lifecycle tests, five ledger retention/offset/metadata/lifetime-quota tests, one pure-EOF full-event-quota invariant, and twenty local HTTP cases. Authored complete-run oracles and Buffered comparisons cover all five detectors/actions, semantic/transport cuts, multiple same-event fragments, independent candidate/kind identity, long progressive output beyond B, finishReason versus true EOF, signatures, late attribution, guard precedence and factual cancellation outcomes. The constrained same-event success test is not an executed old-scheduler counterfactual.
+
+The first focused run passed all 37 matching gateway-unit tests and 189 native-type tests, plus 30 HTTP cases; four new HTTP CEL assertions incorrectly expected completed `responseModel` in the initial streaming context. The tests now assert request/header/guard context and explicitly check that responseModel is absent. Existing G1 complete-context tests are unchanged. No runtime context was fabricated to satisfy those assertions. An unused test import was removed, and the first Clippy run identified two unnecessary test vectors; both now use arrays. The final warnings-denied gate passed.
+
+Final local gates:
+
+- Default-member Rust tests/benches/examples: **5,501 passed, 0 failed, 7 ignored**, 19 harnesses.
+- Warnings-denied Clippy with disallowed methods/fields, repository formatter and diff whitespace checks: passed.
+- UI lint/typecheck/schema/Biome, **53 unit tests**, **three focused browser cases**, production build: passed.
+- Independent architecture and test review found no remaining scoped blocker; all **17 changed Rust/test/UI source hashes** match the final gate snapshot.
+
+Rust 1.100.0 was selected explicitly. Node 26.13.0/pnpm 12.18.0 differ from repository pins without toolchain/lockfile changes. Default-member tests exclude xtask/fuzz; PostgreSQL/Keycloak/live-provider prerequisites were not enabled, and internal early returns can exceed the reported ignored count. Native provider tests use local mocks; browser configuration APIs are mocked. These are local results, not GitHub CI, live-provider, RSS or hard CPU-preemption guarantees.
+
+Tools, transcript/continuation capabilities, Realtime, separate email-token restoration integration and recognizer accuracy remain open. S2–S6 are not complete. No upstream publication, main/dranik merge, deployment or production configuration change is part of this stage.

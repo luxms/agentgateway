@@ -511,3 +511,17 @@ Follow the [GenerateContent contract](streaming-safeguards-generate-content.md).
 - Preserve all earlier protocol, unguarded and nonstreaming controls in the full default-member gate. G2 must separately prove early release, bounded lifetime retention and native error delivery; this G1 checklist makes none of those incremental claims.
 
 SG-34 executed result: **5,463 passed, 0 failed, 7 ignored** in the full default-member command recorded above; Clippy/formatting passed. UI lint and **53 unit tests**, the Buffered admission browser case and production build passed. The 13 runtime functions and 14 HTTP cases run against the final source snapshot; prior protocol regressions remain included. These results establish G1 only.
+
+## SG-36 native GenerateContent incremental gate
+
+Follow the [G2 contract](streaming-safeguards-generate-content.md#sg-36-implementation-and-evidence). Reuse the existing complete-run reference and retain G1 Buffered tests.
+
+- Compare every built-in/action in visible and thought runs at every identifier split, within one event and across events, with independent transport fragmentation. Cover repeated/interleaved candidates, real kind/opaque boundaries, ordered masks and mixed-guard precedence.
+- Prove progressive Mask output before provider completion and lifetime text beyond the pending budget. Exercise checked offsets, metadata replacement/growth, and lifetime candidate/run/opaque quotas after descriptor retirement.
+- Distinguish `finishReason` from EOF. Flush unresolved candidates only on actual boundaries/EOF; at a full pending-event quota, finishing must use no synthetic wire event or ordinal. Include actual Card/Phone pending cancellation and bounded row scheduling.
+- Preserve known signatures and candidate-wide attribution; matching immutable Mask uses configured rejection priority. Late metadata after prepared mutation must deliver a native error without incompatible metadata or a fabricated success terminal. Verify owner/error-reporting order separately from HTTP delivery.
+- Exercise real local Gemini/Vertex request URI/query, initial CEL request/header/guard context, SSE and no-alt arrays, H1/H2 errors, and the unchanged existing Gemini-to-Chat path. Post-header native rejection code is 400; configured pre-header status remains a Buffered behavior.
+
+Commands: `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast`; `cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields`; `cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true`. UI: `pnpm lint`, `CI=1 pnpm test:e2e --grep 'streaming guardrail settings allow a single email mask|buffered inspection allows existing local masks' --workers=2`, and `pnpm build`.
+
+Executed final result: **5,501 passed, 0 failed, 7 ignored** across 19 harnesses; Clippy/formatting passed. UI: **53 unit / three browser cases** and production build passed. The 38 new Rust cases cover the final source snapshot; prior protocol controls are included. Local mock evidence does not establish live provider/CI/deployment coverage. See the implementation evidence for the initial CEL test correction and environment limitations.

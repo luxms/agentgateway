@@ -1,7 +1,7 @@
 # Native GenerateContent streaming safeguards
 
 > [!IMPORTANT]
-> G1 explicit YAML `streaming: Buffered` is implemented and locally validated as SG-34. G2 incremental `streaming: Enabled` remains proposed and unimplemented. Buffered remains an explicit option; neither stage introduces automatic fallback.
+> G1 explicit YAML `streaming: Buffered` is implemented and locally validated as SG-34. G2 incremental `streaming: Enabled` is implemented and locally validated as SG-36. Buffered remains an explicit option; neither stage introduces automatic fallback.
 
 Tracking: [issue #4](https://github.com/luxms/agentgateway/issues/4), [draft PR #5](https://github.com/luxms/agentgateway/pull/5), [stage evidence](streaming-safeguards-implementation.md) and [review map](streaming-safeguards-review-map.md). This design covers native GenerateContent messages. It does not complete S5 or S6.
 
@@ -69,9 +69,9 @@ Use a native Google-style error envelope for post-header failures, the existing 
 The Messages adapter is a useful retention reference, but two GenerateContent differences require explicit shared-core work before admission:
 
 - **Repeated run within one event:** a chunk can contain multiple nonempty parts for the same candidate/run. Classification must reserve checked source ends per key within that event, register each original destination, and later feed the parts in their original order. Reading the channel's unchanged consumed offset for every part would reject the second fragment or confuse its mapping. Do not add synthetic separators to avoid this case.
-- **EOF-only completion:** GenerateContent has no required terminal event. At actual EOF, schedule bounded channel-finishing work through the existing active-event machinery before recording completion/Allow. The current no-progress EOF path only validates; validation alone cannot flush a held detector candidate. `finishReason` is not that channel finish.
+- **EOF-only completion:** GenerateContent has no required terminal event. At actual EOF, schedule bounded channel-finishing work through the existing active-event machinery before recording completion/Allow. Before G2, the no-progress EOF path only validated; validation alone cannot flush a held detector candidate. `finishReason` is not that channel finish.
 
-The incremental adapter should expose fresh fields with original destinations/source ranges, explicit finished run keys, newly immutable keys, projection evidence and final validation. Empty protected placeholders and checked lifetime offsets replace whole text; copy descriptors drain after observation. Candidate-wide attribution affects closed as well as active runs. Canonical complete-response construction stays Buffered-only; incremental final validation must not manufacture a typed empty response as guard context. These are implementation obligations for G2, not delivered G1 behavior.
+The incremental adapter should expose fresh fields with original destinations/source ranges, explicit finished run keys, newly immutable keys, projection evidence and final validation. Empty protected placeholders and checked lifetime offsets replace whole text; copy descriptors drain after observation. Candidate-wide attribution affects closed as well as active runs. Canonical complete-response construction stays Buffered-only; incremental final validation must not manufacture a typed empty response as guard context. These are implemented G2 obligations; G1 remains the separate complete-response reference.
 
 ## Required acceptance gates
 
@@ -83,4 +83,16 @@ The incremental adapter should expose fresh fields with original destinations/so
 6. Real mock-provider HTTP for both Gemini API and Vertex Gemini routes, exact model URI/query assertions, SSE and no-alt JSON-array clients, HTTP/1.1 and HTTP/2 error delivery. Preserve existing Gemini-to-Chat coverage separately; do not claim nonexistent conversions.
 7. Independent architecture/test review and final Rust/UI gates. Distinguish source inspection, mock-provider interoperability, full local tests, CI and live provider/deployment evidence.
 
-G1 is the reference stage, not completion of incremental support. G2 must follow on the shared ledger. Decoded tool scopes, Realtime, token-restoration integration and recognizer accuracy remain separate required work in the broader plan.
+G1 is the complete-response reference. G2 reuses the same ledger and is locally validated as SG-36. Decoded tool scopes, Realtime, token-restoration integration and recognizer accuracy remain separate required work in the broader plan.
+
+## SG-36 implementation and evidence
+
+Delivered in [c4d08a3f](https://github.com/luxms/agentgateway/commit/c4d08a3f) (runtime/tests) and [aaa97960](https://github.com/luxms/agentgateway/commit/aaa97960) (UI). Multiple fragments of the same run reserve their source offsets during classification, but register each pipeline input owner only when it becomes active. Ordered Text/Finish work closes a run before feeding the next one, including boundaries inside a single event. Other protocol variants retain their existing registration and terminal behavior.
+
+True EOF with no remaining wire schedules finishing through an active operation without an event ID. It consumes no retained-event slot or wire ordinal, so a full event quota cannot prevent the last candidate from flushing. EOF validation alone never settles Allow; pending detector work must complete. Incremental ledger metadata and lifetime candidate/run/opaque-part counts remain bounded while released text may exceed the pending-byte budget. Complete canonical text remains Buffered-only.
+
+Incremental rejection CEL uses the initial request-side context. Headers, request model and the synthetic rejecting-guard context are available; final response model/usage are not promised. Use explicit Buffered evaluation when complete response context is required. Post-header rejection uses a native error object with code 400 and status `INVALID_ARGUMENT`; inspection failure uses 500/`INTERNAL`. The configured rejection body is preserved, but the already-sent HTTP status cannot become the configured pre-header rejection status.
+
+The executed gate adds 38 tests/cases: ten runtime, two actual pending-work lifecycle, five ledger, one EOF/event-quota and twenty HTTP cases. It covers every built-in/action over visible/thought runs, same-event and cross-event splits, interleaved identity, actual EOF, long progressive output, immutable precedence and late metadata, source failures and cancellation. Native Gemini/Vertex URI/query, SSE/JSON-array clients and HTTP/1.1/HTTP/2 error delivery are exercised with local mock providers. The tight-budget same-event test proves current success/equivalence; it is not an executed old-code counterfactual.
+
+Final local gate: **5,501 passed, 0 failed, 7 ignored**; warnings-denied Clippy and formatting passed. UI lint, 53 unit tests, three focused browser cases and production build passed. See the implementation/test plans for commands and environment limits. This does not certify tool payloads, transcript/continuation protocols, Realtime or live cloud deployments.
