@@ -478,3 +478,21 @@ Follow the [Messages contract](streaming-safeguards-messages.md). SG-32 local ex
 - Actual HTTP gates must prove delayed headers, configured rejection status/CEL, transformed views for later guards, valid client-facing Messages conversion from supported providers, and unchanged unguarded traffic. Use local explicit authentication/mock endpoints; do not fetch cloud credentials or spend provider tokens.
 
 M2 must immediately reuse the ledger and scheduler for incremental built-ins, with early-release, boundary, late-immutable, ordered-verdict and HTTP error-delivery tests. M1 does not establish those properties or complete the other protocol/tool/Realtime stages.
+
+## SG-33 executed native Messages incremental gate
+
+See the [implementation evidence](streaming-safeguards-implementation.md#native-messages-incremental-inspection--sg-33) for scope and environmental limits. Eleven [runtime functions](../crates/agentgateway/src/llm/tests/streaming_messages_tests.rs), two [actual pending-work lifecycle tests](../crates/agentgateway/src/llm/policy/streaming_guardrails/messages_lifecycle_tests.rs), three [ledger tests](../crates/agentgateway/src/llm/policy/messages_events.rs), and 15 [HTTP cases](../crates/agentgateway/tests/tests/llm_streaming_messages.rs) supplement the unchanged complete/Buffered oracle gates.
+
+Final commands (locked ci profile and the existing toolchain/target directory):
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+cd ui
+pnpm lint
+CI=1 pnpm test:e2e --grep 'streaming guardrail settings allow a single email mask' --workers=2
+pnpm build
+```
+
+Final Rust result: **5,434 passed, 0 failed, 7 ignored** across 19 harnesses; UI unit/browser results: **53 / 2 passed**. Full results cover the final source snapshot. No upstream publication, release merge or deployment is part of this gate.

@@ -1,7 +1,7 @@
 # Native Messages streaming safeguards
 
 > [!IMPORTANT]
-> M1 explicit YAML `streaming: Buffered` is implemented as SG-32 and locally validated on `feat/streaming-safeguards`; see the stage evidence. M2 incremental `streaming: Enabled` remains pending and will reuse this ledger. The incremental sections below are acceptance requirements, not delivered guarantees. No automatic fallback changes the selected mode.
+> M1 explicit YAML `streaming: Buffered` is implemented as SG-32 and locally validated on `feat/streaming-safeguards`; see the stage evidence. M2 incremental `streaming: Enabled` reuses this ledger and is locally validated as SG-33; see the stage evidence. No automatic fallback changes the selected mode.
 
 Tracking: [issue #4](https://github.com/luxms/agentgateway/issues/4) and [draft PR #5](https://github.com/luxms/agentgateway/pull/5). Keep the [review map](streaming-safeguards-review-map.md) and [stage evidence](streaming-safeguards-implementation.md) synchronized with executed tests and published commits.
 
@@ -35,9 +35,9 @@ For each changed channel, put the whole inspected result in its first original s
 
 All retained wire, semantic text, parsed metadata, block/copy counts, intermediate mutations and serialized replay remain bounded by documented response-buffer components. A limit or deadline failure never releases held originals or switches modes. Trailers do not establish EOF; late errors/data/duplicate trailers fail before replay.
 
-## Incremental continuation
+## Incremental execution
 
-M2 uses the same strict native ledger to classify new text, block closure and newly immutable channels. Add a concrete Messages key/location/protocol case to the existing committed inspector. Preserve ordered guard settlement, candidate boundaries, one-time cross-fragment mask projection, audit reachability and cooperative Card/Phone work. No second detector or scheduler implementation is required.
+M2 uses the same strict native ledger to classify new text, block closure and newly immutable channels. Concrete Messages key/location/protocol cases extend the existing committed inspector. Preserve ordered guard settlement, candidate boundaries, one-time cross-fragment mask projection, audit reachability and cooperative Card/Phone work. No second detector or scheduler implementation is required.
 
 An earlier Mask guard can still reject on later immutable content. Its first positive mask therefore does not settle rejection precedence before a later Reject guard. Wait for the earlier guard's final reachable outcome; abort telemetry must exclude speculative downstream outcomes, as in the native Responses path.
 
@@ -59,3 +59,12 @@ Use the native Messages error shape for post-header failures, with the existing 
 - Independent architecture/test review and required Rust/UI gates against final source identities. Source inspection, unit tests, mock-provider HTTP, local full suite and GitHub CI are separate evidence.
 
 Messages does not complete S5. Gemini/Vertex-Gemini, decoded tool JSON scopes, Realtime request mutation and terminal-copy handling, token-restoration helper integration and recognizer accuracy remain explicitly open.
+
+## M2 implementation
+
+The incremental mode adds `streaming_messages::MessagesInspection` as a concrete adapter to the existing committed inspector. The shared native ledger retains only metadata and empty protected-string placeholders, with checked lifetime source offsets. Text destinations and source ranges are drained after each event; block stops explicitly finish detector channels. Changed channel flags allow a later signature or citation to stop incompatible output without retaining original or transformed whole-response text.
+
+The native Messages and Responses variants share the same ordered guard settlement and body scheduler. Messages emits its nested `event: error` object for post-header rejection or inspection failure. Inspection failures notify the managed owner before the error frame and then finish HTTP normally, preserving error delivery without a fake success terminal. The complete Buffered path continues to collect and inspect the full response.
+
+> [!NOTE]
+> Source/test review and the local full-suite gates passed. The SG-33 review-map entry links the isolated runtime/UI commits and regression evidence. This does not establish live-cloud or deployment validation.
