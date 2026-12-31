@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions replies are fully buffered before headers or content are sent. Requires a route request timeout; only local regex and built-in message guards are supported.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects built-in Reject or ordered Mask rules in one messages guard incrementally for Chat Completions. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
+														? 'Enabled inspects built-in Reject guards or ordered Mask rules within one messages guard incrementally for Chat Completions. Multiple Reject guards keep configuration-order precedence. Mask supports content and refusal only. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -556,12 +556,18 @@ function StreamingGuardDrawer(props: {
 					<StatusBanner state="warn" title="Streaming inspection limitations">
 						<p>
 							Enabled inspects Chat Completions incrementally when the effective response policy
-							contains one messages guard using built-in SSN, Canadian SIN, credit-card, email or
-							phone rules with Reject. Mask applies built-in rules in their configured order; each
-							rule inspects the previous replacement text. Safe text is released while unresolved
-							candidates remain held. This covers content, refusal and simple reasoning fields for
-							Reject. Mask supports content and refusal; nonempty reasoning is rejected. Tools and
-							copied output fields are not covered.
+							contains only messages Reject guards using built-in SSN, Canadian SIN, credit-card,
+							email or phone rules. Within one messages guard, Mask applies built-in rules in their
+							configured order; each rule inspects the previous replacement text. Safe text is
+							released while unresolved candidates remain held. This covers content, refusal and
+							simple reasoning fields for Reject. Mask supports content and refusal; nonempty
+							reasoning is rejected. Tools and copied output fields are not covered.
+						</p>
+						<p>
+							Multiple Reject guards keep configuration-order precedence. If a later guard matches
+							first, output stops while earlier guards finish inspection; the selected rejection can
+							therefore wait for completion. This does not buffer the complete response or switch to
+							Buffered.
 						</p>
 						<p>
 							Email Mask replaces a matched address with {'<EMAIL_ADDRESS>'}; it does not restore
