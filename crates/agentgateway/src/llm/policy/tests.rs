@@ -106,6 +106,7 @@ async fn audit_mode_records_allow_when_nothing_matches() {
 		None,
 		true,
 		None,
+		None,
 	)
 	.await
 	.unwrap();
@@ -151,6 +152,7 @@ async fn audit_mode_records_audit_and_passes_through_on_match() {
 		webhook::EvaluationContext::response(None, None),
 		None,
 		true,
+		None,
 		None,
 	)
 	.await
@@ -662,6 +664,7 @@ async fn model_armor_response_skips_tool_call_with_empty_reasoning() {
 		&config,
 		&RequestRejection::default(),
 		&default_response_scope(),
+		None,
 	)
 	.await
 	.unwrap();
@@ -4304,6 +4307,7 @@ async fn test_translated_tool_calls_logged_after_response_guard(
 		),
 		None,
 		None,
+		None,
 	)
 	.await
 	.unwrap();
@@ -5539,6 +5543,7 @@ async fn buffered_ordered_guards_inspect_preceding_mask_output() {
 			&context,
 			Some(&log),
 			Some(8),
+			None,
 		)
 		.await
 		.unwrap();

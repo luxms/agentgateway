@@ -5,10 +5,10 @@
 //! via the backend policies.
 
 use agent_core::strng;
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use super::remote_guard;
 use crate::http::auth::{BackendAuthKind, GcpAuth};
 use crate::http::jwt::Claims;
 use crate::json;
@@ -262,6 +262,7 @@ pub async fn send_request(
 		model_armor,
 		"sanitizeUserPrompt",
 		&request_body,
+		None,
 	)
 	.await?;
 
@@ -294,6 +295,16 @@ pub async fn send_response(
 	client: &PolicyClient,
 	model_armor: &GoogleModelArmor,
 ) -> anyhow::Result<SanitizeResponse> {
+	send_response_with_limit(content, claims, client, model_armor, None).await
+}
+
+pub(super) async fn send_response_with_limit(
+	content: Vec<String>,
+	claims: Option<Claims>,
+	client: &PolicyClient,
+	model_armor: &GoogleModelArmor,
+	limit: Option<usize>,
+) -> anyhow::Result<SanitizeResponse> {
 	let combined_content = content.join("\n");
 
 	let request_body = SanitizeModelResponseRequest {
@@ -308,6 +319,7 @@ pub async fn send_response(
 		model_armor,
 		"sanitizeModelResponse",
 		&request_body,
+		limit,
 	)
 	.await?;
 
@@ -355,6 +367,7 @@ async fn send_model_armor_request<T: Serialize>(
 	model_armor: &GoogleModelArmor,
 	action: &str,
 	request_body: &T,
+	limit: Option<usize>,
 ) -> anyhow::Result<SanitizeResponse> {
 	// Use default location if not specified
 	let location = model_armor
@@ -382,7 +395,7 @@ async fn send_model_armor_request<T: Serialize>(
 		rb = rb.extension(claims);
 	}
 
-	let req = rb.body(Bytes::from(serde_json::to_vec(request_body)?))?;
+	let req = rb.body(remote_guard::serialize(request_body, limit)?)?;
 
 	let mock_be = Backend::Dynamic(
 		ResourceName::new(strng::literal!("_google-model-armor"), strng::literal!("")),
@@ -395,13 +408,113 @@ async fn send_model_armor_request<T: Serialize>(
 			mock_be,
 			prepare_guardrail_request(client, req),
 		)
-		.await?;
+		.await
+		.map_err(|error| remote_guard::call_error(error, limit))?;
+
+	if let Some(limit) = limit {
+		let value = remote_guard::read_json(resp, limit).await?;
+		let parsed: SanitizeResponse = serde::Deserialize::deserialize(&value)
+			.map_err(|_| anyhow::anyhow!("invalid buffered Model Armor response shape"))?;
+		validate_buffered_response(&value, &parsed)?;
+		return Ok(parsed);
+	}
 
 	if !resp.status().is_success() {
 		anyhow::bail!("Model Armor API error: status={}", resp.status());
 	}
 	let resp: SanitizeResponse = json::from_response_body(resp).await?;
 	Ok(resp)
+}
+
+// A positive determinate filter is sufficient to retain the existing Reject/Audit
+// verdict. An Allow requires determinate negative evidence, not defaulted fields.
+// https://docs.cloud.google.com/model-armor/reference/rest/v1/SanitizationResult
+fn validate_buffered_response(
+	value: &serde_json::Value,
+	parsed: &SanitizeResponse,
+) -> anyhow::Result<()> {
+	use serde_json::Value;
+	let result = value
+		.get("sanitizationResult")
+		.and_then(Value::as_object)
+		.ok_or_else(|| anyhow::anyhow!("invalid buffered Model Armor result"))?;
+	let filters = result
+		.get("filterResults")
+		.ok_or_else(|| anyhow::anyhow!("invalid buffered Model Armor filter results"))?;
+	let entries: Vec<&Value> = match filters {
+		Value::Object(map) => map.values().collect(),
+		Value::Array(values) => values.iter().collect(),
+		_ => anyhow::bail!("invalid buffered Model Armor filter results"),
+	};
+	let mut negative = !entries.is_empty();
+	for entry in entries {
+		let entry = entry
+			.as_object()
+			.ok_or_else(|| anyhow::anyhow!("invalid buffered Model Armor filter shape"))?;
+		let mut recognized = false;
+		for (key, filter) in entry {
+			let states: Vec<&Value> = match key.as_str() {
+				"raiFilterResult"
+				| "piAndJailbreakFilterResult"
+				| "maliciousUriFilterResult"
+				| "csamFilterFilterResult"
+				| "csamFilterResult"
+				| "virusScanFilterResult" => vec![filter],
+				"sdpFilterResult" => {
+					let sdp = filter
+						.as_object()
+						.ok_or_else(|| anyhow::anyhow!("invalid buffered Model Armor SDP shape"))?;
+					let mut states = Vec::new();
+					for (key, state) in sdp {
+						if matches!(key.as_str(), "inspectResult" | "deidentifyResult") {
+							states.push(state);
+						} else {
+							negative = false;
+						}
+					}
+					states
+				},
+				_ => {
+					negative = false;
+					Vec::new()
+				},
+			};
+			recognized |= !states.is_empty();
+			for state in states {
+				let state = state
+					.as_object()
+					.ok_or_else(|| anyhow::anyhow!("invalid buffered Model Armor filter shape"))?;
+				for key in ["matchState", "executionState"] {
+					anyhow::ensure!(
+						state.get(key).is_none_or(Value::is_string),
+						"invalid buffered Model Armor state type"
+					);
+				}
+				negative &= state.get("matchState").and_then(Value::as_str) == Some("NO_MATCH_FOUND")
+					&& state
+						.get("executionState")
+						.is_none_or(|value| value.as_str() == Some("EXECUTION_SUCCESS"));
+			}
+		}
+		negative &= recognized;
+	}
+	for key in ["filterMatchState", "invocationResult"] {
+		anyhow::ensure!(
+			result.get(key).is_none_or(Value::is_string),
+			"invalid buffered Model Armor aggregate type"
+		);
+	}
+	if parsed.is_blocked() {
+		return Ok(());
+	}
+	negative &= result
+		.get("filterMatchState")
+		.is_none_or(|value| value.as_str() == Some("NO_MATCH_FOUND"))
+		&& result
+			.get("invocationResult")
+			.is_none_or(|value| value.as_str() == Some("SUCCESS"));
+	anyhow::ensure!(negative, "indeterminate buffered Model Armor result");
+	Ok(())
 }
 
 #[cfg(test)]

@@ -100,6 +100,7 @@ async fn oracle(wire: Bytes, specs: &Specs) -> (TextFields, Vec<GuardrailAction>
 		&context,
 		Some(&log),
 		Some(limit),
+		None,
 	)
 	.await
 	.unwrap();

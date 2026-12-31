@@ -75,6 +75,7 @@ async fn run(guards: Value, choices: Vec<Value>, deltas: Vec<Value>, buffered: b
 		&context,
 		Some(&log),
 		buffered.then_some(65_536),
+		None,
 	)
 	.await
 	.unwrap();

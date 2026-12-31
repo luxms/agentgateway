@@ -1,8 +1,8 @@
 use agent_core::strng;
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use super::remote_guard;
 use crate::http::auth::{AuthorizationLocation, BackendAuth, BackendAuthKind};
 use crate::http::jwt::Claims;
 use crate::llm::policy::{
@@ -196,6 +196,7 @@ fn with_default_key_location(mut policy: BackendTrafficPolicy) -> BackendTraffic
 
 /// Send an arbitrary JSON POST to an Azure Content Safety sub-path and
 /// return the deserialized response.
+#[allow(clippy::too_many_arguments)]
 async fn send_content_safety_request<Req: Serialize, Resp: serde::de::DeserializeOwned>(
 	client: &PolicyClient,
 	claims: Option<Claims>,
@@ -204,6 +205,7 @@ async fn send_content_safety_request<Req: Serialize, Resp: serde::de::Deserializ
 	api_version: &str,
 	body: &Req,
 	operation: &str,
+	limit: Option<usize>,
 ) -> anyhow::Result<Resp> {
 	let host = resolve_host(root);
 	let uri = format!(
@@ -227,7 +229,7 @@ async fn send_content_safety_request<Req: Serialize, Resp: serde::de::Deserializ
 		rb = rb.extension(claims);
 	}
 
-	let req = rb.body(Bytes::from(serde_json::to_vec(body)?))?;
+	let req = rb.body(remote_guard::serialize(body, limit)?)?;
 
 	let mock_be = Backend::Dynamic(
 		ResourceName::new(
@@ -243,7 +245,17 @@ async fn send_content_safety_request<Req: Serialize, Resp: serde::de::Deserializ
 			mock_be,
 			prepare_guardrail_request(client, req),
 		)
-		.await?;
+		.await
+		.map_err(|error| remote_guard::call_error(error, limit))?;
+
+	if let Some(limit) = limit {
+		let value = remote_guard::read_json(resp, limit).await?;
+		anyhow::ensure!(
+			value.get("categoriesAnalysis").is_some() || value.get("blocklistsMatch").is_some(),
+			"invalid buffered Azure analysis result"
+		);
+		return remote_guard::decode(value);
+	}
 
 	let status = resp.status();
 	let lim = crate::http::response_buffer_limit(&resp);
@@ -284,6 +296,17 @@ pub async fn send_analyze_text(
 	config: &AnalyzeTextConfig,
 	text: &str,
 ) -> anyhow::Result<AnalyzeTextResponse> {
+	send_analyze_text_with_limit(client, claims, root, config, text, None).await
+}
+
+pub(super) async fn send_analyze_text_with_limit(
+	client: &PolicyClient,
+	claims: Option<Claims>,
+	root: &AzureContentSafety,
+	config: &AnalyzeTextConfig,
+	text: &str,
+	limit: Option<usize>,
+) -> anyhow::Result<AnalyzeTextResponse> {
 	let request_body = AnalyzeTextRequest {
 		text: text.to_string(),
 		categories: config
@@ -310,8 +333,13 @@ pub async fn send_analyze_text(
 		api_version,
 		&request_body,
 		"text analysis",
+		limit,
 	)
 	.await?;
+
+	if limit.is_some() {
+		validate_buffered_analysis(&resp, config)?;
+	}
 
 	if resp.is_blocked(config) {
 		warn!(
@@ -362,6 +390,7 @@ pub async fn send_detect_jailbreak(
 		api_version,
 		&request_body,
 		"jailbreak detection",
+		None,
 	)
 	.await?;
 
@@ -378,4 +407,38 @@ pub async fn send_detect_jailbreak(
 	}
 
 	Ok(resp)
+}
+
+// haltOnBlocklistHit may omit category analysis after a positive blocklist match.
+// A negative verdict still needs every category actually requested by this policy.
+// https://learn.microsoft.com/rest/api/contentsafety/text-operations/analyze-text
+fn validate_buffered_analysis(
+	resp: &AnalyzeTextResponse,
+	config: &AnalyzeTextConfig,
+) -> anyhow::Result<()> {
+	let mut seen = std::collections::BTreeSet::new();
+	for category in &resp.categories_analysis {
+		anyhow::ensure!(
+			matches!(
+				category.category.as_str(),
+				"Hate" | "SelfHarm" | "Sexual" | "Violence"
+			) && (0..=7).contains(&category.severity)
+				&& seen.insert(category.category.as_str()),
+			"invalid buffered Azure category result"
+		);
+	}
+	if resp.is_blocked(config) {
+		return Ok(());
+	}
+	for category in ["Hate", "SelfHarm", "Sexual", "Violence"] {
+		let requested = config
+			.category_thresholds
+			.as_ref()
+			.is_none_or(|thresholds| thresholds.threshold_for(category).is_some());
+		anyhow::ensure!(
+			!requested || seen.contains(category),
+			"incomplete buffered Azure category results"
+		);
+	}
+	Ok(())
 }

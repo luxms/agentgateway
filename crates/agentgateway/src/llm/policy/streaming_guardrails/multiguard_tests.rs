@@ -62,6 +62,7 @@ async fn oracle(wire: Bytes, names: &[(&str, &str)]) -> (Option<String>, Vec<Gua
 		&context,
 		Some(&log),
 		Some(1_048_576),
+		None,
 	)
 	.await
 	.unwrap();

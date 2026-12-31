@@ -36,3 +36,5 @@ mod llm_streaming_reject_set;
 mod llm_streaming_mask_guards;
 
 mod llm_streaming_mixed_guards;
+
+mod llm_buffered_remote;

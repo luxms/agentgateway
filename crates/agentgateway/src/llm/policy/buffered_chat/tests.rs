@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_llm::ResponseType as _;
 use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
 use serde_json::{Value, json};
 

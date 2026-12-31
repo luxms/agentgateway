@@ -3089,6 +3089,7 @@ impl AIProvider {
 					&llm,
 					Some(&guardrail_log),
 					None,
+					None,
 				)
 				.await
 				.map_err(|e| {
@@ -3827,13 +3828,14 @@ impl AIProvider {
 
 				let rejection = Policy::apply_response_prompt_guard(
 					&client,
-					&mut collected.response,
+					&mut collected.guard_response(),
 					&prompt_guard_headers,
 					&guards,
 					snapshot.as_deref(),
 					&context,
 					Some(&guard_log),
 					Some(buffer),
+					Some(policy::buffered_chat::validate_guard_mutation),
 				)
 				.await
 				.map_err(|error| {

@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
 use agent_llm::types::completions;
+use agent_llm::{LLMResponse, LogContentFields, ResponseText, ResponseType};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
@@ -180,52 +181,18 @@ async fn assemble(
 }
 
 impl BufferedChat {
+	pub(crate) fn guard_response(&mut self) -> BufferedGuardResponse<'_> {
+		BufferedGuardResponse {
+			response: &mut self.response,
+			original: &self.original,
+			limit: self.limit,
+		}
+	}
 	/// Coalesce changed fields once, preserving all untouched wire and event metadata.
 	pub fn replay(mut self) -> Result<Replay, crate::http::Error> {
 		let updated: Value = serde_json::from_slice(&bounded_json(&self.response, self.limit)?)
 			.map_err(|_| error("invalid buffered Chat mutation"))?;
-		let originals = self.original["choices"]
-			.as_array()
-			.expect("typed response choices");
-		let updates = updated["choices"]
-			.as_array()
-			.expect("typed response choices");
-		if originals.len() != updates.len() {
-			return Err(error("unrepresentable buffered Chat choice mutation"));
-		}
-		let mut unchanged = updated.clone();
-		let mut changes = BTreeMap::<(u64, &'static str), String>::new();
-		for (position, (before, after)) in originals.iter().zip(updates).enumerate() {
-			let index = before["index"].as_u64().expect("validated choice index");
-			let signed = SIGNATURES.iter().any(|key| {
-				before["message"]
-					.get(*key)
-					.is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-			});
-			for field in FIELDS {
-				let old = before["message"].get(field);
-				let new = after["message"].get(field);
-				if old == new {
-					continue;
-				}
-				if signed && matches!(field, "reasoning" | "reasoning_content") {
-					return Err(error("buffered Chat cannot mutate signed reasoning"));
-				}
-				let Some(Value::String(text)) = new else {
-					return Err(error("unrepresentable buffered Chat field mutation"));
-				};
-				if !old.is_some_and(Value::is_string) {
-					return Err(error(
-						"buffered Chat mutation has no original field position",
-					));
-				}
-				changes.insert((index, field), text.clone());
-				unchanged["choices"][position]["message"][field] = old.expect("original string").clone();
-			}
-		}
-		if unchanged != self.original {
-			return Err(error("buffered Chat mutation changed unsupported metadata"));
-		}
+		let changes = changed_fields(&self.original, &updated)?;
 		if changes.is_empty() {
 			return Ok(Replay {
 				bytes: self.wire,
@@ -275,6 +242,115 @@ impl BufferedChat {
 			trailers: self.trailers,
 		})
 	}
+}
+
+/// The complete guard loop sees the same response visitors, with stricter mutation
+/// and serialization boundaries for SSE replay. Ordinary response types are unchanged.
+pub(crate) struct BufferedGuardResponse<'a> {
+	response: &'a mut completions::Response,
+	original: &'a Value,
+	limit: usize,
+}
+
+impl ResponseType for BufferedGuardResponse<'_> {
+	fn to_llm_response(&self, fields: LogContentFields) -> LLMResponse {
+		self.response.to_llm_response(fields)
+	}
+	fn to_webhook_choices(&self) -> Vec<agent_llm::webhook::ResponseChoice> {
+		self.response.to_webhook_choices()
+	}
+	fn set_webhook_choices(
+		&mut self,
+		choices: Vec<agent_llm::webhook::ResponseChoice>,
+	) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			choices.len() == self.response.choices.len(),
+			"buffered webhook choice count changed"
+		);
+		// Check the whole positional mapping before applying any replacement.
+		for (before, after) in self.response.choices.iter().zip(&choices) {
+			let role = before.message.role.as_deref().unwrap_or_default();
+			anyhow::ensure!(
+				after.message.role.as_str() == role,
+				"buffered webhook role changed"
+			);
+			match &before.message.content {
+				Some(completions::ResponseContent::Text(_)) => {},
+				None if after.message.content.is_empty() => {},
+				_ => anyhow::bail!("buffered webhook mutation has no original content position"),
+			}
+		}
+		for (before, after) in self.response.choices.iter_mut().zip(choices) {
+			if let Some(completions::ResponseContent::Text(content)) = &mut before.message.content {
+				*content = after.message.content.to_string();
+			}
+		}
+		Ok(())
+	}
+	fn serialize(&self) -> serde_json::Result<Vec<u8>> {
+		let bytes = bounded_json(self.response, self.limit).map_err(serde::ser::Error::custom)?;
+		let updated = serde_json::from_slice(&bytes)?;
+		changed_fields(self.original, &updated).map_err(serde::ser::Error::custom)?;
+		Ok(bytes)
+	}
+	fn visit_text_mut(&mut self, visitor: &mut dyn FnMut(ResponseText, &mut String)) {
+		self.response.visit_text_mut(visitor);
+	}
+}
+
+/// Used after every applied mutation, before its outcome is recorded or another guard runs.
+pub(crate) fn validate_guard_mutation(response: &dyn ResponseType) -> anyhow::Result<()> {
+	response.serialize()?;
+	Ok(())
+}
+
+fn changed_fields(
+	original: &Value,
+	updated: &Value,
+) -> Result<BTreeMap<(u64, &'static str), String>, crate::http::Error> {
+	let originals = original["choices"]
+		.as_array()
+		.expect("typed response choices");
+	let updates = updated["choices"]
+		.as_array()
+		.expect("typed response choices");
+	if originals.len() != updates.len() {
+		return Err(error("unrepresentable buffered Chat choice mutation"));
+	}
+	let mut unchanged = updated.clone();
+	let mut changes = BTreeMap::<(u64, &'static str), String>::new();
+	for (position, (before, after)) in originals.iter().zip(updates).enumerate() {
+		let index = before["index"].as_u64().expect("validated choice index");
+		let signed = SIGNATURES.iter().any(|key| {
+			before["message"]
+				.get(*key)
+				.is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+		});
+		for field in FIELDS {
+			let old = before["message"].get(field);
+			let new = after["message"].get(field);
+			if old == new {
+				continue;
+			}
+			if signed && matches!(field, "reasoning" | "reasoning_content") {
+				return Err(error("buffered Chat cannot mutate signed reasoning"));
+			}
+			let Some(Value::String(text)) = new else {
+				return Err(error("unrepresentable buffered Chat field mutation"));
+			};
+			if !old.is_some_and(Value::is_string) {
+				return Err(error(
+					"buffered Chat mutation has no original field position",
+				));
+			}
+			changes.insert((index, field), text.clone());
+			unchanged["choices"][position]["message"][field] = old.expect("original string").clone();
+		}
+	}
+	if &unchanged != original {
+		return Err(error("buffered Chat mutation changed unsupported metadata"));
+	}
+	Ok(changes)
 }
 
 #[cfg(test)]

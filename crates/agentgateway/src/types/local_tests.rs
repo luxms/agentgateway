@@ -3692,3 +3692,69 @@ fn mixed_guard_inheritance_keeps_actions_and_transformed_view_order() {
 		]
 	);
 }
+
+#[test]
+fn buffered_remote_guard_inheritance_admits_each_remote_kind_and_keeps_scope_limits() {
+	use llm::policy::{PromptGuard, PromptGuardStreamingMode};
+	let parse = |value| serde_json::from_value::<PromptGuard>(value).unwrap();
+	let buffered = parse(
+		serde_json::json!({"streaming":"Buffered","response":[{"regex":{"rules":[{"builtin":"email"}]}}]}),
+	);
+	for remote in [
+		serde_json::json!({"webhook":{"target":{"host":"guard.example:80"}}}),
+		serde_json::json!({"bedrockGuardrails":{"guardrailIdentifier":"test","guardrailVersion":"1","region":"us-east-1"}}),
+		serde_json::json!({"googleModelArmor":{"templateId":"test","projectId":"project","location":"us-central1"}}),
+		serde_json::json!({"azureContentSafety":{"endpoint":"https://example.test","analyzeText":{}}}),
+	] {
+		let remote_policy = parse(serde_json::json!({"response":[remote]}));
+		for (global, model) in [
+			(buffered.clone(), remote_policy.clone()),
+			(remote_policy, buffered.clone()),
+		] {
+			let mut expected = global.response.clone();
+			expected.extend(model.response.clone());
+			let merged = super::merge_prompt_guards(Some(global), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(merged.streaming, PromptGuardStreamingMode::Buffered);
+			assert_eq!(
+				serde_json::to_value(&merged.response).unwrap(),
+				serde_json::to_value(expected).unwrap()
+			);
+		}
+		let mut unsupported = remote;
+		unsupported["scope"] = serde_json::json!(["toolInput"]);
+		let policy = parse(serde_json::json!({"streaming":"Buffered","response":[unsupported]}));
+		assert!(
+			policy.validate().is_err(),
+			"remote admission must not admit new response scopes"
+		);
+	}
+}
+
+#[test]
+fn buffered_remote_azure_preserves_existing_request_response_validation() {
+	use llm::policy::PromptGuard;
+	let parse = |value| serde_json::from_value::<PromptGuard>(value).unwrap();
+	let guard = serde_json::json!({"azureContentSafety":{"endpoint":"https://example.test","detectJailbreak":{}}});
+	for mode in ["Disabled", "Enabled", "Buffered"] {
+		let response = parse(serde_json::json!({"streaming":mode,"response":[guard]}));
+		assert!(
+			response
+				.validate_fragment()
+				.unwrap_err()
+				.contains("request guards")
+		);
+		assert!(response.validate().is_err());
+		let request = parse(serde_json::json!({"streaming":mode,"request":[guard]}));
+		request.validate().unwrap();
+	}
+	let mode = parse(serde_json::json!({"streaming":"Buffered"}));
+	let empty = parse(
+		serde_json::json!({"response":[{"azureContentSafety":{"endpoint":"https://example.test"}}]}),
+	);
+	for (global, model) in [(mode.clone(), empty.clone()), (empty, mode)] {
+		let error = super::merge_prompt_guards(Some(global), Some(model)).unwrap_err();
+		assert!(error.to_string().contains("analyzeText"), "{error}");
+	}
+}

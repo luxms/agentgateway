@@ -101,6 +101,7 @@ async fn oracle(wire: Bytes, specs: &Value) -> Expected {
 		&context,
 		Some(&log),
 		Some(limit),
+		None,
 	)
 	.await
 	.unwrap();

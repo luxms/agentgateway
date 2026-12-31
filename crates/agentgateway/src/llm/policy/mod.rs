@@ -81,6 +81,7 @@ fn reject_or_audit<M>(audit: bool, rejection: &RequestRejection) -> GuardrailOut
 	}
 }
 
+mod remote_guard;
 pub mod webhook;
 
 mod azure_content_safety;
@@ -384,13 +385,6 @@ impl PromptGuard {
 					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use messages guards containing built-in SSN, Canadian SIN, credit-card, email or phone rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
 				));
 			}
-			if self.streaming == PromptGuardStreamingMode::Buffered
-				&& !matches!(&guard.kind, ResponseGuardKind::Regex(_))
-			{
-				return Err(format!(
-					"response[{index}]: Buffered streaming currently supports only local regex and built-in guards"
-				));
-			}
 		}
 		Ok(())
 	}
@@ -690,6 +684,8 @@ enum RequestGuardMutation {
 	Messages(Vec<crate::llm::SimpleChatCompletionMessage>),
 }
 
+type ResponseMutationValidator = fn(&dyn ResponseType) -> anyhow::Result<()>;
+
 enum ResponseGuardMutation {
 	Texts(TextReplacements),
 	Choices(Vec<webhook::ResponseChoice>),
@@ -983,6 +979,7 @@ impl PromptGuard {
 			guardrail_log,
 			true,
 			None,
+			None,
 		)
 		.await?;
 		let streaming = match rejection {
@@ -1258,6 +1255,50 @@ impl Policy {
 		})
 	}
 
+	fn validate_response_mutation(
+		resp: &mut dyn ResponseType,
+		mutation: &ResponseGuardMutation,
+		limit: usize,
+	) -> anyhow::Result<()> {
+		let mut total = Some(0usize);
+		match mutation {
+			ResponseGuardMutation::Texts(replacements) => {
+				let mut index = 0;
+				resp.visit_text_mut(&mut |_, text| {
+					let len = replacements
+						.0
+						.get(index)
+						.and_then(Option::as_ref)
+						.map_or(text.len(), String::len);
+					total = total.and_then(|n| n.checked_add(len));
+					index += 1;
+				});
+				anyhow::ensure!(
+					index == replacements.0.len(),
+					"buffered guard replacement count mismatch"
+				);
+			},
+			ResponseGuardMutation::Choices(choices) => {
+				// Webhooks replace content only; include untouched refusal/reasoning in
+				// the aggregate allowance before the adapter applies positional changes.
+				resp.visit_text_mut(&mut |_, text| {
+					total = total.and_then(|n| n.checked_add(text.len()));
+				});
+				for choice in resp.to_webhook_choices() {
+					total = total.and_then(|n| n.checked_sub(choice.message.content.len()));
+				}
+				for choice in choices {
+					total = total.and_then(|n| n.checked_add(choice.message.content.len()));
+				}
+			},
+		}
+		anyhow::ensure!(
+			total.is_some_and(|n| n <= limit),
+			"buffered guard text limit exceeded"
+		);
+		Ok(())
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	pub async fn apply_prompt_guard(
 		&self,
@@ -1496,6 +1537,7 @@ impl Policy {
 		guardrails: &BedrockGuardrails,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, in_scope) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1504,12 +1546,13 @@ impl Policy {
 		}
 		let sent_count = content.len();
 
-		let guardrail_resp = bedrock_guardrails::send(
+		let guardrail_resp = bedrock_guardrails::send_with_limit(
 			bedrock_guardrails::GuardrailSource::Output,
 			content,
 			claims,
 			client,
 			guardrails,
+			text_limit,
 		)
 		.await?;
 		if guardrails.action == RejectAuditAction::Audit {
@@ -1697,6 +1740,7 @@ impl Policy {
 		model_armor: &GoogleModelArmor,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1704,8 +1748,19 @@ impl Policy {
 			return Ok((GuardrailOutcome::None, None));
 		}
 
-		let guardrail_resp =
-			google_model_armor::send_response(content, claims, client, model_armor).await?;
+		let guardrail_resp = match text_limit {
+			Some(limit) => {
+				google_model_armor::send_response_with_limit(
+					content,
+					claims,
+					client,
+					model_armor,
+					Some(limit),
+				)
+				.await?
+			},
+			None => google_model_armor::send_response(content, claims, client, model_armor).await?,
+		};
 		Ok(Self::model_armor_outcome(
 			guardrail_resp,
 			model_armor,
@@ -1720,6 +1775,7 @@ impl Policy {
 		config: &AzureContentSafety,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1728,12 +1784,13 @@ impl Policy {
 		}
 
 		if let Some(ref analyze_text) = config.analyze_text {
-			let guardrail_resp = azure_content_safety::send_analyze_text(
+			let guardrail_resp = azure_content_safety::send_analyze_text_with_limit(
 				client,
 				claims,
 				config,
 				analyze_text,
 				&content.join("\n"),
+				text_limit,
 			)
 			.await?;
 			if guardrail_resp.is_blocked(analyze_text) {
@@ -2089,10 +2146,13 @@ impl Policy {
 		client: &PolicyClient,
 		webhook: &Webhook,
 		context: webhook::EvaluationContext<'_>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let messages = resp.to_webhook_choices();
 		let headers = Self::get_webhook_forward_headers(http_headers, &webhook.forward_header_matches);
-		let whr = webhook::send_response(client, webhook, context, &headers, messages).await?;
+		let whr =
+			webhook::send_response_with_limit(client, webhook, context, &headers, messages, text_limit)
+				.await?;
 		if webhook.action == RejectAuditAction::Audit {
 			let (would_action, reason) = match whr.action {
 				ResponseAction::Mask(m) => ("mask", m.reason),
@@ -2370,6 +2430,7 @@ impl Policy {
 		llm: &cel::LLMContext,
 		guardrail_log: Option<&GuardrailLog>,
 		text_limit: Option<usize>,
+		validate_mutation: Option<ResponseMutationValidator>,
 	) -> anyhow::Result<Option<Response>> {
 		let context = webhook::EvaluationContext::response(original, Some(llm));
 		// Provider arguments can include values this guard masks or calls the client never sees.
@@ -2389,6 +2450,7 @@ impl Policy {
 				guardrail_log,
 				false,
 				text_limit,
+				validate_mutation,
 			)
 			.await?;
 			Self::record_guardrail_trip(client, GuardrailPhase::Response, action);
@@ -2409,6 +2471,7 @@ impl Policy {
 		guardrail_log: Option<&GuardrailLog>,
 		streaming: bool,
 		text_limit: Option<usize>,
+		validate_mutation: Option<ResponseMutationValidator>,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
 		let (outcome, mut detail) = match Self::evaluate_single_response_guard(
 			guard,
@@ -2421,7 +2484,9 @@ impl Policy {
 		.await
 		{
 			Err(e)
-				if !streaming && text_limit.is_none() && guard.failure_mode() == FailureMode::FailOpen =>
+				if !streaming
+					&& guard.failure_mode() == FailureMode::FailOpen
+					&& (text_limit.is_none() || e.is::<remote_guard::ServiceFailure>()) =>
 			{
 				tracing::warn!("response guard error, failing open: {e}");
 				(GuardrailOutcome::FailOpen, None)
@@ -2446,7 +2511,17 @@ impl Policy {
 			outcome
 		};
 
+		if let (Some(limit), GuardrailOutcome::Masked(mutation)) = (text_limit, &outcome) {
+			Self::validate_response_mutation(resp, mutation, limit)?;
+		}
 		let (action, rejected) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
+		if action == GuardrailAction::Mask
+			&& rejected.is_none()
+			&& let Some(validate) = validate_mutation
+		{
+			validate(resp)?;
+		}
+
 		let rejection = rejected.map(|rejected| {
 			guard.rejection.render(
 				rejected,
@@ -2480,7 +2555,7 @@ impl Policy {
 				None,
 			)),
 			ResponseGuardKind::Webhook(wh) => {
-				Self::evaluate_webhook_response(resp, http_headers, client, wh, context).await
+				Self::evaluate_webhook_response(resp, http_headers, client, wh, context, text_limit).await
 			},
 			ResponseGuardKind::BedrockGuardrails(bg) => {
 				Self::evaluate_bedrock_guardrails_response(
@@ -2490,6 +2565,7 @@ impl Policy {
 					bg,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -2501,6 +2577,7 @@ impl Policy {
 					gma,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -2512,6 +2589,7 @@ impl Policy {
 					acs,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
