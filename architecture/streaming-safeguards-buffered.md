@@ -1,7 +1,13 @@
 # Buffered streaming response guards
 
 > [!IMPORTANT]
-> This describes the initial Chat Completions implementation on `feat/streaming-safeguards`. It does not certify every `Enabled` configuration or add protection to every LLM API. The separate [incremental guide](streaming-safeguards-incremental.md) describes the first SSN Reject capability. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
+> This describes the initial Chat Completions implementation on `feat/streaming-safeguards`. It does not certify every `Enabled` configuration or add protection to every LLM API. The separate [incremental guide](streaming-safeguards-incremental.md) describes the reviewed built-in streaming capabilities. Validation evidence and outstanding stages are tracked in the [implementation plan](streaming-safeguards-implementation.md).
+
+## Why retain Buffered
+
+Buffered remains an explicit option for rules evaluated against complete response text. Some regular expressions require arbitrary future context to preserve their ordinary matching semantics; for example, a greedy `secret.*END` match may change when another `END` arrives. The generic regex evaluator has no proven incremental release rule for arbitrary patterns. A fixed overlap cannot recover bytes already sent to the client.
+
+This does not mean every regex-based detector needs whole-response buffering. Reviewed built-ins use dedicated incremental commitment rules and bounded candidate holdback in `Enabled`. They keep streaming when their detector/action/protocol combination is supported. Unsupported policies never silently switch to Buffered. Buffered also supports deciding the configured rejection HTTP status before any response headers are sent.
 
 ## Configuration
 
@@ -26,7 +32,7 @@ llm:
 
 The example shows the relevant fields; configure the provider credentials and model for your installation. The same `streaming` value is available in an attached AI policy's `promptGuard`. In the dashboard, choose **Buffered** in **LLM Guardrails → Edit streaming inspection**. The server remains authoritative for effective-policy validation.
 
-Guard lists are additive. Global/model modes combine as `Buffered > Enabled > Disabled`; a model cannot weaken an inherited mode. Shared fragments are checked for intrinsic errors, then each model's combined guards are validated. For example, an inherited mask with `Enabled` is valid only where the model promotes execution to `Buffered`. An unpromoted model makes that configuration invalid.
+Guard lists are additive. Global/model modes combine as `Buffered > Enabled > Disabled`; a model cannot weaken an inherited mode. Shared fragments are checked for intrinsic errors, then each model's combined guards are validated. For example, an inherited custom-regex mask that is unsupported by `Enabled` is valid only where the model promotes execution to `Buffered`. An unpromoted model makes that configuration invalid.
 
 An explicit request timeout is required for the selected buffered streaming operation. An idle timeout alone is insufficient: a provider could keep sending small frames indefinitely. Ordinary non-streaming requests keep their existing behavior. With no response guards, ordinary HTTP streams do not acquire buffering or a new deadline requirement.
 

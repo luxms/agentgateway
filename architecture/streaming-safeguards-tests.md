@@ -390,3 +390,18 @@ The [multiple-guard design](streaming-safeguards-multiple-guards.md) preserves c
 - Real HTTP must demonstrate early safe-prefix delivery, no later-candidate response before earlier settlement, selected CEL body, and long suppression/drain with an actual gateway policy. Browser persistence keeps guard order, duplicates and distinct rejection bodies while explaining possible verdict delay and no implicit Buffered fallback.
 
 These gates do not certify mixed guard mutation, remote services, native protocols, detector accuracy, process RSS or hard latency. Retain explicit scope and local-versus-CI evidence in the implementation plan.
+
+
+### Multiple pure built-in Mask guard gate (SG-24)
+
+The [pure-Mask contract](streaming-safeguards-mask-guards.md) extends the existing ordered pipeline across separate guard boundaries. It does not promote mixed actions or custom/remote masks.
+
+- Compare all 25 ordered detector pairs split across guards against the actual complete guard loop applied to Buffered collected content. Assert transformed content **and each guard's outcome/metric**, including default Mask, duplicate rules/guards, multi-rule guards and three-guard chains.
+- Exercise logical delta cuts separately from HTTP byte cuts, Unicode, interleaved choices, content/refusal isolation and barriers that must not become lexical boundaries. Gated actual HTTP cases must release sanitized long open Email/Card components before provider completion through each following detector.
+- On valid completion, publish all configured outcomes in order. On cancellation or parser/read failure, publish only Mask effects whose original events have successfully entered the prepared release queue. Never infer Allow for unfinished guards, or report a held mutation because unrelated output was prepared.
+- Make a later-discovered effect belong to an earlier original event: partial publication must use the minimum original-event witness. Capture logs during raw upstream and outer HTTP observer destruction, rather than only after all bodies have dropped.
+- Check raw combined guard/stage metadata admission even for empty streams, shared text and serialized-output failure, actual pending Card cancellation, one actual Phone row per poll, successful trailers and malformed terminal data.
+- Validate effective inherited guards and exact runtime capability equality, including changed guard boundaries with an identical flattened rule sequence. Native formats, mixed actions, custom rules and non-messages scopes remain negative controls. Preserve existing singleton behavior and explicit Buffered admission.
+- UI must preserve raw order, guard boundaries, duplicates and default/explicit Mask. Adding a second Mask guard must save; mixed-action controls remain rejected. UI APIs in browser fixtures are mocked, not deployment evidence.
+
+No new request-timeout test, real access-log sink test or RSS measurement is claimed by these gates. The observer-on-drop fixture covers the managed-body ownership seam, while additional-channel metadata accounting is source-reviewed alongside tested minimum-constructor bounds. Full shared-path regressions remain required.

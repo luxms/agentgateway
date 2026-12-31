@@ -1,7 +1,7 @@
 # Multiple response guards: ordered decisions and streamed output
 
 > [!IMPORTANT]
-> SG-23 implements and locally validates the first slice: multiple built-in Reject guards on streamed Chat Completions, with [evidence in the implementation plan](streaming-safeguards-implementation.md#sg-23-local-validation--2026-12-31). Separate Mask guards and mixed Mask/Reject/Audit sequences remain explicit subsequent work. This does not change the wider safeguards goal or silently select `streaming: Buffered`.
+> SG-23 implements and locally validates the first slice: multiple built-in Reject guards on streamed Chat Completions, with [evidence in the implementation plan](streaming-safeguards-implementation.md#sg-23-local-validation--2026-12-31). Separate pure Mask guards are specified in the [SG-24 contract](streaming-safeguards-mask-guards.md); mixed Mask/Reject/Audit sequences remain subsequent work. This does not change the wider safeguards goal or silently select `streaming: Buffered`.
 
 ## Existing behavior is the reference
 
@@ -108,4 +108,4 @@ This mixed slice must explicitly resolve per-guard field capabilities. Pure Reje
 7. **Runtime admission and UI:** effective-policy merge, full compiled-plan consistency, actual client format and persisted guard order agree. New capabilities ship only with their source/body/HTTP and relevant UI gates; full regressions and independent review remain required.
 
 > [!NOTE]
-> Completing the pure Reject slice does not complete multiple-guard composition. Mask/Audit/mixed precedence, reasoning mutation, custom and remote guards, tools, additional native protocols and integration with the separate reversible-token feature remain tracked work. Findings about transport correctness do not change detector accuracy or certify arbitrary regular expressions.
+> Completing the pure Reject slice does not complete multiple-guard composition. Separate pure Mask guards are covered by [SG-24](streaming-safeguards-mask-guards.md). Mixed Mask/Reject/Audit precedence, reasoning mutation, custom and remote guards, tools, additional native protocols and integration with the separate reversible-token feature remain tracked work. Findings about transport correctness do not change detector accuracy or certify arbitrary regular expressions.

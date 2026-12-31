@@ -1,7 +1,7 @@
 # Incremental built-in response inspection
 
 > [!IMPORTANT]
-> The incremental capabilities on `feat/streaming-safeguards` are **built-in Reject guards, or ordered Mask rules within one messages guard, on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Custom regex, Audit and other combinations of response guards still use the legacy window implementation where supported; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
+> The incremental capabilities on `feat/streaming-safeguards` are **messages guards containing only built-in Reject rules or only ordered built-in Mask rules, on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Custom regex, Audit and other combinations of response guards still use the legacy window implementation where supported; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
 
 ## Configuration and selection
 
@@ -127,7 +127,7 @@ All member source retention shares `B`; it is not multiplied by the number of ru
 
 ## Review and tests
 
-The release gate compares incremental results with the unchanged complete selected recognizer and the Buffered path. It includes every supported identifier delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Phone additionally has complete-candidate oracle, true-prefix/compaction, workspace accounting and actual one-row-per-poll tests through terminal and cancellation paths. Separate Mask/Audit/mixed-guard composition, reasoning masking and additional native protocols retain separate gates.
+The release gate compares incremental results with the unchanged complete selected recognizer and the Buffered path. It includes every supported identifier delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Phone additionally has complete-candidate oracle, true-prefix/compaction, workspace accounting and actual one-row-per-poll tests through terminal and cancellation paths. Mixed Mask/Reject/Audit composition, reasoning masking and additional native protocols retain separate gates. Separate pure Mask guards are covered by [SG-24](streaming-safeguards-mask-guards.md).
 
 
 ## Ordered Mask resources and limits
@@ -148,3 +148,8 @@ The gateway stops releasing content after that tentative finding and discards ou
 Only a settled winner or valid successful completion publishes ordered per-guard results. Errors or cancellation during precedence scanning do not fabricate a final rejection. Valid empty completion records Allow for each configured guard, matching complete evaluation; the existing singleton empty-stream behavior is unchanged. Raw duplicate guards count toward runtime metadata limits even when their scanners are shared. Guard conditions, discarded wire and required detector candidates remain subject to explicit component budgets.
 
 Separate Mask guards, mixed Mask/Reject/Audit chains, custom/remote guards and additional native protocols remain outside this new multiple-Reject capability. Complete/Buffered ordering tests for those combinations are reference evidence, not incremental admission.
+
+
+## Separate pure Mask guards (SG-24)
+
+Multiple messages guards containing only built-in Mask rules share the existing ordered pipeline, retaining raw rule order, duplicates and guard boundaries. The [guard outcome contract](streaming-safeguards-mask-guards.md) separates semantic hits from successfully prepared output: valid completion records every configured outcome; cancellation/error records only factual prepared Masks, before logging owners finalize. Mixed actions remain unsupported, and Buffered stays explicit. The current telemetry schema has no configured guard index or partial-result flag, so sparse entries do not identify omitted positions.

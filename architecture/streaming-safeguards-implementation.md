@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and one-guard ordered built-in Mask pipelines and pure Reject guard precedence implemented; broader protocol/helper integration remains open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and ordered built-in Mask pipelines across pure Mask guards and pure Reject guard precedence implemented; broader protocol/helper integration remains open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Pure built-in Reject guard sequences and ordered built-in content/refusal Mask rules in one messages guard implemented; separate Mask/mixed-action guards and reasoning mutation remain open |
+| S4 | Proven incremental built-ins and masks | Pure built-in Reject guard sequences and ordered built-in content/refusal Mask rules across pure Mask guards implemented; mixed-action guards and reasoning mutation remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -693,3 +693,49 @@ Rust 1.100.0 was explicitly selected; all 14 Rust/test source digests matched fi
 No new explicit request-deadline-expiry test, reasoning-channel identity matrix or measured cleanup-channel-count-per-poll test was added here; those rely on existing shared-path coverage and source review. Actual Phone rows, retained component high-water bounds, tentative cancellation and post-DONE trailers/errors are newly exercised. Do not turn those distinct evidence scopes into a claim about every protocol or failure combination.
 
 Next: multiple pure built-in Mask guards with one flattened, guard-tagged SG-22 pipeline and a central outcome ledger, followed by mixed Mask/Reject/Audit reachability. The design now retains factual partial Mask evidence on termination without inventing earlier Allows, using earliest original-event witnesses rather than first discovery order. None of that subsequent admission is enabled by SG-23. Remote/custom mutations, reasoning mutation, native protocols, separate email-token integration and detector accuracy remain open. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.
+
+
+## S4 increment — Separate pure built-in Mask guards (SG-24)
+
+Commits: [3db64bc2](https://github.com/luxms/agentgateway/commit/3db64bc2) (runtime/tests), [9fe42a7f](https://github.com/luxms/agentgateway/commit/9fe42a7f) (UI).
+
+Multiple messages-scope Regex guards using only built-in Mask rules now share the existing ordered pipeline on streamed client Chat Completions. Raw rule order, duplicates and guard boundaries are retained. Each stage inspects the preceding transformed text, without another transport wrapper, parser or detector implementation. Content/refusal only; nonempty reasoning and unsupported native Mask operations still fail explicitly. Mixed Mask/Reject/Audit policies remain outside this capability.
+
+The [Mask guard contract](streaming-safeguards-mask-guards.md) describes the small evidence seam: guard-tagged stages report semantic hits and successfully committed projections to one O(guards) ledger. Each guard retains its minimum original-event witness, not the first effect discovered. A consecutive release watermark advances only after successful wire preparation. Valid completion records every configured outcome in order; error/cancellation records only factual prepared Masks, omitting unknown outcomes. Explicit terminal cleanup and a pinned drop hook flush before upstream and outer logging owners finalize. Existing singleton publication timing is unchanged.
+
+Raw guard and per-channel stage metadata share a checked nominal budget, including empty responses. Existing shared text, fragment, edit, serialized-output and Phone workspace limits remain in force. These component limits are not process-RSS or hard per-poll latency guarantees. No public configuration field, default or implicit Buffered fallback is introduced. The [Buffered guide](streaming-safeguards-buffered.md#why-retain-buffered) explains why complete-response inspection remains an explicit option for generic regex rules.
+
+### SG-24 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| Focused `mask_guard` gate / new Rust coverage | **35 passed, 0 failed**: 14 body, 16 HTTP and five policy/admission/runtime/inheritance tests |
+| Final repository default-member tests/benches/examples | **5,178 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration harnesses | **3,184 / 541 passed** |
+| Repository formatting / diff whitespace | Passed |
+| All-target Clippy | Passed without warnings |
+| UI lint, typecheck, schema generation, Biome / unit tests | Passed / **53 tests** |
+| Selected streaming / Buffered browser cases | **28 + 3 passed**, 31 distinct cases |
+| UI production build | Passed |
+
+The new body suite compares all 25 ordered detector pairs split across guards with the actual complete guard evaluator over Buffered-collected content, including per-guard logs/metrics. Fixed expected outputs separately anchor order-sensitive cases. Duplicate/multi-rule/three-guard and default-Mask configurations, independent semantic/HTTP splits, Unicode, field barriers, interleaved choices, sparse partial outcomes, earliest-original-event witnesses, held/unprepared mutations, successful empty completion and raw metadata edges are exercised. Cancellation interrupts actual Card pending work and an actual Phone evaluator row; the latter preserves an earlier prepared Email mask. Inner-owner and outer managed-body observer destruction capture flushed logs. Six gated HTTP order cases and ten long Email/Card-to-each-detector cases prove progress before provider completion. Admission/runtime tests reject a changed guard boundary even when the flattened detector sequence is identical.
+
+The first compile found one older reservation fixture destructuring the previous three-field projection result; it now accepts the added event-evidence field. An unused test import was removed. The first full run found four older assertions that multiple pure Mask guards must reject. They now accept the new capability while preserving mixed Mask/Reject or Mask/Audit negatives, scope/protocol restrictions and explicit Buffered promotion. The test engineer independently reviewed these changes; the entire suite was rerun. No runtime behavior change was needed after the focused gate.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast mask_guard
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+# From ui/; run browser builds and production build sequentially:
+pnpm lint
+pnpm test:e2e --grep 'streaming guardrail|streaming response guard|global Enabled masks|response guard editor permits masks'
+CI=true pnpm test:e2e --grep 'buffered inspection'
+pnpm build
+```
+
+Rust 1.100.0 was selected explicitly. All 14 Rust/test source digests matched final full-suite and Clippy validation; both UI files matched their completed gates. UI gates used Node 26.13.0/pnpm 12.18.0 rather than repository pins 26.15.0/12.29.0; no toolchain/lockfile change was made. PostgreSQL/Keycloak dependencies were not enabled, and tests can skip internally beyond the seven ignored cases. The manual Phone timing probe remains ignored. Default Cargo members exclude `xtask` and fuzz packages. Browser configuration APIs were mocked. These are local checks, not remote CI or deployment evidence.
+
+No new explicit deadline-expiry, real access-log sink, additional-channel metadata-edge or RSS test is claimed. The actual body-observer Drop fixture covers the production ownership seam; allocation observer coverage is inherited from the shared pipeline tests. The existing telemetry schema lacks a configured guard index and partial-result flag, so sparse Regex entries cannot reconstruct omitted guard positions. The architect approved the scoped source and lifecycle contract; the test engineer approved the retained negative controls.
+
+Next: mixed Mask/Reject/Audit reachability and outcome precedence. Remote/custom mutation, reasoning masks, tools/snapshots/native protocols, separate reversible-token integration and detector accuracy remain open. S2–S6 remain open. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.
