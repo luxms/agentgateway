@@ -14,10 +14,13 @@ use tokio_util::codec::Decoder;
 use super::buffered_sse::{Event, Replay, collect_wire, replay};
 use super::responses_events::{Key, Kind, ResponsesEventState};
 use super::streaming_replay::bounded_json;
+use super::tool_arguments::{DecodeBudget, DecodedArguments};
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
 }
+
+type DecodedTools = BTreeMap<Key, DecodedArguments>;
 
 pub(crate) struct BufferedResponses {
 	pub response: responses::Response,
@@ -26,6 +29,7 @@ pub(crate) struct BufferedResponses {
 	events: Vec<Event>,
 	protocol: ResponsesEventState,
 	visitor_keys: Vec<Key>,
+	tools: Option<DecodedTools>,
 	limit: usize,
 	trailers: Option<::http::HeaderMap>,
 }
@@ -37,11 +41,36 @@ pub(crate) async fn collect<B>(
 where
 	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
 {
+	collect_inner(body, limit, false).await
+}
+
+pub(crate) async fn collect_with_tools<B>(
+	body: &mut B,
+	limit: usize,
+) -> Result<BufferedResponses, crate::http::Error>
+where
+	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
+{
+	collect_inner(body, limit, true).await
+}
+
+async fn collect_inner<B>(
+	body: &mut B,
+	limit: usize,
+	inspect_tools: bool,
+) -> Result<BufferedResponses, crate::http::Error>
+where
+	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
+{
 	let (wire, trailers) = collect_wire(body, limit).await?;
 	let mut decoder = SseDecoder::new(limit).with_event_type();
 	let mut input = BytesMut::from(wire.as_ref());
 	let mut events = Vec::new();
-	let mut protocol = ResponsesEventState::new(limit);
+	let mut protocol = if inspect_tools {
+		ResponsesEventState::new_with_tools(limit)
+	} else {
+		ResponsesEventState::new(limit)
+	};
 	let mut canonical = None;
 	loop {
 		let start = wire.len() - input.len();
@@ -139,7 +168,31 @@ where
 			_ => return Err(error("unsupported buffered Responses canonical item")),
 		}
 	}
+	let tools = if inspect_tools {
+		let plain_bytes = protocol
+			.channels
+			.iter()
+			.filter(|(key, _)| key.kind != Kind::Arguments)
+			.try_fold(0usize, |total, (_, field)| {
+				total.checked_add(field.text.len())
+			})
+			.ok_or_else(|| error("buffered Responses decoded text budget exceeded"))?;
+		let mut budget = DecodeBudget::with_text(plain_bytes);
+		let mut tools = BTreeMap::new();
+		for (key, field) in &protocol.channels {
+			if key.kind == Kind::Arguments {
+				tools.insert(
+					*key,
+					DecodedArguments::parse(field.text.clone(), limit, &mut budget)?,
+				);
+			}
+		}
+		Some(tools)
+	} else {
+		None
+	};
 	Ok(BufferedResponses {
+		tools,
 		response,
 		original,
 		wire,
@@ -158,13 +211,18 @@ impl BufferedResponses {
 			original: &self.original,
 			protocol: &self.protocol,
 			visitor_keys: &self.visitor_keys,
+			tools: self.tools.as_mut(),
 			limit: self.limit,
 		}
 	}
 	pub(crate) fn replay(mut self) -> Result<Replay, crate::http::Error> {
-		let updated: Value = serde_json::from_slice(&bounded_json(&self.response, self.limit)?)
-			.map_err(|_| error("invalid buffered Responses mutation"))?;
-		let changes = changed_fields(&self.original, &updated, &self.protocol)?;
+		let (_, changes) = prepare_mutation(
+			&self.response,
+			&self.original,
+			&self.protocol,
+			self.tools.as_ref(),
+			self.limit,
+		)?;
 		// Every snapshot stores its own replacement. Reserve their aggregate before
 		// cloning any expanded value; the final writer separately bounds escaped wire.
 		let mut replacement_bytes = 0usize;
@@ -221,6 +279,7 @@ fn changed_fields(
 	original: &Value,
 	updated: &Value,
 	protocol: &ResponsesEventState,
+	inspect_tools: bool,
 ) -> Result<BTreeMap<Key, String>, crate::http::Error> {
 	let mut restored = updated.clone();
 	let mut changed = BTreeMap::new();
@@ -230,7 +289,9 @@ fn changed_fields(
 		if before == after {
 			continue;
 		}
-		if !key.kind.protected() {
+		if !key.kind.protected()
+			&& !(inspect_tools && matches!(key.kind, Kind::Arguments | Kind::ToolInput))
+		{
 			return Err(error("buffered Responses cannot mutate excluded tool text"));
 		}
 		if field.immutable {
@@ -253,11 +314,84 @@ fn changed_fields(
 	Ok(changed)
 }
 
+fn prepare_mutation(
+	response: &responses::Response,
+	original: &Value,
+	protocol: &ResponsesEventState,
+	tools: Option<&DecodedTools>,
+	limit: usize,
+) -> Result<(Vec<u8>, BTreeMap<Key, String>), crate::http::Error> {
+	// Typed function arguments remain original while decoded leaves mutate. A
+	// message can grow after a tool shrinks, so stage at original + final size.
+	let staging = if tools.is_some() {
+		limit
+			.checked_mul(2)
+			.ok_or_else(|| error("buffered Responses staging budget overflow"))?
+	} else {
+		limit
+	};
+	let bytes = bounded_json(response, staging)?;
+	let mut updated: Value =
+		serde_json::from_slice(&bytes).map_err(|_| error("invalid buffered Responses mutation"))?;
+	if let Some(tools) = tools {
+		let mut decoded = 0usize;
+		let mut encoded = 0usize;
+		for (key, field) in &protocol.channels {
+			if let Some(arguments) = tools.get(key) {
+				if key.value(&updated).as_str() != Some(arguments.source()) {
+					return Err(error(
+						"buffered Responses opaque arguments changed outside decoded view",
+					));
+				}
+				if field.immutable && arguments.changed() {
+					return Err(error(
+						"buffered Responses cannot mutate signed tool arguments",
+					));
+				}
+				decoded = arguments
+					.current_decoded_bytes()
+					.and_then(|n| decoded.checked_add(n))
+					.filter(|n| *n <= limit)
+					.ok_or_else(|| error("buffered Responses decoded text budget exceeded"))?;
+				if let Some(text) = arguments.rewrite(limit.saturating_sub(encoded))? {
+					encoded = encoded
+						.checked_add(text.len())
+						.filter(|n| *n <= limit)
+						.ok_or_else(|| error("buffered Responses tool argument budget exceeded"))?;
+					key.set(&mut updated, text);
+				} else {
+					encoded = encoded
+						.checked_add(arguments.source_bytes())
+						.filter(|n| *n <= limit)
+						.ok_or_else(|| error("buffered Responses tool argument budget exceeded"))?;
+				}
+			} else {
+				let text = key
+					.value(&updated)
+					.as_str()
+					.ok_or_else(|| error("invalid buffered Responses text mapping"))?;
+				decoded = decoded
+					.checked_add(text.len())
+					.filter(|n| *n <= limit)
+					.ok_or_else(|| error("buffered Responses decoded text budget exceeded"))?;
+			}
+		}
+	}
+	let bytes = if tools.is_some() {
+		bounded_json(&updated, limit)?
+	} else {
+		bytes
+	};
+	let changes = changed_fields(original, &updated, protocol, tools.is_some())?;
+	Ok((bytes, changes))
+}
+
 pub(crate) struct BufferedResponsesGuardResponse<'a> {
 	response: &'a mut responses::Response,
 	original: &'a Value,
 	protocol: &'a ResponsesEventState,
 	visitor_keys: &'a [Key],
+	tools: Option<&'a mut DecodedTools>,
 	limit: usize,
 }
 impl ResponseType for BufferedResponsesGuardResponse<'_> {
@@ -279,9 +413,7 @@ impl ResponseType for BufferedResponsesGuardResponse<'_> {
 		let mut replacements = Vec::new();
 		let mut choice_index = 0;
 		let mut total = Some(0usize);
-		self
-			.response
-			.visit_text_mut(&mut |_, text| total = total.and_then(|n| n.checked_add(text.len())));
+		self.visit_text_mut(&mut |_, text| total = total.and_then(|n| n.checked_add(text.len())));
 		for (output, item) in self.response.output.iter().enumerate() {
 			let OutputItem::Message(message) = item else {
 				continue;
@@ -343,18 +475,32 @@ impl ResponseType for BufferedResponsesGuardResponse<'_> {
 		Ok(())
 	}
 	fn serialize(&self) -> serde_json::Result<Vec<u8>> {
-		let bytes = bounded_json(self.response, self.limit).map_err(serde::ser::Error::custom)?;
-		let updated = serde_json::from_slice(&bytes)?;
-		changed_fields(self.original, &updated, self.protocol).map_err(serde::ser::Error::custom)?;
-		Ok(bytes)
+		prepare_mutation(
+			self.response,
+			self.original,
+			self.protocol,
+			self.tools.as_deref(),
+			self.limit,
+		)
+		.map(|(bytes, _)| bytes)
+		.map_err(serde::ser::Error::custom)
 	}
 	fn visit_text_mut(&mut self, visitor: &mut dyn FnMut(ResponseText, &mut String)) {
 		let mut index = 0;
 		self.response.visit_text_mut(&mut |mut kind, text| {
-			if let Some(key) = self.visitor_keys.get(index) {
-				kind.signed |= self.protocol.channels[key].immutable;
-			}
+			let key = self.visitor_keys.get(index);
 			index += 1;
+			if let Some(key) = key {
+				kind.signed |= self.protocol.channels[key].immutable;
+				if let Some(arguments) = self
+					.tools
+					.as_deref_mut()
+					.and_then(|tools| tools.get_mut(key))
+				{
+					arguments.visit(&mut |leaf| visitor(kind, leaf));
+					return;
+				}
+			}
 			visitor(kind, text);
 		});
 	}

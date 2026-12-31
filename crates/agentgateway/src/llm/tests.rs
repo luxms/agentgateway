@@ -5898,6 +5898,7 @@ mod mixed_guard_plan_tests;
 mod buffered_remote_tests;
 
 mod buffered_responses_tests;
+mod buffered_responses_tools_tests;
 
 mod buffered_messages_tests;
 

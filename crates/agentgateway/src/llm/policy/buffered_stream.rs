@@ -24,9 +24,9 @@ pub(crate) async fn collect<B>(
 where
 	B: http_body::Body<Data = Bytes, Error = crate::http::Error> + Unpin,
 {
-	if inspect_tools && format != InputFormat::Completions {
+	if inspect_tools && !matches!(format, InputFormat::Completions | InputFormat::Responses) {
 		return Err(crate::http::Error::new(std::io::Error::other(
-			"Buffered toolInput inspection requires Chat Completions",
+			"Buffered toolInput inspection requires Chat Completions or Responses",
 		)));
 	}
 	match format {
@@ -35,9 +35,11 @@ where
 		} else {
 			buffered_chat::collect(body, limit).await?
 		}))),
-		InputFormat::Responses => Ok(BufferedStream::Responses(Box::new(
-			buffered_responses::collect(body, limit).await?,
-		))),
+		InputFormat::Responses => Ok(BufferedStream::Responses(Box::new(if inspect_tools {
+			buffered_responses::collect_with_tools(body, limit).await?
+		} else {
+			buffered_responses::collect(body, limit).await?
+		}))),
 		InputFormat::Messages => Ok(BufferedStream::Messages(Box::new(
 			buffered_messages::collect(body, limit).await?,
 		))),

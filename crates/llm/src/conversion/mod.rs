@@ -13,6 +13,10 @@ pub mod responses;
 pub mod systemone;
 pub mod vertex;
 
+// Native tool safeguards must recognize the same opaque carrier as the writer.
+pub use ir::ToolCallSignatureCarrier;
+pub use ir::responses::ReasoningCarrier;
+
 /// Bound the id or model name repeated on every translated chunk.
 pub(crate) fn stream_label(value: String) -> String {
 	const MAX_LEN: usize = 1024;

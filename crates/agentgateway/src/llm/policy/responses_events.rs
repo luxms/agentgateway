@@ -1,9 +1,45 @@
 //! Concrete native Responses identities and text-copy destinations.
 //! Snapshots extend an observed prefix; they never append that prefix a second time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::Value;
+
+/// Inspect metadata only; arguments/input/delta are opaque payloads here.
+fn tool_metadata_signatures(
+	object: &serde_json::Map<String, Value>,
+	handled: &[&str],
+	direct: bool,
+) -> Result<bool, crate::http::Error> {
+	let mut signed = false;
+	for (key, value) in object {
+		if handled.contains(&key.as_str()) {
+			continue;
+		}
+		if super::chat_events::SIGNATURES.contains(&key.as_str())
+			&& super::chat_events::nonempty_signature(value)
+		{
+			if !direct {
+				return Err(error("unsupported Responses tool signature placement"));
+			}
+			signed = true;
+		} else if nested_tool_signature(value) {
+			return Err(error("unsupported Responses tool signature placement"));
+		}
+	}
+	Ok(signed)
+}
+fn nested_tool_signature(value: &Value) -> bool {
+	match value {
+		Value::Object(object) => object.iter().any(|(key, value)| {
+			(super::chat_events::SIGNATURES.contains(&key.as_str())
+				&& super::chat_events::nonempty_signature(value))
+				|| nested_tool_signature(value)
+		}),
+		Value::Array(values) => values.iter().any(nested_tool_signature),
+		_ => false,
+	}
+}
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -146,6 +182,44 @@ enum SnapshotKind {
 	Incomplete,
 }
 
+#[derive(PartialEq, Eq)]
+struct Carrier {
+	call_id: String,
+	signature: String,
+}
+
+fn decode_tool_carrier(encoded: &str) -> Result<Carrier, crate::http::Error> {
+	let carrier = agent_llm::conversion::ToolCallSignatureCarrier::decode(encoded)
+		.filter(|carrier| !carrier.call_id.is_empty())
+		.ok_or_else(|| error("malformed Responses tool signature carrier"))?;
+	Ok(Carrier {
+		call_id: carrier.call_id,
+		signature: carrier.signature,
+	})
+}
+fn replay_carriers(pieces: &[ReasoningReplay]) -> impl Iterator<Item = &Carrier> {
+	pieces.iter().filter_map(|piece| match piece {
+		ReasoningReplay::Carrier(carrier) => Some(carrier),
+		ReasoningReplay::Barrier => None,
+	})
+}
+
+fn carrier_bytes(pieces: &[ReasoningReplay]) -> Result<usize, crate::http::Error> {
+	pieces.iter().try_fold(0usize, |bytes, piece| match piece {
+		ReasoningReplay::Carrier(carrier) => bytes
+			.checked_add(carrier.call_id.len())
+			.and_then(|n| n.checked_add(carrier.signature.len()))
+			.ok_or_else(|| error("Responses tool carrier metadata exceeds budget")),
+		ReasoningReplay::Barrier => Ok(bytes),
+	})
+}
+
+#[derive(PartialEq, Eq)]
+enum ReasoningReplay {
+	Carrier(Carrier),
+	Barrier,
+}
+
 struct Item {
 	kind: String,
 	id: Option<String>,
@@ -156,6 +230,7 @@ struct Item {
 	done_seen: bool,
 	final_status: Option<&'static str>,
 	immutable: bool,
+	replay: Vec<ReasoningReplay>,
 }
 pub(super) struct ResponsesEventState {
 	pub channels: BTreeMap<Key, Channel>,
@@ -174,6 +249,8 @@ pub(super) struct ResponsesEventState {
 	limit: usize,
 	max_entries: usize,
 	max_copies: usize,
+	inspect_tools: bool,
+	replay_entries: usize,
 }
 impl ResponsesEventState {
 	pub(super) fn new(limit: usize) -> Self {
@@ -194,6 +271,14 @@ impl ResponsesEventState {
 			limit,
 			max_entries: (limit / 64).max(1),
 			max_copies: (limit / 16).max(1),
+			inspect_tools: false,
+			replay_entries: 0,
+		}
+	}
+	pub(super) fn new_with_tools(limit: usize) -> Self {
+		Self {
+			inspect_tools: true,
+			..Self::new(limit)
 		}
 	}
 	pub(super) fn take_copies(&mut self) -> Vec<Copy> {
@@ -277,6 +362,7 @@ impl ResponsesEventState {
 					done_seen: false,
 					final_status: None,
 					immutable: false,
+					replay: Vec::new(),
 				},
 			);
 		}
@@ -336,6 +422,190 @@ impl ResponsesEventState {
 			} else if snapshot && established.is_some() {
 				return Err(error("buffered Responses snapshot omits tool identity"));
 			}
+		}
+		Ok(())
+	}
+
+	fn mark_immutable(&mut self, output: usize) {
+		self.items.get_mut(&output).expect("bound item").immutable = true;
+		for (key, channel) in self.channels.range_mut(item_fields(output)) {
+			if !channel.immutable {
+				channel.immutable = true;
+				self.newly_immutable.push(*key);
+			}
+		}
+	}
+	fn tool_signatures(&mut self, output: usize, value: &Value) -> Result<(), crate::http::Error> {
+		let object = value
+			.as_object()
+			.ok_or_else(|| error("invalid Responses tool metadata"))?;
+		let mut signed = tool_metadata_signatures(
+			object,
+			&["arguments", "input", "delta", "extra_content"],
+			true,
+		)?;
+		if let Some(extra) = object.get("extra_content").filter(|v| !v.is_null()) {
+			let extra = extra
+				.as_object()
+				.ok_or_else(|| error("invalid Responses tool signature metadata"))?;
+			tool_metadata_signatures(extra, &["google"], false)?;
+			if let Some(google) = extra.get("google").filter(|v| !v.is_null()) {
+				signed |= tool_metadata_signatures(
+					google
+						.as_object()
+						.ok_or_else(|| error("invalid Responses tool signature metadata"))?,
+					&[],
+					true,
+				)?;
+			}
+		}
+		let item = &self.items[&output];
+		signed |= [&item.id, &item.call_id]
+			.into_iter()
+			.flatten()
+			.any(|id| agent_llm::conversion::generate_content::has_tool_call_signature(id));
+		if signed {
+			self.mark_immutable(output);
+		}
+		Ok(())
+	}
+
+	fn bind_carrier(&mut self, output: usize, value: &Value) -> Result<(), crate::http::Error> {
+		use agent_llm::conversion::{ReasoningCarrier, ToolCallSignatureCarrier};
+		let encrypted = value.get("encrypted_content").and_then(Value::as_str);
+		if encrypted.is_some_and(|text| text.len() > self.limit) {
+			return Err(error("Responses tool carrier metadata exceeds budget"));
+		}
+		let mut replay = Vec::new();
+		if let Some(encoded) = encrypted.filter(|s| ToolCallSignatureCarrier::is_encoded(s)) {
+			replay.push(ReasoningReplay::Carrier(decode_tool_carrier(encoded)?));
+		} else if let Some(blocks) = encrypted.and_then(ReasoningCarrier::decode) {
+			if blocks.len() > self.max_copies {
+				return Err(error("Responses replay descriptor budget exceeded"));
+			}
+			for block in blocks {
+				replay.push(match block {
+					ReasoningCarrier::Thinking { signature, .. }
+						if ToolCallSignatureCarrier::is_encoded(&signature) =>
+					{
+						ReasoningReplay::Carrier(decode_tool_carrier(&signature)?)
+					},
+					_ => ReasoningReplay::Barrier,
+				});
+			}
+		} else {
+			// read_reasoning_item ignores summary and emits one item per content part,
+			// including an empty-text part. Empty decoded blocks likewise emit no item.
+			let count = value
+				.get("content")
+				.and_then(Value::as_array)
+				.map_or(0, Vec::len);
+			if count > self.max_copies {
+				return Err(error("Responses replay descriptor budget exceeded"));
+			}
+			replay.resize_with(count, || ReasoningReplay::Barrier);
+		}
+		let old = &self.items[&output].replay;
+		if old
+			.iter()
+			.any(|piece| matches!(piece, ReasoningReplay::Carrier(_)))
+			&& !replay_carriers(old).eq(replay_carriers(&replay))
+		{
+			return Err(error(
+				"Responses tool signature carrier changed or disappeared",
+			));
+		}
+		let entries = self
+			.replay_entries
+			.checked_sub(old.len())
+			.and_then(|n| n.checked_add(replay.len()))
+			.filter(|n| *n <= self.max_copies)
+			.ok_or_else(|| error("Responses replay descriptor budget exceeded"))?;
+		let old_bytes = carrier_bytes(old)?;
+		let new_bytes = carrier_bytes(&replay)?;
+		let metadata = self
+			.metadata_bytes
+			.checked_sub(old_bytes)
+			.and_then(|n| n.checked_add(new_bytes))
+			.filter(|n| *n <= self.limit)
+			.ok_or_else(|| error("Responses tool carrier metadata exceeds budget"))?;
+		self.items.get_mut(&output).expect("bound item").replay = replay;
+		self.metadata_bytes = metadata;
+		self.replay_entries = entries;
+		Ok(())
+	}
+	fn attach_tool_carriers(&mut self) -> Result<(), crate::http::Error> {
+		enum Replay<'a> {
+			Call(usize, &'a str),
+			Carrier(&'a Carrier),
+			Barrier,
+		}
+		// Flatten exactly the replay-visible ordering of read_reasoning_item. A
+		// single raw reasoning item may emit zero, one, or several carrier/barriers.
+		let mut replay = Vec::new();
+		for (output, item) in &self.items {
+			match item.kind.as_str() {
+				"function_call" | "custom_tool_call" => {
+					let call_id = item
+						.call_id
+						.as_deref()
+						.filter(|id| !id.is_empty())
+						.ok_or_else(|| error("incomplete Responses tool identity"))?;
+					if item.name.as_deref().is_none_or(str::is_empty) {
+						return Err(error("incomplete Responses tool identity"));
+					}
+					replay.push(Replay::Call(*output, call_id));
+				},
+				"reasoning" => {
+					for piece in &item.replay {
+						replay.push(match piece {
+							ReasoningReplay::Carrier(carrier) => Replay::Carrier(carrier),
+							ReasoningReplay::Barrier => Replay::Barrier,
+						});
+					}
+				},
+				_ => replay.push(Replay::Barrier),
+			}
+		}
+		// Match conversion::ir::attach_turn_signatures: next unsigned replay call
+		// first, then FIFO remaining calls. Only prior carrier assignments consume
+		// targets: direct metadata signedness does not change the replay parser's
+		// initially unsigned call list. Raw output slots remain target identity.
+		let mut assigned = BTreeSet::new();
+		let mut detached = Vec::new();
+		let mut pieces = replay.iter().peekable();
+		while let Some(piece) = pieces.next() {
+			let Replay::Carrier(carrier) = piece else {
+				continue;
+			};
+			if let Some(Replay::Call(output, call_id)) = pieces.peek().copied()
+				&& *call_id == carrier.call_id
+				&& !assigned.contains(output)
+			{
+				assigned.insert(*output);
+			} else {
+				detached.push(*carrier);
+			}
+		}
+		let mut targets: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+		for piece in &replay {
+			if let Replay::Call(output, call_id) = piece
+				&& !assigned.contains(output)
+			{
+				targets.entry(call_id).or_default().push_back(*output);
+			}
+		}
+		for carrier in detached {
+			let output = targets
+				.get_mut(carrier.call_id.as_str())
+				.and_then(VecDeque::pop_front)
+				.ok_or_else(|| error("unresolved Responses tool signature carrier"))?;
+			assigned.insert(output);
+		}
+		drop(targets);
+		drop(replay);
+		for output in assigned {
+			self.mark_immutable(output);
 		}
 		Ok(())
 	}
@@ -502,6 +772,13 @@ impl ResponsesEventState {
 		}
 		if matches!(kind, "function_call" | "custom_tool_call") {
 			self.bind_tool_metadata(output, value, true)?;
+		}
+		if self.inspect_tools {
+			if matches!(kind, "function_call" | "custom_tool_call") {
+				self.tool_signatures(output, value)?;
+			} else if kind == "reasoning" {
+				self.bind_carrier(output, value)?;
+			}
 		}
 		if kind == "message" && value.get("role").and_then(Value::as_str) != Some("assistant") {
 			return Err(error("unsupported buffered Responses message role"));
@@ -716,6 +993,9 @@ impl ResponsesEventState {
 					if self.items.keys().any(|index| *index >= output.len()) {
 						return Err(error("buffered Responses terminal omits observed item"));
 					}
+					if self.inspect_tools {
+						self.attach_tool_carriers()?;
+					}
 					self.terminal = true;
 					return Ok(Some(response.clone()));
 				}
@@ -883,6 +1163,9 @@ impl ResponsesEventState {
 				self.bind_item(output, item_kind, Some(id))?;
 				if !kind.protected() {
 					self.bind_tool_metadata(output, value, false)?;
+					if self.inspect_tools {
+						self.tool_signatures(output, value)?;
+					}
 				}
 				if self.items[&output].closed {
 					return Err(error("buffered Responses text follows finalized item"));
@@ -942,3 +1225,6 @@ fn item_fields(output: usize) -> std::ops::RangeInclusive<Key> {
 		kind: Kind::ToolInput,
 	}
 }
+
+#[cfg(test)]
+mod tool_tests;

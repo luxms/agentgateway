@@ -117,6 +117,7 @@ mod streaming_phone;
 mod streaming_projection;
 mod streaming_replay;
 mod streaming_responses;
+mod tool_arguments;
 pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
 #[cfg(test)]

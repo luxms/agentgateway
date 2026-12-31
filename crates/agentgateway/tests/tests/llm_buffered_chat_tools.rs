@@ -342,7 +342,6 @@ async fn buffered_chat_tools_http_disabled_keeps_original_opaque_stream() {
 }
 
 #[rstest::rstest]
-#[case::responses("responses")]
 #[case::messages("messages")]
 #[case::generate_content("generateContent")]
 #[tokio::test]
@@ -391,6 +390,9 @@ async fn buffered_chat_tools_http_native_formats_reject_tool_scope_before_provid
 		.unwrap();
 	assert_eq!(response.status(), 400);
 	let bytes = read_body_raw(response.into_body()).await;
-	assert!(String::from_utf8_lossy(&bytes).contains("function arguments only"));
+	assert!(
+		String::from_utf8_lossy(&bytes)
+			.contains("Chat Completions and Responses function/custom tool input only")
+	);
 	assert!(mock.received_requests().await.unwrap().is_empty());
 }

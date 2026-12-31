@@ -748,15 +748,17 @@ fn streaming_response_guard_plan(
 			guard.validate().map_err(|reason| {
 				ProxyError::AIRequest(llm::AIError::UnsupportedConversion(strng::new(reason)))
 			})?;
-			if input_format != InputFormat::Completions
-				&& guard
-					.response
-					.iter()
-					.any(|guard| guard.scope.contains(&agent_llm::ContentScope::ToolInput))
+			if !matches!(
+				input_format,
+				InputFormat::Completions | InputFormat::Responses
+			) && guard
+				.response
+				.iter()
+				.any(|guard| guard.scope.contains(&agent_llm::ContentScope::ToolInput))
 			{
 				return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 					strng::literal!(
-						"Buffered toolInput guards currently support Chat Completions function arguments only"
+						"Buffered toolInput guards currently support Chat Completions and Responses function/custom tool input only"
 					),
 				)));
 			}
@@ -5324,10 +5326,18 @@ mod tests {
 					llm::InputFormat::Realtime,
 					llm::InputFormat::Detect(None),
 				] {
-					assert!(
-						super::streaming_response_guard_plan(Some(&guard), format, true, Some(&deadline))
-							.is_err()
-					);
+					let plan =
+						super::streaming_response_guard_plan(Some(&guard), format, true, Some(&deadline));
+					if format == llm::InputFormat::Responses {
+						assert_eq!(
+							plan.unwrap(),
+							Plan::Buffered {
+								deadline: deadline.0.into()
+							}
+						);
+					} else {
+						assert!(plan.is_err());
+					}
 					if format != llm::InputFormat::Realtime {
 						assert_eq!(
 							super::streaming_response_guard_plan(Some(&guard), format, false, None).unwrap(),

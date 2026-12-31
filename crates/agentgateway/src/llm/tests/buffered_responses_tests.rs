@@ -122,9 +122,9 @@ pub(super) fn actions(log: &GuardrailLog) -> Vec<GuardrailAction> {
 		.map(|e| e.action)
 		.collect()
 }
-struct Owner {
-	log: GuardrailLog,
-	seen: Arc<Mutex<Vec<Vec<GuardrailAction>>>>,
+pub(super) struct Owner {
+	pub(super) log: GuardrailLog,
+	pub(super) seen: Arc<Mutex<Vec<Vec<GuardrailAction>>>>,
 }
 impl Drop for Owner {
 	fn drop(&mut self) {
