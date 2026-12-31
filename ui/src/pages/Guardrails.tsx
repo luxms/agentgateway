@@ -302,7 +302,7 @@ export function GuardrailsPage() {
 										>
 											<p>
 												{policy.streaming === 'Buffered'
-													? 'Guarded Chat Completions and Responses replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
+													? 'Guarded Chat Completions, Responses and Messages replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
 														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions and Responses. Chat Mask covers content/refusal; Responses also checks supported reasoning and repeated copies. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
@@ -539,11 +539,11 @@ function StreamingGuardDrawer(props: {
 				{mode === 'Buffered' ? (
 					<StatusBanner state="info" title="Buffered inspection requirements">
 						<p>
-							Guarded Chat Completions and Responses replies wait for the entire response and guard
-							verdict before sending headers or content. Configure an explicit finite route request
-							timeout. Original replies, assembled content and sanitized output must fit the
-							response buffer budgets. Exceeding a limit fails the request; it does not switch
-							modes.
+							Guarded Chat Completions, Responses and Messages replies wait for the entire response
+							and guard verdict before sending headers or content. Configure an explicit finite
+							route request timeout. Original replies, assembled content and sanitized output must
+							fit the response buffer budgets. Exceeding a limit fails the request; it does not
+							switch modes.
 						</p>
 						<p>
 							Supports local rules and Bedrock guards over message text, refusal and supported
@@ -563,10 +563,16 @@ function StreamingGuardDrawer(props: {
 							consistently.
 						</p>
 						<p>
-							Protected streaming Anthropic, Gemini and Realtime operations are rejected before
-							provider dispatch. This includes Realtime with request-only guards. Unrelated APIs,
-							ordinary HTTP request guards and nonstreaming response guards retain their existing
-							behavior. Ordinary HTTP replies without response guards do not need buffering.
+							Messages inspection covers text and visible thinking in independent content blocks.
+							Signed thinking and annotated text cannot be masked. Tool input and redacted thinking
+							are preserved but not inspected by message guards. Hosted-tool, fallback and resumed
+							block streams are unsupported. Webhooks may replace only existing mutable text blocks.
+						</p>
+						<p>
+							Protected streaming native Gemini and Realtime operations are rejected before provider
+							dispatch. This includes Realtime with request-only guards. Unrelated APIs, ordinary
+							HTTP request guards and nonstreaming response guards retain their existing behavior.
+							Ordinary HTTP replies without response guards do not need buffering.
 						</p>
 					</StatusBanner>
 				) : (
