@@ -2691,6 +2691,13 @@ for (const builtin of ['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber']) {
 				page.getByText(/Safe sanitized text can arrive before completion/)
 			).toBeVisible();
 			await expect(page.getByText(/Responses retains bounded text history/)).toBeVisible();
+			await expect(
+				page.getByText(/Messages inspection covers text and visible thinking/)
+			).toBeVisible();
+			await expect(page.getByText(/Signed or cited text cannot be changed/)).toBeVisible();
+			await expect(
+				page.getByText(/ordinary released text does not accumulate as complete history/)
+			).toBeVisible();
 			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
 			await expect.poll(() => gateway.postedConfigs.length).toBe(1);
 			expect((gateway.postedConfigs[0].llm as Record<string, unknown>).policies).toEqual({
