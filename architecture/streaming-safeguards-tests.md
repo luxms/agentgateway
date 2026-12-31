@@ -323,3 +323,14 @@ The [phone contract](streaming-safeguards-phone.md) uses one persistent raw rege
 - Admit only a singleton messages-scope phone rule for streamed Chat Completions. Test inherited policies, default Mask, explicit actions and client protocol preflight. UI tests must admit this singleton while retaining mixed-rule and Buffered-promotion negative assertions.
 
 This gate does not certify phone accuracy, mixed-rule ordering, reasoning mutation, other native protocols or reversible token restoration. Buffered remains an explicit operator choice.
+
+
+### Built-in Reject-set composition gate
+
+The [composition contract](streaming-safeguards-reject-sets.md) applies to multiple built-in rules inside one messages Reject guard. Compare every nonempty subset of the five detectors with the complete original guard/Buffered oracle. Rule reordering and duplicates must preserve the same custom rejection and one guard outcome; duplicates must not multiply phone rows or source allowances.
+
+Exercise representative logical delta cuts separately from every two-way HTTP byte cut, plus bytewise transport, multiple fields/choices, safe-prefix delivery and unresolved-email holdback beyond other detectors' horizons. Prefix privacy uses the earliest complete-recognizer match across the selected set. Preserve exact harmless wire and all singleton Mask regression assertions.
+
+Budget tests must include transient finite context/tail copies, not merely final retained bytes. Test synchronized bulk versus small-delta processing; at `B=2048`, two channels of `x560!` succeed while a third exhausts the shared budget. At `B=512`, Email+SSN with choice 0 containing ten emoji and choice 1 holding 458 unresolved ASCII bytes reaches the scalar-fallback boundary: finishing choice 0 first cannot allocate its 16-byte context from the remaining 13-byte allowance, while closing the email-holding choice first frees sufficient space. Both cases must avoid original replay or fabricated verdicts on error.
+
+Count actual phone evaluator rows per body poll through finish/DONE across fields, and test cancellation and malformed events. Admission/inheritance tests distinguish one guard with several rules from multiple guards; the latter remain outside this verified composition. UI and HTTP fixtures must install the complete intended policy once, rather than relying on a second policy attachment to replace the first.

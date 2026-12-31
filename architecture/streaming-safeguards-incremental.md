@@ -1,11 +1,11 @@
 # Incremental built-in response inspection
 
 > [!IMPORTANT]
-> The incremental capabilities on `feat/streaming-safeguards` are **one built-in SSN, Canadian SIN, credit-card, email or phone rule using Reject or Mask on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Other valid Enabled Reject/Audit combinations still use the legacy window implementation; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
+> The incremental capabilities on `feat/streaming-safeguards` are **built-in Reject rules in one messages guard, or one built-in Mask rule, on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Custom regex, Audit and multiple response guards still use the legacy window implementation where supported; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
 
 ## Configuration and selection
 
-Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with exactly one effective response guard containing exactly one YAML `builtin: ssn`, `builtin: caSin`, `builtin: creditCard` or `builtin: email` rule and YAML setting `action: reject` or `action: mask`:
+Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with exactly one effective response guard. YAML `action: reject` supports any nonempty combination of YAML `builtin: ssn`, `builtin: caSin`, `builtin: creditCard`, `builtin: email` and `builtin: phoneNumber` rules. YAML `action: mask` still requires exactly one raw built-in rule:
 
 ```yaml
 llm:
@@ -18,21 +18,25 @@ llm:
           action: reject
           rules:
           - builtin: ssn
+          - builtin: caSin
+          - builtin: creditCard
+          - builtin: email
+          - builtin: phoneNumber
   models:
   - name: example
     provider: openAI
 ```
 
-The phone integration uses the same configuration with the sole YAML rule `builtin: phoneNumber`; see its [implementation contract](streaming-safeguards-phone.md). No additional setting or default change is introduced.
+Reject sets share one guard outcome and deduplicate repeated detector selections; see the [composition contract](streaming-safeguards-reject-sets.md). Phone retains its [whole-candidate contract](streaming-safeguards-phone.md). No additional setting or default change is introduced.
 
 Configure provider credentials and a model for your installation. The same existing fields are available through attached AI policies' `promptGuard`. In the dashboard, select **Enabled** under **LLM Guardrails → Edit streaming inspection**, then configure the response guard. The server selects execution from the complete effective policy and client operation before provider dispatch.
 
 The client must request streamed Chat Completions. A provider translated into that client format is eligible; this is not certification of native Responses, Anthropic, Gemini or Realtime output. Ordinary non-streaming guards retain their complete-response behavior. No new timeout or public mode is required for this incremental capability. Existing request/body/idle timeout settings still apply.
 
-Global and model guard lists are additive; mode precedence remains `Buffered > Enabled > Disabled`. Adding another response guard or rule leaves these capabilities. A Mask policy must remain exactly one admitted built-in/messages rule after inheritance; unsupported Mask combinations are rejected rather than sent through legacy windows. Other valid Enabled Reject/Audit combinations still use the documented legacy windows during the staged migration. Non-message response scopes remain unsupported. The implementation never switches a selected incremental operation back to windows after a parsing, shape or budget failure.
+Global and model guard lists are additive; mode precedence remains `Buffered > Enabled > Disabled`. Adding another response guard leaves these capabilities. Adding another built-in Reject rule within the same guard remains supported; it does not add another evaluator outcome. A Mask policy must remain exactly one admitted built-in/messages rule after inheritance; unsupported Mask combinations are rejected rather than sent through legacy windows. Other valid Enabled Reject/Audit combinations still use the documented legacy windows during the staged migration. Non-message response scopes remain unsupported. The implementation never switches a selected incremental operation back to windows after a parsing, shape or budget failure.
 
 > [!NOTE]
-> [Buffered](streaming-safeguards-buffered.md) remains an explicit option for complete-response inspection, including arbitrary local regexes and masking. It is never selected automatically because incremental inspection fails. Other built-in detectors and composed rule pipelines retain separate implementation and proof gates. Even with incremental regex matching, a rule that depends on the end of the response may withhold all content; arbitrary regexes are not automatically eligible for progressive release.
+> [Buffered](streaming-safeguards-buffered.md) remains an explicit option for complete-response inspection, including arbitrary local regexes and masking. It is never selected automatically because incremental inspection fails. Ordered masking and multiple-guard pipelines retain separate implementation and proof gates. Even with incremental regex matching, a rule that depends on the end of the response may withhold all content; arbitrary regexes are not automatically eligible for progressive release.
 
 ## What is inspected and released
 
@@ -51,7 +55,7 @@ The engine selects the detector explicitly. Finite detectors use the stored patt
 > [!IMPORTANT]
 > Current Canadian SIN recognition has **no checksum validation**. This increment preserves that behavior, including matches such as `123456789` and `000-000-000`. Streaming correctness does not establish real-world identifier validity or improve detector accuracy. SSN issuance/number validation is also unchanged.
 
-To select SIN in the example above, set the sole rule to YAML `builtin: caSin`; choose YAML `action: mask` to replace matches with `<CA_SIN>`. For cards, use YAML `builtin: creditCard`, producing `<CREDIT_CARD>` with Mask. Current card patterns and checksum behavior are preserved; this is not an expansion of accepted card brands or lengths. Adding SSN and SIN together is not a verified incremental policy. Mixed Mask policies require an explicit supported Buffered configuration; mixed Enabled Reject/Audit policies retain legacy window limitations.
+To select SIN in the example above, set the sole rule to YAML `builtin: caSin`; choose YAML `action: mask` to replace matches with `<CA_SIN>`. For cards, use YAML `builtin: creditCard`, producing `<CREDIT_CARD>` with Mask. Current card patterns and checksum behavior are preserved; this is not an expansion of accepted card brands or lengths. Adding SSN and SIN to the same Reject guard is supported. Mixed Mask policies require an explicit supported Buffered configuration; custom/Audit or multiple-guard Enabled policies retain legacy window limitations.
 
 For each finite-detector channel the engine retains unresolved text and its actual preceding Unicode scalar. A match at the temporary end of an available delta remains provisional. A following letter, digit, underscore, combining mark or joiner can change the boundary decision. A genuine choice finish or `[DONE]` supplies a real end of text; transport EOF without semantic completion does not.
 
@@ -94,7 +98,7 @@ Parser, representation, budget and upstream errors are not detector matches and 
 
 The effective response buffer limit `B` bounds each SSE event through the existing decoder. The shared transport wrapper retains at most `4 * B + 8` raw bytes; one received upstream frame is separately held by reference. This is not a bound on upstream frame allocation or process RSS, and it is not a total-response-size limit.
 
-The incremental engine separately limits pending event records and lifetime choices to `max(1, B / 64)`, retained channels to `max(1, B / 96)` and outstanding field associations to `max(1, B / 64)`. Stable metadata, role/signature metadata, finish reasons and the current usage snapshot share a bounded encoded-byte accounting budget of `B`, checked before retaining another copy. Finished choice identities remain bounded and cannot be reopened.
+The incremental engine separately limits pending event records and lifetime choices to `max(1, B / 64)`, retained channels to `max(1, B / (96 * N))`, where `N` is the number of distinct selected Reject detectors (one for singleton Mask) and outstanding field associations to `max(1, B / 64)`. Stable metadata, role/signature metadata, finish reasons and the current usage snapshot share a bounded encoded-byte accounting budget of `B`, checked before retaining another copy. Finished choice identities remain bounded and cannot be reopened.
 
 Text processing advances in UTF-8-aligned portions of at most 4 KiB. The single shared scheduler yields after its work quota; ready queues and terminal channel completion are drained in bounded steps. JSON parsing and changed-event serialization remain synchronous within event/output budgets; the 4 KiB quantum applies to semantic scanning, not a hard CPU deadline for the entire poll. Each prepared release visits at most 32 ready records and advances a per-channel edit cursor rather than rescanning previously consumed edits. Committed events and field associations are retired, allowing safe responses much longer than `B` without retaining the full response.
 
@@ -109,6 +113,15 @@ Email extensions and new components share a bounded per-step update list; repeat
 The phone integration charges aggregate retained source against `B`, including predecessor context. UTF-8-aligned input steps are at most 4096 bytes and the remaining source capacity. A single active pending candidate uses an additional derived `MAX_PHONE_WORK_BYTES` logical workspace, checked before allocation from the existing regex’s maximum candidate dimensions. Its charge includes owned text, word/score/choice slots, tentative result strings and result/range vectors; it excludes allocator capacity, parser internals and RSS. This separate allowance prevents copied future source from spuriously exhausting evaluator space when provider deltas are larger. No new configuration minimum or public setting is added.
 
 The phone scheduler drains pending work before another field/channel can start. Each actual DP row makes the shared body wake and yield immediately, including rows processed during choice completion, DONE and EOF draining; finalized Reject can terminate immediately. Candidate setup is a separate bounded step; the final-row step also counts and reconstructs results. Cold library initialization remains non-preemptible. The boxed phone state keeps the existing inline channel footprint for earlier detectors. Actual-body tests verify row counts through terminal draining and cancellation; scanner/body tests cover source and workspace accounting.
+
+> [!NOTE]
+> Singleton SSN/SIN Reject currently retains bounded tails but does not apply its passed working limit to temporary scan copies. With `B=2048`, 21 retained ASCII channels can hold 252 bytes while a valid 1900-byte delta allocates a 1912-byte scan context, exceeding `B` in total. Independent event/channel limits still bound this storage. This resource-accounting gap is tracked separately; the composite Reject path explicitly checks temporary storage.
+
+## Multiple Reject detectors
+
+Each selected detector reads the same original channel text. Release waits for the minimum committed frontier, so a faster finite scanner cannot expose an unresolved email or phone prefix. Synchronized UTF-8-aligned rounds prevent one scanner from holding future text while another still needs earlier source. Duplicate Reject rules execute once; user rule order does not change this single guard's final rejection/CEL body or recorded outcome.
+
+All member source retention shares `B`; it is not multiplied by the number of rules. The scheduler reserves finite context/tail copies before a bulk round, then uses one-scalar actual-budget checks when the conservative bulk allowance is too small. Finite temporary checks apply at both append and finish. Phone remains the only resumable member and retains one workspace/one actual row per poll. The [composition contract](streaming-safeguards-reject-sets.md) gives the bound and acceptance tests. This does not compose multiple guard outcomes or sequential masks.
 
 ## Review and tests
 

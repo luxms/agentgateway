@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments and single-rule source edits implemented; composed mutation maps remain open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling and single-rule source edits implemented; ordered mutation pipelines remain open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Single-rule SSN/SIN/card/email/phone Reject and content/refusal Mask implemented, including progressive connected-card lists, email domains and resumable phone candidates; reasoning masks and composed pipelines remain open |
+| S4 | Proven incremental built-ins and masks | Built-in Reject sets in one messages guard and singleton content/refusal Mask implemented; ordered masks, multiple guards and reasoning mutation remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -494,10 +494,50 @@ Initial compile/test runs caught test type errors, malformed choices-array fixtu
 The UI admits explicit/default singleton Phone Mask while retaining unsupported mixed-rule and Buffered-promotion regression cases. Phone Mask uses `<PHONE_NUMBER>` and is not reversible token restoration. Reject inspects content/refusal/simple reasoning channels independently; Mask supports only content/refusal and rejects nonempty reasoning. Other valid custom/mixed/Audit Enabled policies remain legacy windows outside this guarantee. Unsupported Mask combinations remain rejected; Buffered is never selected automatically.
 
 
-## Next composition slice — planned, not implemented
+## Reject-set planning before SG-19
 
-Independent architecture review identified one messages-scope Regex guard containing several built-in **Reject** rules as the smallest next capability, initially SSN plus Canadian SIN. With one guard and no mutation, an accepted finding has the same configured rejection body and one guard outcome regardless of which rule finds it. Feed the same original field slices to the existing scanners and release only their minimum committed frontier. Sum retained scanner state under the existing operation budget; do not clone the body wrapper or multiply the allowed source retention by rule count.
+Independent architecture review identified one messages-scope Regex guard containing several built-in **Reject** rules as the smallest next capability, initially proposed as SSN plus Canadian SIN. SG-19 implements the same proof across all five already-reviewed detectors. With one guard and no mutation, an accepted finding has the same configured rejection body and one guard outcome regardless of which rule finds it. Feed the same original field slices to the existing scanners and release only their minimum committed frontier. Sum retained scanner state under the existing operation budget; do not clone the body wrapper or multiply the allowed source retention by rule count.
 
 Ordered Mask and multiple-guard policies need a separate design. Rules within a Mask guard inspect the previous replacement, and later guards inspect the preceding guard's mutated response. For example, SSN then Email masking of `123456789@example.com` produces `<SSN>@example.com`, while Email then SSN produces `<EMAIL_ADDRESS>`. A union of matches from original text cannot preserve those semantics. Multiple Reject guards also have ordered rejection-body and logging precedence: a later guard may find a match before an earlier guard reaches its verdict.
 
 The first composition gate must compare both rule orders and duplicates with complete/Buffered evaluation; cover all delta and HTTP splits, real Unicode boundaries, independent channels, safe progress limited by the slowest scanner, exact unchanged wire, aggregate quotas, terminal errors/cancellation, and the original configured rejection/CEL body with one recorded outcome. Existing mixed Mask/Audit/custom/remote behavior stays outside the new guarantee. Later phone membership must retain one active workspace and one actual DP row per poll. No silent Buffered fallback is permitted.
+
+
+## S4 increment — Composed built-in Reject rules (SG-19)
+
+SG-19 is implemented in [`bf17ecf1`](https://github.com/luxms/agentgateway/commit/bf17ecf1), with UI guidance/regressions in [`d790198d`](https://github.com/luxms/agentgateway/commit/d790198d). It extends one messages Regex Reject guard to any nonempty combination of the five proven built-in detectors. A closed canonical set deduplicates rules; existing detector algorithms, the original guard/rejection body, one parser/queue/body and one logged guard outcome remain shared. Mask admission remains exactly one raw built-in rule, and separate response guards retain their ordered semantics outside this capability.
+
+The [composition contract](streaming-safeguards-reject-sets.md) records synchronized source rounds, minimum commitment, aggregate source/transient-copy accounting and the single pending phone evaluator. A per-field scanner running all the way ahead was rejected during review because future retained text could make source exhaustion depend on provider delta grouping. The implemented bulk bound proves every skipped scalar affordable; near the bound, one scalar is evaluated under actual member budgets. Composite finite append and terminal allocation checks are explicit.
+
+### SG-19 local validation — 2026-12-31
+
+The focused gate passed **10 unit tests and eight integration cases**, including seven new actual HTTP cases. Unit/body checks cover all 31 detector subsets, rule order/duplicates, isolated positive witnesses, Buffered parity, minimum-frontier privacy, exact shared-buffer edges and phone yielding/cancellation. The HTTP fixture initially added a second policy beside an already configured email guard; it was corrected to install exactly one complete Reject-set policy before serving, preserving all original privacy/CEL assertions. UI lint and 53 unit tests, 24 selected browser cases and production build passed.
+
+| Gate | Result |
+| --- | --- |
+| Full locked CI-profile workspace tests/benches/examples | **5,060 passed, 0 failed, 7 ignored** across 19 standard harnesses; benches/examples completed successfully |
+| Gateway unit / integration harnesses | **3,113 / 494 passed** |
+| Focused Reject-set filter | **10 unit and eight integration cases passed**, including seven new HTTP cases |
+| All-target Clippy with disallowed-method/field checks | Passed without warnings |
+| Repository formatting / diff whitespace | Passed |
+| UI lint, typecheck, schema generation, Biome / unit tests | Passed / **53 tests** |
+| Selected streaming/Buffered browser cases | **24 passed** |
+| UI production build | Passed |
+
+The final browser run and production build ran sequentially because their build commands share the output directory. All 16 changed Rust/test/UI source hashes were frozen for final regression checks. One compile iteration corrected iteration over `Arc<Vec<RegexRule>>`; the source-backed resource fixture was adjusted to account for intermediate copies, retaining both success and real-exhaustion assertions. The two former unsupported built-in Reject planner cases now explicitly verify their expected capabilities, while custom/Audit/multiple-guard and Mask negative cases remain intact.
+
+PostgreSQL/Keycloak dependencies were not enabled; tests can skip internally beyond the ignored count. Browser configuration APIs were mocked. GitHub CI remains unreported. No upstream publication, merge, deployment or production configuration change was performed. This closes the one-guard built-in Reject composition cell, not S2–S5 as a whole.
+
+## Resource follow-up — Singleton SSN/SIN Reject (open)
+
+Independent review found that `FiniteCommitState::append_reject` calls `append_fixed`, which passes `usize::MAX` to context allocation, while the singleton caller does not clamp its feed to the supplied working allowance. This is bounded by independent event/channel limits but can exceed `B` in source plus temporary copies: at `B=2048`, 21 channels of 32 ASCII bytes retain 252 bytes; a subsequent 1900-byte field can allocate a 1912-byte context, totaling 2164. Serialized fixtures fit the event and retained-wire budgets (1439 and 1956 bytes, totaling 3395 below 8200).
+
+Keep the current composite implementation isolated. A follow-up should adapt singleton finite Reject feeds to the actual remaining context/tail budget and cover append/finish with a production-body regression observing transient allocations. Do not claim this older path has the composite temporary-storage guarantee until that gate passes. This is a resource-accounting gap, not evidence of a sensitive-prefix release.
+
+## Next composition slice — Ordered built-in masks (planned)
+
+Sequential masks require transformed text: SSN then Email and Email then SSN produce different results for `123456789@example.com`. Original-source match union is not equivalent. The next proposed seam is a per-channel ordered stage pipeline reusing each existing `ChannelState` and the source-edit projector. Each stage passes only committed transformed pieces to the next, preserving original field ownership through replacements. Field-end barriers must survive empty/deleted fields but must never become lexical boundaries or detector EOF. Final-stage field output feeds the existing JSON/SSE writer.
+
+Keep raw rule order and duplicates; later stages inspect marker text normally. Share text/state/metadata budgets across stages, run downstream-ready work before accepting more upstream text, and retain one pending phone workspace and row yield. Propagate semantic completion only after the preceding stage drains all text, edits and barriers. Multiple guards' rejection/logging precedence remains a separate task.
+
+Acceptance must expose a known progress risk: a long email/card component can emit only one short marker, leaving a later fixed-horizon detector waiting for more transformed text while original events accumulate. Larger artificial delimiters or treating field barriers as EOF would conceal this defect. Test the real long-component case against Buffered and require useful bounded progress; detector-specific commitment of tails with no viable sensitive start may be needed. No pipeline implementation or broader coverage is claimed by SG-19.
