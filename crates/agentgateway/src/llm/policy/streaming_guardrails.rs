@@ -1,7 +1,7 @@
 //! Streaming guardrail infrastructure: `GuardedSseBody` and per-guardrail evaluators.
 //!
 //! `GuardedSseBody` shares transport scheduling between legacy windowed inspection
-//! and the explicitly selected single built-in Reject/Mask Chat capabilities.
+//! and the explicitly selected built-in Reject-set and singleton Mask Chat capabilities.
 //!
 //! Legacy **windowed guardrail evaluation**:
 //!
@@ -23,7 +23,7 @@
 //! or rejection. Context-dependent matches, artificial window boundaries, and
 //! independent channels need the staged repair in architecture/streaming-safeguards.md.
 //!
-//! The verified finite built-in engine instead advances real per-channel commitment frontiers,
+//! The verified built-in engine instead advances real per-channel commitment frontiers,
 //! withholding every original event that intersects unresolved text. It never falls
 //! back to windows. Mask additionally projects committed source edits, initially only
 //! for content/refusal; other Enabled combinations remain outside these guarantees.
@@ -613,7 +613,7 @@ impl GuardedSseBody {
 		)
 	}
 
-	/// Verified single finite built-in plan, selected before provider dispatch.
+	/// Verified built-in plan for one guard, selected before provider dispatch.
 	#[allow(clippy::too_many_arguments)]
 	pub fn verified_builtin(
 		inner: agent_http::RawBody,
@@ -655,7 +655,7 @@ impl GuardedSseBody {
 		body.engine = InspectionEngine::Chat(Box::new(VerifiedChat {
 			inspection: CommittedChatInspection::new(
 				buffer_limit,
-				capability.detector,
+				capability.detectors,
 				capability.action,
 			),
 			guard,
@@ -2559,3 +2559,6 @@ mod tests {
 
 #[cfg(test)]
 mod phone_tests;
+
+#[cfg(test)]
+mod reject_set_tests;

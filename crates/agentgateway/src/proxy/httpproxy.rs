@@ -4490,7 +4490,7 @@ mod tests {
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true),
 			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
-				detector: llm::policy::StreamingBuiltin::Ssn,
+				detectors: llm::policy::StreamingBuiltin::Ssn.into(),
 				action: llm::policy::VerifiedAction::Reject
 			})
 		);
@@ -4517,10 +4517,29 @@ mod tests {
 			super::streaming_response_guard_plan(Some(&guard), llm::InputFormat::Completions, true, None)
 				.is_err()
 		);
+		let mut ssn_email = llm::policy::StreamingBuiltins::from(llm::policy::StreamingBuiltin::Ssn);
+		ssn_email.insert(llm::policy::StreamingBuiltin::Email);
+		for (rules, detectors) in [
+			(
+				serde_json::json!([{"builtin":"ssn"},{"builtin":"ssn"}]),
+				llm::policy::StreamingBuiltin::Ssn.into(),
+			),
+			(
+				serde_json::json!([{"builtin":"ssn"},{"builtin":"email"}]),
+				ssn_email,
+			),
+		] {
+			let guard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":rules}}]})).unwrap();
+			assert_eq!(
+				select(&guard, llm::InputFormat::Completions, true),
+				Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
+					detectors,
+					action: llm::policy::VerifiedAction::Reject
+				})
+			);
+		}
 		for response in [
 			serde_json::json!([single.clone(), single]),
-			serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
-			serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
 			serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}]),
 			serde_json::json!([{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
 			serde_json::json!([{"scope":["messages","toolInput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
@@ -4548,7 +4567,7 @@ mod tests {
 		assert_eq!(
 			select(&guard, llm::InputFormat::Completions, true).unwrap(),
 			Plan::VerifiedChatBuiltin(llm::policy::VerifiedBuiltinGuard {
-				detector: llm::policy::StreamingBuiltin::Ssn,
+				detectors: llm::policy::StreamingBuiltin::Ssn.into(),
 				action: llm::policy::VerifiedAction::Mask
 			})
 		);
@@ -4602,7 +4621,7 @@ mod tests {
 				assert_eq!(
 					select(&guard, llm::InputFormat::Completions, true).unwrap(),
 					Plan::VerifiedChatBuiltin(VerifiedBuiltinGuard {
-						detector,
+						detectors: detector.into(),
 						action: expected
 					})
 				);
@@ -4640,6 +4659,53 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn verified_reject_set_plan_is_limited_to_streamed_chat() {
+		use llm::policy::StreamingResponseGuardPlan as Plan;
+		let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming":"Enabled", "response":[{"regex":{"action":"reject","rules":[
+						{"builtin":"ssn"},{"builtin":"caSin"},{"builtin":"creditCard"},
+						{"builtin":"email"},{"builtin":"phoneNumber"}
+				]}}]
+		}))
+		.unwrap();
+		let select = |guard: &PromptGuard, format, streaming| {
+			super::streaming_response_guard_plan(Some(guard), format, streaming, None)
+		};
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::VerifiedChatBuiltin(guard.verified_builtin().unwrap())
+		);
+		for format in [
+			llm::InputFormat::Responses,
+			llm::InputFormat::Messages,
+			llm::InputFormat::GenerateContent,
+			llm::InputFormat::Detect(None),
+			llm::InputFormat::Realtime,
+		] {
+			assert_eq!(select(&guard, format, true).unwrap(), Plan::Windowed);
+		}
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, false).unwrap(),
+			Plan::Windowed
+		);
+		guard.response.push(guard.response[0].clone());
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::Windowed
+		);
+		guard.streaming = PromptGuardStreamingMode::Disabled;
+		assert_eq!(
+			select(&guard, llm::InputFormat::Completions, true).unwrap(),
+			Plan::Disabled
+		);
+		guard.streaming = PromptGuardStreamingMode::Buffered;
+		assert!(
+			select(&guard, llm::InputFormat::Completions, true).is_err(),
+			"Buffered needs an explicit deadline"
+		);
 	}
 
 	#[test]

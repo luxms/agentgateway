@@ -213,7 +213,15 @@ fn verified_guard_inheritance_validates_complete_policy_and_explicit_buffered_pr
 			let merged = super::merge_prompt_guards(Some(shared), Some(model))
 				.unwrap()
 				.unwrap();
-			assert_eq!(merged.verified_builtin().unwrap().detector, detector);
+			assert_eq!(
+				merged
+					.verified_builtin()
+					.unwrap()
+					.detectors
+					.single()
+					.unwrap(),
+				detector
+			);
 		}
 		let ssn = parse(
 			serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}),
@@ -3510,4 +3518,35 @@ binds:
 	.await
 	.expect_err("a listener named like a gateway should be rejected");
 	assert!(err.to_string().contains("listener name shared"), "{err}");
+}
+
+#[test]
+fn verified_reject_set_inherits_mode_without_combining_distinct_guards() {
+	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+	let selected = parse(
+		serde_json::json!({"response":[{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"caSin"},{"builtin":"creditCard"},{"builtin":"email"},{"builtin":"phoneNumber"}]}}]}),
+	);
+	let expected = selected.verified_builtin().unwrap();
+	for (shared, model) in [(mode.clone(), selected.clone()), (selected.clone(), mode)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(merged.verified_builtin(), Some(expected));
+		assert_eq!(
+			merged.streaming,
+			llm::policy::PromptGuardStreamingMode::Enabled
+		);
+	}
+	let mut enabled = selected.clone();
+	enabled.streaming = llm::policy::PromptGuardStreamingMode::Enabled;
+	let merged = super::merge_prompt_guards(Some(enabled), Some(selected))
+		.unwrap()
+		.unwrap();
+	assert_eq!(merged.response.len(), 2);
+	assert_eq!(
+		merged.verified_builtin(),
+		None,
+		"different guards keep ordered outcomes"
+	);
 }

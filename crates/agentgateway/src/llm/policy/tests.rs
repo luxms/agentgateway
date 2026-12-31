@@ -5342,7 +5342,7 @@ fn incremental_ssn_mask_requires_the_complete_single_rule_policy() {
 }
 
 #[test]
-fn verified_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() {
+fn verified_singleton_capabilities_keep_mask_and_scope_restrictions() {
 	for (builtin, detector) in [
 		("caSin", StreamingBuiltin::CaSin),
 		("creditCard", StreamingBuiltin::CreditCard),
@@ -5362,11 +5362,11 @@ fn verified_capabilities_preserve_action_and_reject_mixed_or_unreviewed_rules() 
 			let expected = match action {
 				Some("audit") => None,
 				Some("reject") => Some(VerifiedBuiltinGuard {
-					detector,
+					detectors: detector.into(),
 					action: VerifiedAction::Reject,
 				}),
 				_ => Some(VerifiedBuiltinGuard {
-					detector,
+					detectors: detector.into(),
 					action: VerifiedAction::Mask,
 				}),
 			};
@@ -5546,5 +5546,54 @@ async fn buffered_ordered_guards_inspect_preceding_mask_output() {
 		assert_eq!(result.is_some(), rejected);
 		assert_eq!(response.content, "<masked>");
 		assert_eq!(log.take().unwrap().len(), 2);
+	}
+}
+
+#[test]
+fn verified_reject_set_admission_canonicalizes_only_builtin_rules_in_one_guard() {
+	let builtins = [
+		("ssn", StreamingBuiltin::Ssn),
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
+	];
+	for bits in 1usize..32 {
+		let mut rules = Vec::new();
+		let mut expected = StreamingBuiltins::empty();
+		for (i, (name, detector)) in builtins.iter().enumerate() {
+			if bits & (1 << i) != 0 {
+				rules.push(serde_json::json!({"builtin": name}));
+				expected.insert(*detector);
+			}
+		}
+		for reordered in [false, true] {
+			let mut selected = rules.clone();
+			if reordered {
+				selected.reverse();
+				selected.extend(rules.clone());
+			}
+			let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+					"streaming":"Enabled", "response":[{"regex":{"action":"reject","rules":selected}}]
+			}))
+			.unwrap();
+			guard.validate().unwrap();
+			let capability = guard.verified_builtin().unwrap();
+			assert_eq!(capability.detectors, expected);
+			assert_eq!(capability.action, VerifiedAction::Reject);
+		}
+	}
+	for response in [
+		serde_json::json!([{"regex":{"action":"reject","rules":[]}}]),
+		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
+		serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
+		serde_json::json!([{"regex":{"action":"mask","rules":[{"builtin":"ssn"},{"builtin":"ssn"}]}}]),
+		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}},{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
+		serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		assert_eq!(guard.verified_builtin(), None);
 	}
 }

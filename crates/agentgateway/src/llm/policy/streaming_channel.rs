@@ -15,6 +15,47 @@ pub(crate) enum StreamingBuiltin {
 	Phone,
 }
 
+/// Canonical deduplicated selection of the five reviewed built-in detectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamingBuiltins(u8);
+
+impl StreamingBuiltins {
+	pub(crate) const fn empty() -> Self {
+		Self(0)
+	}
+	pub(crate) fn insert(&mut self, detector: StreamingBuiltin) {
+		self.0 |= 1 << detector as u8;
+	}
+	pub(crate) fn iter(self) -> impl Iterator<Item = StreamingBuiltin> {
+		[
+			StreamingBuiltin::Email,
+			StreamingBuiltin::Ssn,
+			StreamingBuiltin::CaSin,
+			StreamingBuiltin::CreditCard,
+			StreamingBuiltin::Phone,
+		]
+		.into_iter()
+		.filter(move |detector| self.0 & (1 << *detector as u8) != 0)
+	}
+	pub(crate) fn len(self) -> usize {
+		self.0.count_ones() as usize
+	}
+	pub(crate) fn single(self) -> Option<StreamingBuiltin> {
+		if self.len() == 1 {
+			self.iter().next()
+		} else {
+			None
+		}
+	}
+}
+impl From<StreamingBuiltin> for StreamingBuiltins {
+	fn from(detector: StreamingBuiltin) -> Self {
+		let mut result = Self::empty();
+		result.insert(detector);
+		result
+	}
+}
+
 impl StreamingBuiltin {
 	pub(super) fn marker(self) -> &'static str {
 		match self {
@@ -31,12 +72,78 @@ impl StreamingBuiltin {
 }
 
 pub(super) enum ChannelState {
+	// Members are constructed only with new(singleton), never nested sets.
+	RejectSet(Vec<ChannelState>),
 	Finite(FiniteCommitState),
 	Email(EmailCommitState),
 	Phone(Box<PhoneCommitState>),
 }
 
 impl ChannelState {
+	pub(super) fn from_set(detectors: StreamingBuiltins) -> Self {
+		if let Some(detector) = detectors.single() {
+			return Self::new(detector);
+		}
+		assert!(detectors.len() > 1, "admitted detector set is nonempty");
+		Self::RejectSet(detectors.iter().map(Self::new).collect())
+	}
+	pub(super) fn member(&self, index: usize) -> &Self {
+		match self {
+			Self::RejectSet(states) => &states[index],
+			_ => {
+				assert_eq!(index, 0);
+				self
+			},
+		}
+	}
+	pub(super) fn member_mut(&mut self, index: usize) -> &mut Self {
+		match self {
+			Self::RejectSet(states) => &mut states[index],
+			_ => {
+				assert_eq!(index, 0);
+				self
+			},
+		}
+	}
+	/// Reserve all member growth plus the largest finite scan context/tail copies.
+	/// A bulk round cannot skip a scalar whose resource check would fail. With no
+	/// proven bulk allowance, advance exactly one scalar under actual member budgets.
+	pub(super) fn reject_round_len(
+		&self,
+		text: &str,
+		budget: usize,
+		limit: usize,
+		card: bool,
+	) -> usize {
+		let Self::RejectSet(states) = self else {
+			unreachable!("set scheduling only");
+		};
+		let retained = self.retained_len();
+		let finite = states
+			.iter()
+			.filter_map(|state| match state {
+				Self::Finite(s) => Some(s.retained_len()),
+				_ => None,
+			})
+			.max()
+			.unwrap_or(0);
+		let mut size = budget
+			.saturating_sub(retained)
+			.saturating_sub(finite.saturating_mul(2))
+			/ (states.len() + 2);
+		size = size.min(text.len()).min(self.scan_quantum(limit));
+		if card && super::pii::CardScanner::input_quantum(limit).is_none() {
+			size = 0;
+		}
+		while !text.is_char_boundary(size) {
+			size -= 1;
+		}
+		if size == 0 {
+			text.chars().next().map_or(0, char::len_utf8)
+		} else {
+			size
+		}
+	}
 	pub(super) fn new(detector: StreamingBuiltin) -> Self {
 		match detector {
 			StreamingBuiltin::Ssn => Self::Finite(FiniteCommitState::new(FiniteBuiltin::Ssn)),
@@ -50,6 +157,7 @@ impl ChannelState {
 	}
 	pub(super) fn observed(&self) -> u64 {
 		match self {
+			Self::RejectSet(states) => states[0].observed(),
 			Self::Finite(s) => s.observed(),
 			Self::Email(s) => s.observed(),
 			Self::Phone(s) => s.observed(),
@@ -57,6 +165,11 @@ impl ChannelState {
 	}
 	pub(super) fn committed(&self) -> u64 {
 		match self {
+			Self::RejectSet(states) => states
+				.iter()
+				.map(Self::committed)
+				.min()
+				.expect("nonempty set"),
 			Self::Finite(s) => s.committed(),
 			Self::Email(s) => s.committed(),
 			Self::Phone(s) => s.committed(),
@@ -64,6 +177,9 @@ impl ChannelState {
 	}
 	pub(super) fn retained_len(&self) -> usize {
 		match self {
+			Self::RejectSet(states) => states.iter().fold(0usize, |total, state| {
+				total.saturating_add(state.retained_len())
+			}),
 			Self::Finite(s) => s.retained_len(),
 			Self::Email(s) => s.retained_len(),
 			Self::Phone(s) => s.retained_len(),
@@ -71,6 +187,11 @@ impl ChannelState {
 	}
 	pub(super) fn scan_quantum(&self, limit: usize) -> usize {
 		match self {
+			Self::RejectSet(states) => states
+				.iter()
+				.map(|s| s.scan_quantum(limit))
+				.min()
+				.expect("nonempty set"),
 			Self::Finite(s) => s.scan_quantum(limit),
 			Self::Email(s) => s.scan_quantum(limit),
 			Self::Phone(s) => s.scan_quantum(),
@@ -78,6 +199,7 @@ impl ChannelState {
 	}
 	pub(super) fn open_component_start(&self) -> Option<u64> {
 		match self {
+			Self::RejectSet(_) => None,
 			Self::Finite(_) | Self::Phone(_) => None,
 			Self::Email(s) => s.open_component_start(),
 		}
@@ -89,6 +211,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.append_reject(text, budget, limit),
 			Self::Email(s) => s.append_reject(text, budget, limit),
 			Self::Phone(s) => {
@@ -104,6 +227,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.append_mask(text, budget, limit),
 			Self::Email(s) => s.append_mask(text, budget, limit),
 			Self::Phone(s) => {
@@ -118,6 +242,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.finish_reject(budget, limit),
 			Self::Email(s) => s.finish_reject(budget, limit),
 			Self::Phone(s) => {
@@ -132,6 +257,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.finish_mask(budget, limit),
 			Self::Email(s) => s.finish_mask(budget, limit),
 			Self::Phone(s) => {
@@ -143,6 +269,7 @@ impl ChannelState {
 
 	pub(super) fn phone_input_capacity(&self, budget: usize) -> Option<usize> {
 		match self {
+			Self::RejectSet(_) => None,
 			Self::Phone(s) => Some(s.input_capacity(budget)),
 			_ => None,
 		}
@@ -150,13 +277,18 @@ impl ChannelState {
 
 	pub(super) fn work_charge(&self) -> usize {
 		match self {
+			Self::RejectSet(states) => states.iter().map(Self::work_charge).sum(),
 			Self::Phone(s) => s.work_charge(),
 			_ => 0,
 		}
 	}
 
 	pub(super) fn has_pending_work(&self) -> bool {
-		matches!(self, Self::Phone(state) if state.has_pending())
+		match self {
+			Self::RejectSet(states) => states.iter().any(Self::has_pending_work),
+			Self::Phone(state) => state.has_pending(),
+			_ => false,
+		}
 	}
 
 	pub(super) fn resume_pending(

@@ -77,7 +77,7 @@ fn adjacent_components_remain_distinct_while_strict_overlaps_share_one_marker() 
 #[test]
 fn finished_email_choice_retires_released_open_component_without_another_text_field() {
 	let mut inspection =
-		CommittedChatInspection::new(4096, StreamingBuiltin::Email, VerifiedAction::Mask);
+		CommittedChatInspection::new(4096, StreamingBuiltin::Email.into(), VerifiedAction::Mask);
 	let first =
 		serde_json::to_vec(&serde_json::json!({"choices":[{"index":0,"delta":{"content":"a@b.c"}}]}))
 			.unwrap();

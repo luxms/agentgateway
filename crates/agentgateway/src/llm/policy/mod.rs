@@ -99,7 +99,7 @@ pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_phone;
 mod streaming_replay;
-pub(crate) use streaming_channel::StreamingBuiltin;
+pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -433,7 +433,7 @@ impl PromptGuardStreamingMode {
 /// An admitted reviewed built-in capability. Construction stays inside policy validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedBuiltinGuard {
-	pub(crate) detector: StreamingBuiltin,
+	pub(crate) detectors: StreamingBuiltins,
 	pub(crate) action: VerifiedAction,
 }
 
@@ -443,7 +443,7 @@ pub enum StreamingResponseGuardPlan {
 	#[default]
 	Disabled,
 	Windowed,
-	/// One reviewed built-in rule using committed text frontiers and source edits.
+	/// One messages guard: built-in Reject rules, or one built-in Mask rule.
 	VerifiedChatBuiltin(VerifiedBuiltinGuard),
 	Buffered {
 		deadline: tokio::time::Instant,
@@ -2984,7 +2984,8 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
-	/// Exact single-rule capabilities only; arbitrary regexes and mixed pipelines stay outside.
+	/// Built-in Reject rules in one guard compose without mutation. Mask stays singleton;
+	/// arbitrary regexes, Audit and multiple-guard pipelines remain outside.
 	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
 		if self.scope.is_empty()
 			|| self
@@ -2997,22 +2998,25 @@ impl ResponseGuard {
 		let ResponseGuardKind::Regex(RegexRules { action, rules }) = &self.kind else {
 			return None;
 		};
-		let [RegexRule::Builtin { builtin }] = rules.as_slice() else {
-			return None;
-		};
-		let detector = match builtin {
-			Builtin::Ssn => StreamingBuiltin::Ssn,
-			Builtin::CaSin => StreamingBuiltin::CaSin,
-			Builtin::CreditCard => StreamingBuiltin::CreditCard,
-			Builtin::Email => StreamingBuiltin::Email,
-			Builtin::PhoneNumber => StreamingBuiltin::Phone,
-		};
 		let action = match action {
-			Action::Reject => VerifiedAction::Reject,
-			Action::Mask => VerifiedAction::Mask,
-			Action::Audit => return None,
+			Action::Reject if !rules.is_empty() => VerifiedAction::Reject,
+			Action::Mask if rules.len() == 1 => VerifiedAction::Mask,
+			_ => return None,
 		};
-		Some(VerifiedBuiltinGuard { detector, action })
+		let mut detectors = StreamingBuiltins::empty();
+		for rule in rules.iter() {
+			let RegexRule::Builtin { builtin } = rule else {
+				return None;
+			};
+			detectors.insert(match builtin {
+				Builtin::Ssn => StreamingBuiltin::Ssn,
+				Builtin::CaSin => StreamingBuiltin::CaSin,
+				Builtin::CreditCard => StreamingBuiltin::CreditCard,
+				Builtin::Email => StreamingBuiltin::Email,
+				Builtin::PhoneNumber => StreamingBuiltin::Phone,
+			});
+		}
+		Some(VerifiedBuiltinGuard { detectors, action })
 	}
 
 	/// Webhooks always inspect messages; other guards walk scoped response text.

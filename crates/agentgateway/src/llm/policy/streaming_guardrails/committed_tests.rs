@@ -32,7 +32,7 @@ fn wrap(chunks: Vec<Bytes>, client: &PolicyClient, limit: usize) -> agent_http::
 		input(chunks),
 		guard(),
 		VerifiedBuiltinGuard {
-			detector: StreamingBuiltin::Ssn,
+			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Reject,
 		},
 		client.clone(),
@@ -218,7 +218,7 @@ async fn long_safe_stream_retires_events_and_keeps_working_buffers_bounded() {
 			input(input_chunks),
 			guard(),
 			VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::Ssn,
+				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Reject,
 			},
 			client.clone(),
@@ -268,7 +268,7 @@ async fn long_safe_stream_retires_events_and_keeps_working_buffers_bounded() {
 		source,
 		guard(),
 		VerifiedBuiltinGuard {
-			detector: StreamingBuiltin::Ssn,
+			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Reject,
 		},
 		client.clone(),
@@ -340,7 +340,7 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 			input(vec![wire.clone()]),
 			guard(),
 			VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::Ssn,
+				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Reject,
 			},
 			client.clone(),
@@ -362,7 +362,7 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 		failing,
 		guard(),
 		VerifiedBuiltinGuard {
-			detector: StreamingBuiltin::Ssn,
+			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Reject,
 		},
 		client.clone(),
@@ -402,7 +402,7 @@ async fn no_verdict_for_uninspected_success_or_failed_inspection() {
 			input(vec![wire]),
 			guard(),
 			VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::Ssn,
+				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Reject,
 			},
 			client.clone(),
@@ -471,7 +471,7 @@ async fn cancellation_drops_pending_candidate_owner_without_a_guard_verdict() {
 		upstream,
 		guard(),
 		VerifiedBuiltinGuard {
-			detector: StreamingBuiltin::Ssn,
+			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Reject,
 		},
 		client.clone(),
@@ -520,7 +520,7 @@ async fn trailers_follow_completed_wire_and_cannot_finish_an_unresolved_choice()
 			upstream,
 			guard(),
 			VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::Ssn,
+				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Reject,
 			},
 			client.clone(),
@@ -579,7 +579,7 @@ async fn terminal_marker_waits_for_validated_eof_even_after_safe_prefix_release(
 			upstream,
 			guard(),
 			VerifiedBuiltinGuard {
-				detector: StreamingBuiltin::Ssn,
+				detectors: StreamingBuiltin::Ssn.into(),
 				action: VerifiedAction::Reject,
 			},
 			client.clone(),
@@ -652,7 +652,7 @@ async fn giant_active_event_yields_and_resumes_semantic_work_without_partial_rel
 		input(vec![wire.clone()]),
 		guard(),
 		VerifiedBuiltinGuard {
-			detector: StreamingBuiltin::Ssn,
+			detectors: StreamingBuiltin::Ssn.into(),
 			action: VerifiedAction::Reject,
 		},
 		client.clone(),

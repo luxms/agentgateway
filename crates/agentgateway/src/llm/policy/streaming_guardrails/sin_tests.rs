@@ -54,7 +54,10 @@ pub(super) fn wrap(
 	GuardedSseBody::verified_builtin(
 		inner,
 		guard(detector, action),
-		VerifiedBuiltinGuard { detector, action },
+		VerifiedBuiltinGuard {
+			detectors: detector.into(),
+			action,
+		},
 		client.clone(),
 		log,
 		None,

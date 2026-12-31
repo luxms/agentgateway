@@ -1,4 +1,4 @@
-//! Ordered original-wire commitments for the single reviewed built-in Reject/Mask capabilities.
+//! Ordered original-wire commitments for built-in Reject sets and singleton Mask guards.
 //! Transport decoding and raw bytes remain owned by GuardedSseBody.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -10,7 +10,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::chat_events::{ChatEventState, FIELDS};
-use super::streaming_channel::{ChannelState, StreamingBuiltin};
+use super::streaming_channel::{ChannelState, StreamingBuiltin, StreamingBuiltins};
 use super::streaming_finite::extend_component;
 use super::streaming_replay::{LimitedWriter, bounded_json, replace_data};
 
@@ -48,9 +48,9 @@ struct Channel {
 }
 
 impl Channel {
-	fn new(detector: StreamingBuiltin) -> Self {
+	fn new(detectors: impl Into<StreamingBuiltins>) -> Self {
 		Self {
-			text: ChannelState::new(detector),
+			text: ChannelState::from_set(detectors.into()),
 			waiters: VecDeque::new(),
 			finished: false,
 			edits: VecDeque::new(),
@@ -115,12 +115,15 @@ struct ActiveField {
 	key: Key,
 	choice_position: usize,
 	offset: usize,
+	round_end: usize,
+	detector_index: usize,
 }
 
 #[derive(Clone, Copy)]
 struct PendingChannel {
 	key: Key,
 	finishing: bool,
+	detector_index: usize,
 }
 
 struct ActiveEvent {
@@ -136,7 +139,7 @@ struct ActiveEvent {
 pub(super) struct CommittedChatInspection {
 	protocol: ChatEventState,
 	action: VerifiedAction,
-	detector: StreamingBuiltin,
+	detectors: StreamingBuiltins,
 	limit: usize,
 	wire_limit: usize,
 	last_wire_end: u64,
@@ -160,11 +163,16 @@ pub(super) struct CommittedChatInspection {
 }
 
 impl CommittedChatInspection {
-	pub(super) fn new(limit: usize, detector: StreamingBuiltin, action: VerifiedAction) -> Self {
+	pub(super) fn new(limit: usize, detectors: StreamingBuiltins, action: VerifiedAction) -> Self {
+		assert!(detectors.len() > 0, "admitted set is nonempty");
+		assert!(
+			action == VerifiedAction::Reject || detectors.single().is_some(),
+			"Mask requires one detector"
+		);
 		Self {
 			protocol: ChatEventState::new(Some(limit)),
 			action,
-			detector,
+			detectors,
 			limit,
 			wire_limit: limit
 				.checked_mul(4)
@@ -180,7 +188,7 @@ impl CommittedChatInspection {
 			next_event: 0,
 			// Nominal logical metadata charges; these are not allocator/RSS bounds.
 			max_events: (limit / 64).max(1),
-			max_channels: (limit / 96).max(1),
+			max_channels: (limit / (96 * detectors.len())).max(1),
 			max_fields: (limit / 64).max(1),
 			max_choices: (limit / 64).max(1),
 			associations: 0,
@@ -275,7 +283,7 @@ impl CommittedChatInspection {
 						if self.associations >= self.max_fields {
 							return Err(error("verified Chat field association limit exceeded"));
 						}
-						let channel = self.channels.entry(key).or_insert_with(|| Channel::new(self.detector));
+						let channel = self.channels.entry(key).or_insert_with(|| Channel::new(self.detectors));
 						let end = channel
 							.text
 							.observed()
@@ -298,6 +306,8 @@ impl CommittedChatInspection {
 							key,
 							choice_position: text.choice_position,
 							offset: 0,
+							round_end: 0,
+							detector_index: 0,
 						});
 						Ok(())
 					})?
@@ -336,7 +346,12 @@ impl CommittedChatInspection {
 	}
 
 	fn candidate_limit(&self) -> usize {
-		if self.detector.extends_components() || self.detector == StreamingBuiltin::Phone {
+		if self.detectors.len() > 1
+			|| self
+				.detectors
+				.single()
+				.is_some_and(|d| d.extends_components() || d == StreamingBuiltin::Phone)
+		{
 			self.max_fields
 		} else {
 			self.max_fields.saturating_sub(self.edits)
@@ -344,10 +359,11 @@ impl CommittedChatInspection {
 	}
 
 	fn channel_budget(&self, retained: usize) -> Result<usize, crate::http::Error> {
-		if matches!(
-			self.detector,
-			StreamingBuiltin::Email | StreamingBuiltin::Phone
-		) {
+		if self.detectors.len() > 1
+			|| matches!(
+				self.detectors.single(),
+				Some(StreamingBuiltin::Email | StreamingBuiltin::Phone)
+			) {
 			let others = self
 				.pending_bytes
 				.checked_sub(retained)
@@ -355,6 +371,28 @@ impl CommittedChatInspection {
 			Ok(self.limit.saturating_sub(others))
 		} else {
 			// Finite scanners build a scan context and a retained tail.
+			Ok(self.limit.saturating_sub(self.pending_bytes) / 2)
+		}
+	}
+
+	fn member_budget(&self, key: Key, index: usize) -> Result<usize, crate::http::Error> {
+		let channel = &self.channels[&key];
+		if self.detectors.len() == 1 {
+			return self.channel_budget(channel.text.retained_len());
+		}
+		let retained = channel.text.member(index).retained_len();
+		let detector = self
+			.detectors
+			.iter()
+			.nth(index)
+			.expect("scheduled detector");
+		if matches!(detector, StreamingBuiltin::Email | StreamingBuiltin::Phone) {
+			let others = self
+				.pending_bytes
+				.checked_sub(retained)
+				.ok_or_else(|| error("verified Chat pending text accounting overflow"))?;
+			Ok(self.limit.saturating_sub(others))
+		} else {
 			Ok(self.limit.saturating_sub(self.pending_bytes) / 2)
 		}
 	}
@@ -379,17 +417,20 @@ impl CommittedChatInspection {
 		let mut outcome = Advance::Continue;
 		if let Some(pending) = active.pending_channel {
 			let before = self.channels[&pending.key].text.retained_len();
-			let budget = self.channel_budget(before)?;
+			let budget = self.member_budget(pending.key, pending.detector_index)?;
 			let candidate_limit = self.candidate_limit();
 			let channel = self
 				.channels
 				.get_mut(&pending.key)
 				.expect("pending channel");
-			let progress = channel.text.resume_pending(
-				self.action == VerifiedAction::Reject,
-				budget,
-				candidate_limit,
-			)?;
+			let progress = channel
+				.text
+				.member_mut(pending.detector_index)
+				.resume_pending(
+					self.action == VerifiedAction::Reject,
+					budget,
+					candidate_limit,
+				)?;
 			channel.insert_edits(progress.edits, &mut self.edits, self.max_fields, false)?;
 			if !channel.text.has_pending_work() {
 				channel.finished |= pending.finishing;
@@ -412,24 +453,57 @@ impl CommittedChatInspection {
 			let remaining = &text[field.offset..];
 			let candidate_limit = self.candidate_limit();
 			let before = self.channels[&field.key].text.retained_len();
-			let working_limit = self.channel_budget(before)?;
-			let mut size = remaining
-				.len()
-				.min(self.channels[&field.key].text.scan_quantum(candidate_limit));
-			if let Some(capacity) = self.channels[&field.key]
-				.text
-				.phone_input_capacity(working_limit)
-			{
-				size = size.min(capacity);
-			} else if self.detector != StreamingBuiltin::Email
-				&& (self.action == VerifiedAction::Mask || self.detector == StreamingBuiltin::CreditCard)
-			{
-				size = size.min(working_limit.saturating_sub(before));
+			let detector = self
+				.detectors
+				.iter()
+				.nth(field.detector_index)
+				.expect("scheduled detector");
+			let working_limit = self.member_budget(field.key, field.detector_index)?;
+			if field.round_end == field.offset {
+				let size = if self.detectors.len() > 1 {
+					let budget = self.channel_budget(before)?;
+					self.channels[&field.key].text.reject_round_len(
+						remaining,
+						budget,
+						candidate_limit,
+						self
+							.detectors
+							.iter()
+							.any(|d| d == StreamingBuiltin::CreditCard),
+					)
+				} else {
+					let state = &self.channels[&field.key].text;
+					let mut size = remaining.len().min(state.scan_quantum(candidate_limit));
+					if let Some(capacity) = state.phone_input_capacity(working_limit) {
+						size = size.min(capacity);
+					} else if detector != StreamingBuiltin::Email
+						&& (self.action == VerifiedAction::Mask || detector == StreamingBuiltin::CreditCard)
+					{
+						size = size.min(working_limit.saturating_sub(before));
+					}
+					while !remaining.is_char_boundary(size) {
+						size -= 1;
+					}
+					size
+				};
+				if size == 0 {
+					return Err(error("built-in candidate text budget exceeded"));
+				}
+				field.round_end = field.offset + size;
 			}
-			while !remaining.is_char_boundary(size) {
-				size -= 1;
-			}
-			if size == 0 {
+			let part = &text[field.offset..field.round_end];
+			if self.detectors.len() > 1
+				&& matches!(
+					detector,
+					StreamingBuiltin::Ssn | StreamingBuiltin::CaSin | StreamingBuiltin::CreditCard
+				)
+				&& self.channels[&field.key]
+					.text
+					.member(field.detector_index)
+					.retained_len()
+					.checked_add(part.len())
+					.is_none_or(|n| n > working_limit)
+			{
 				return Err(error("built-in candidate text budget exceeded"));
 			}
 			let channel = self
@@ -437,21 +511,21 @@ impl CommittedChatInspection {
 				.get_mut(&field.key)
 				.expect("registered channel");
 			let blocked = match self.action {
-				VerifiedAction::Reject => {
-					channel
-						.text
-						.append_reject(&remaining[..size], working_limit, candidate_limit)?
-				},
+				VerifiedAction::Reject => channel
+					.text
+					.member_mut(field.detector_index)
+					.append_reject(part, working_limit, candidate_limit)?,
 				VerifiedAction::Mask => {
-					let edits =
-						channel
-							.text
-							.append_mask(&remaining[..size], working_limit, candidate_limit)?;
+					let edits = channel.text.member_mut(field.detector_index).append_mask(
+						part,
+						working_limit,
+						candidate_limit,
+					)?;
 					channel.insert_edits(
 						edits,
 						&mut self.edits,
 						self.max_fields,
-						self.detector.extends_components(),
+						detector.extends_components(),
 					)?;
 					false
 				},
@@ -460,6 +534,7 @@ impl CommittedChatInspection {
 				active.pending_channel = Some(PendingChannel {
 					key: field.key,
 					finishing: false,
+					detector_index: field.detector_index,
 				});
 			}
 			self.inspected_text = true;
@@ -468,9 +543,13 @@ impl CommittedChatInspection {
 				return Ok(Advance::Rejected);
 			}
 			self.resolve(field.key);
-			field.offset += size;
-			if field.offset == text.len() {
-				active.fields.pop_front();
+			field.detector_index += 1;
+			if field.detector_index == self.detectors.len() {
+				field.detector_index = 0;
+				field.offset = field.round_end;
+				if field.offset == text.len() {
+					active.fields.pop_front();
+				}
 			}
 		} else if let Some(key) = active.finished.pop_front() {
 			if self.finish_channel(key, &mut active.pending_channel)? {
@@ -513,35 +592,61 @@ impl CommittedChatInspection {
 		if channel.finished {
 			return Ok(false);
 		}
-		let before = channel.text.retained_len();
 		let candidate_limit = self.candidate_limit();
-		let working_limit = self.channel_budget(before)?;
-		let channel = self.channels.get_mut(&key).expect("registered channel");
-		match self.action {
-			VerifiedAction::Reject => {
-				if channel.text.finish_reject(working_limit, candidate_limit)? {
-					return Ok(true);
-				}
-			},
-			VerifiedAction::Mask => {
-				let edits = channel.text.finish_mask(working_limit, candidate_limit)?;
-				channel.insert_edits(
-					edits,
-					&mut self.edits,
-					self.max_fields,
-					self.detector.extends_components(),
-				)?;
-			},
+		// Canonical phone-last order leaves at most one asynchronous member. Other
+		// finishes are bounded detector operations; a phone row always resumes later.
+		for (index, detector) in self.detectors.iter().enumerate() {
+			let before = self.channels[&key].text.retained_len();
+			let budget = self.member_budget(key, index)?;
+			if self.detectors.len() > 1
+				&& matches!(
+					detector,
+					StreamingBuiltin::Ssn | StreamingBuiltin::CaSin | StreamingBuiltin::CreditCard
+				)
+				&& self.channels[&key].text.member(index).retained_len() > budget
+			{
+				return Err(error("built-in candidate text budget exceeded"));
+			}
+			let channel = self.channels.get_mut(&key).expect("registered channel");
+			match self.action {
+				VerifiedAction::Reject => {
+					if channel
+						.text
+						.member_mut(index)
+						.finish_reject(budget, candidate_limit)?
+					{
+						return Ok(true);
+					}
+				},
+				VerifiedAction::Mask => {
+					let edits = channel
+						.text
+						.member_mut(index)
+						.finish_mask(budget, candidate_limit)?;
+					channel.insert_edits(
+						edits,
+						&mut self.edits,
+						self.max_fields,
+						detector.extends_components(),
+					)?;
+				},
+			}
+			if channel.text.has_pending_work() {
+				*pending = Some(PendingChannel {
+					key,
+					finishing: true,
+					detector_index: index,
+				});
+			}
+			self.account_channel(key, before)?;
 		}
-		if channel.text.has_pending_work() {
-			*pending = Some(PendingChannel {
-				key,
-				finishing: true,
-			});
-		} else {
-			channel.finished = true;
+		if pending.is_none() {
+			self
+				.channels
+				.get_mut(&key)
+				.expect("registered channel")
+				.finished = true;
 		}
-		self.account_channel(key, before)?;
 		self.resolve(key);
 		Ok(false)
 	}
@@ -591,7 +696,7 @@ impl CommittedChatInspection {
 						&field.source,
 						&self.channels[&field.key].edits,
 						edit_positions.entry(field.key).or_default(),
-						self.detector.marker(),
+						self.detectors.single().expect("Mask singleton").marker(),
 						self.limit.saturating_sub(projected_bytes),
 					)? {
 						projected_bytes += projected.len();
