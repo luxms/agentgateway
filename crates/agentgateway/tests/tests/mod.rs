@@ -40,3 +40,5 @@ mod llm_streaming_mixed_guards;
 mod llm_buffered_remote;
 
 mod llm_buffered_responses;
+
+mod llm_streaming_responses;

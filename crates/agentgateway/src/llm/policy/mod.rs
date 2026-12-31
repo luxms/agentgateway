@@ -96,6 +96,7 @@ mod moderation;
 #[cfg(test)]
 mod multiguard_reference_tests;
 mod pii;
+mod responses_events;
 mod streaming_channel;
 mod streaming_chat;
 mod streaming_committed_chat;
@@ -107,6 +108,7 @@ mod streaming_mask_pipeline;
 mod streaming_phone;
 mod streaming_projection;
 mod streaming_replay;
+mod streaming_responses;
 pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
 pub(crate) use streaming_committed_chat::VerifiedAction;
 #[cfg(test)]
@@ -591,6 +593,8 @@ pub enum StreamingResponseGuardPlan {
 	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
 	/// Ordered mixed built-in guards, including Audit, on streamed Chat Completions.
 	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native Responses message fields, using the same ordered built-in engine.
+	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),
 	Buffered {
 		deadline: tokio::time::Instant,
 	},

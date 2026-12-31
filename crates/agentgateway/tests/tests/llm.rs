@@ -212,15 +212,50 @@ async fn llm_streaming_guard_preserves_choice_identity(
 }
 
 #[rstest::rstest]
-#[case::safe_native_response(false)]
-#[case::email_native_response(true)]
+#[case::safe_native_response(false, false)]
+#[case::email_native_response(true, false)]
+#[case::legacy_custom_safe(false, true)]
+#[case::legacy_custom_reject(true, true)]
 #[tokio::test]
-async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: bool) {
+async fn llm_streaming_guard_retains_native_responses_dispatch(
+	#[case] blocked: bool,
+	#[case] legacy: bool,
+) {
 	let wire = std::str::from_utf8(llm_body!("response/responses/stream.json")).unwrap();
 	let wire = if blocked {
 		wire.replace("Hello", "alice@example.com")
 	} else {
 		wire.to_owned()
+	};
+	// The historical permissive translation fixture ends with output:[], despite
+	// earlier completed items. Supply the actual terminal copies for protected
+	// native validation, preserving its tool exclusion and exact remaining wire.
+	let items: Vec<Value> = wire
+		.lines()
+		.filter_map(|line| line.strip_prefix("data: "))
+		.filter_map(|line| serde_json::from_str::<Value>(line).ok())
+		.filter(|value| value["type"] == "response.output_item.done")
+		.map(|value| value["item"].clone())
+		.collect();
+	assert_eq!(items.len(), 2);
+	let wire: String = wire
+		.split_inclusive('\n')
+		.map(|line| {
+			if let Some(payload) = line.strip_prefix("data: ")
+				&& let Ok(mut value) = serde_json::from_str::<Value>(payload)
+				&& value["type"] == "response.completed"
+			{
+				value["response"]["output"] = json!(items);
+				format!("data: {value}\n")
+			} else {
+				line.to_owned()
+			}
+		})
+		.collect();
+	let rule = if legacy {
+		json!({"pattern":r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"})
+	} else {
+		json!({"builtin":"email"})
 	};
 	let mock = wiremock::MockServer::start().await;
 	wiremock::Mock::given(wiremock::matchers::path_regex("/.*"))
@@ -245,7 +280,7 @@ async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: 
 				"routes": {"/v1/responses": "responses"},
 				"promptGuard": {
 					"streaming": "Enabled",
-					"response": [{"regex": {"action": "reject", "rules": [{"builtin": "email"}]}}]
+					"response": [{"regex": {"action": "reject", "rules": [rule]}}]
 				}
 			}
 		}))
@@ -264,7 +299,18 @@ async fn llm_streaming_guard_retains_native_responses_dispatch(#[case] blocked: 
 	let actual = read_body_raw(response.into_body()).await;
 	if blocked {
 		let actual = String::from_utf8(actual.to_vec()).unwrap();
-		assert!(actual.contains("guardrail_blocked"), "{actual}");
+		assert!(
+			actual.contains(if legacy {
+				"guardrail_blocked"
+			} else {
+				"guardrail_intervention"
+			}),
+			"{actual}"
+		);
+		if !legacy {
+			assert!(actual.contains("event: error"));
+			assert!(!actual.contains("response.completed"));
+		}
 		assert!(!actual.contains("alice@example.com"), "{actual}");
 	} else {
 		assert_eq!(actual.as_ref(), wire.as_bytes());

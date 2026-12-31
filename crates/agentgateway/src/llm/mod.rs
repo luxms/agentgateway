@@ -3611,14 +3611,16 @@ impl AIProvider {
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_) => false,
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_) => false,
 			policy::StreamingResponseGuardPlan::Windowed => true,
 		};
 		let verified_builtin = match &response_policies.streaming_prompt_guard {
 			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
 			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
-			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)) => {
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)) => {
 				let matches_policy = match plan {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
@@ -3632,13 +3634,22 @@ impl AIProvider {
 						policy::VerifiedBuiltinMaskGuards::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
-					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability) => {
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
 						policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard).as_ref()
 							== Some(capability)
 					},
 					_ => unreachable!(),
 				};
-				if input_format != InputFormat::Completions || !streaming || !matches_policy {
+				let format_matches = if matches!(
+					plan,
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+				) {
+					input_format == InputFormat::Responses
+				} else {
+					input_format == InputFormat::Completions
+				};
+				if !format_matches || !streaming || !matches_policy {
 					return Err(AIError::UnsupportedConversion(strng::literal!(
 						"invalid admitted incremental built-in guard policy"
 					)));
@@ -3722,7 +3733,12 @@ impl AIProvider {
 		};
 
 		let mut resp = if let Some((plan, guards, guard_log, original, context)) = verified_builtin {
-			translated.map(|body| {
+			translated.map(|mut body| {
+				let error_reporter = matches!(
+					&plan,
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+				)
+				.then(|| body.semantic_error_reporter());
 				body.transform_stream(|body| match plan {
 					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
 						GuardedSseBody::verified_builtin(
@@ -3777,6 +3793,20 @@ impl AIProvider {
 							context,
 							buffer,
 							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
+						GuardedSseBody::verified_responses_sequence(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+							error_reporter.expect("native response error reporter installed"),
 						)
 					},
 					_ => unreachable!(),

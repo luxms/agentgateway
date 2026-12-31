@@ -281,6 +281,11 @@ fn guardrail_blocked_sse_bytes(blocked: StreamingGuardrailOutcome) -> Bytes {
 	Bytes::from(format!("{name}data: {event}\n\n"))
 }
 
+fn native_error_sse(sequence: u64, code: &str, message: &str) -> Bytes {
+	let event = serde_json::json!({"type":"error", "sequence_number":sequence, "code":code, "message":message, "param":null});
+	Bytes::from(format!("event: error\ndata: {event}\n\n"))
+}
+
 type EvalFuture = Pin<
 	Box<
 		dyn Future<
@@ -677,6 +682,8 @@ pin_project! {
 		retention_limit: usize,
 		input: Option<Bytes>,
 		upstream_eof: bool,
+		native_responses: bool,
+		semantic_error_reporter: Option<agent_http::SemanticErrorReporter>,
 		retention: RetentionObserver,
 		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
@@ -985,6 +992,62 @@ impl GuardedSseBody {
 		buffer_limit: usize,
 		logger: Option<crate::llm::AmendOnDrop>,
 	) -> Self {
+		Self::configured_builtin_sequence(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+			false,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn verified_responses_sequence(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinSequence,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+		error_reporter: agent_http::SemanticErrorReporter,
+	) -> agent_http::RawBody {
+		let mut body = Self::configured_builtin_sequence(
+			inner,
+			guards,
+			capability,
+			client,
+			guardrail_log,
+			original,
+			llm,
+			buffer_limit,
+			logger,
+			true,
+		);
+		body.semantic_error_reporter = Some(error_reporter);
+		agent_http::RawBody::new(body)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn configured_builtin_sequence(
+		inner: agent_http::RawBody,
+		guards: Vec<ResponseGuard>,
+		capability: VerifiedBuiltinSequence,
+		client: PolicyClient,
+		guardrail_log: GuardrailLog,
+		original: Option<Arc<RequestSnapshot>>,
+		llm: Option<Arc<LLMContext>>,
+		buffer_limit: usize,
+		logger: Option<crate::llm::AmendOnDrop>,
+		native_responses: bool,
+	) -> Self {
 		let mut body = Self::configured(inner, Vec::new(), buffer_limit, logger, 0, true);
 		if guards.len() != capability.actions.len() {
 			body.state = GuardedBodyState::Failed(inspection_error(
@@ -992,7 +1055,15 @@ impl GuardedSseBody {
 			));
 			return body;
 		}
-		let inspection = match CommittedChatInspection::new_sequence(buffer_limit, capability) {
+		body.native_responses = native_responses;
+		if native_responses {
+			body.sse_decoder = SseDecoder::new(buffer_limit).with_event_type();
+		}
+		let inspection = match if native_responses {
+			CommittedChatInspection::new_responses_sequence(buffer_limit, capability)
+		} else {
+			CommittedChatInspection::new_sequence(buffer_limit, capability)
+		} {
 			Ok(inspection) => inspection,
 			Err(error) => {
 				body.state = GuardedBodyState::Failed(error);
@@ -1058,6 +1129,8 @@ impl GuardedSseBody {
 			retention_limit: limit.unwrap_or(0),
 			input: None,
 			upstream_eof: false,
+			native_responses: false,
+			semantic_error_reporter: None,
 			retention: RetentionObserver::default(),
 			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
@@ -1187,7 +1260,45 @@ impl http_body::Body for GuardedSseBody {
 				GuardedBodyState::Blocked(_) | GuardedBodyState::Failed(_) | GuardedBodyState::Done => {
 					let result = match std::mem::replace(this.state, GuardedBodyState::Done) {
 						GuardedBodyState::Blocked(blocked) => {
-							Some(Ok(Frame::data(guardrail_blocked_sse_bytes(blocked))))
+							if *this.native_responses {
+								let sequence = match this.engine {
+									InspectionEngine::Chat(chat) => chat.inspection.native_error_sequence(),
+									_ => None,
+								};
+								Some(match sequence {
+									Some(sequence) => {
+										let StreamingGuardrailOutcome::Blocked(body) = blocked;
+										Ok(Frame::data(native_error_sse(
+											sequence,
+											"guardrail_intervention",
+											&String::from_utf8_lossy(&body),
+										)))
+									},
+									None => Err(inspection_error("native error sequence overflow")),
+								})
+							} else {
+								Some(Ok(Frame::data(guardrail_blocked_sse_bytes(blocked))))
+							}
+						},
+						GuardedBodyState::Failed(error) if *this.native_responses => {
+							let sequence = match this.engine {
+								InspectionEngine::Chat(chat) => chat.inspection.native_error_sequence(),
+								_ => None,
+							};
+							Some(if let Some(sequence) = sequence {
+								// An immediate transport error could discard this native error frame.
+								// Report inspection failure to the managed owner, then finish HTTP normally.
+								if let Some(reporter) = this.semantic_error_reporter.as_ref() {
+									reporter.report(error);
+								}
+								Ok(Frame::data(native_error_sse(
+									sequence,
+									"response_inspection_failed",
+									"Response inspection failed",
+								)))
+							} else {
+								Err(error)
+							})
 						},
 						GuardedBodyState::Failed(error) => Some(Err(error)),
 						GuardedBodyState::Done => None,
@@ -1376,11 +1487,12 @@ impl http_body::Body for GuardedSseBody {
 								*this.consumed_bytes = this.held_wire.len();
 							}
 							let end = *this.wire_base + *this.consumed_bytes as u64;
-							if let Err(error) = chat.inspection.on_unit(
+							if let Err(error) = chat.inspection.on_typed_unit(
 								unit.frame,
 								end,
 								*this.consumed_bytes > previous_end,
 								final_unit,
+								this.sse_decoder.event_type(),
 							) {
 								*this.state = GuardedBodyState::Failed(error);
 								continue;
@@ -2961,5 +3073,7 @@ mod mask_guard_tests;
 #[cfg(test)]
 mod mixed_guard_tests;
 
+#[cfg(test)]
+mod responses_lifecycle_tests;
 #[cfg(test)]
 mod transport_eof_tests;

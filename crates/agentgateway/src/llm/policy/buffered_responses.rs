@@ -8,14 +8,12 @@ use agent_llm::types::responses::typed::{OutputItem, OutputMessageContent};
 use agent_llm::types::responses::{self};
 use agent_llm::{LLMResponse, LogContentFields, ResponseText, ResponseType};
 use bytes::{Bytes, BytesMut};
-use events::{Key, Kind, ResponsesEventState};
 use serde_json::Value;
 use tokio_util::codec::Decoder;
 
 use super::buffered_sse::{Event, Replay, collect_wire, replay};
+use super::responses_events::{Key, Kind, ResponsesEventState};
 use super::streaming_replay::bounded_json;
-
-mod events;
 
 fn error(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
@@ -93,10 +91,7 @@ where
 	}
 	protocol.finish()?;
 	let canonical = canonical.ok_or_else(|| error("buffered Responses has no terminal response"))?;
-	let response: responses::Response = serde_json::from_slice(&bounded_json(&canonical, limit)?)
-		.map_err(|_| error("invalid buffered Responses canonical response"))?;
-	let original: Value = serde_json::from_slice(&bounded_json(&response, limit)?)
-		.map_err(|_| error("invalid buffered Responses canonical response"))?;
+	let (response, original) = protocol.canonical(&canonical)?;
 	// Follow native ResponseType visitation order, including excluded tool text.
 	// This positional list is derived from the validated terminal structure, not arrival order.
 	let mut visitor_keys = Vec::new();
@@ -142,12 +137,6 @@ where
 				kind: Kind::ToolInput,
 			}),
 			_ => return Err(error("unsupported buffered Responses canonical item")),
-		}
-	}
-	// Typed decoding must not omit protected text from the original manifest.
-	for (key, field) in &protocol.channels {
-		if key.value(&original).as_str() != Some(field.text.as_str()) {
-			return Err(error("buffered Responses canonical field mapping changed"));
 		}
 	}
 	Ok(BufferedResponses {

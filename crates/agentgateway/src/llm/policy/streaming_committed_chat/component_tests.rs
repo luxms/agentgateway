@@ -100,7 +100,7 @@ fn finished_email_choice_retires_released_open_component_without_another_text_fi
 		inspection.edits, 1,
 		"release through the current end must retain an open email"
 	);
-	let channel = &inspection.channels[&(0, "content")];
+	let channel = &inspection.channels[&Key::Chat(0, "content")];
 	assert_eq!(channel.released, 5);
 	assert_eq!(channel.text.open_component_start(), Some(0));
 	let finish = serde_json::to_vec(
@@ -127,7 +127,7 @@ fn finished_email_choice_retires_released_open_component_without_another_text_fi
 		inspection.edits, 0,
 		"finish-only event must release the old slot"
 	);
-	let channel = &inspection.channels[&(0, "content")];
+	let channel = &inspection.channels[&Key::Chat(0, "content")];
 	assert_eq!(channel.text.open_component_start(), None);
 	assert!(channel.edits.is_empty());
 }

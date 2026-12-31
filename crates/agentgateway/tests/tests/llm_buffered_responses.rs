@@ -4,7 +4,7 @@ use agentgateway::llm::custom;
 use super::llm_streaming_ssn::provider;
 use crate::common::prelude::*;
 
-fn request() -> Vec<u8> {
+pub(super) fn request() -> Vec<u8> {
 	serde_json::to_vec(&json!({
 			"model": "replaceme",
 			"stream": true,
@@ -12,7 +12,7 @@ fn request() -> Vec<u8> {
 	}))
 	.unwrap()
 }
-fn response(text: &str, reason: Option<&str>) -> Value {
+pub(super) fn response(text: &str, reason: Option<&str>) -> Value {
 	json!({
 			"id": "resp_http",
 			"object": "response",
@@ -34,7 +34,7 @@ fn response(text: &str, reason: Option<&str>) -> Value {
 			}]
 	})
 }
-fn event(value: Value) -> bytes::Bytes {
+pub(super) fn event(value: Value) -> bytes::Bytes {
 	bytes::Bytes::from(format!(
 		"event: {}\ndata: {value}\n\n",
 		value["type"].as_str().unwrap()

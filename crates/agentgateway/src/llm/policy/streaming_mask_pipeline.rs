@@ -51,6 +51,7 @@ struct Pending {
 /// One stage operation can affect several owners, but only one configured guard.
 pub(super) struct GuardEffect {
 	pub(super) guard: usize,
+	pub(super) action: BuiltinGuardAction,
 	pub(super) event: Option<u64>,
 }
 
@@ -223,6 +224,17 @@ impl MaskPipeline {
 			allocation_context: (0, limit),
 		})
 	}
+	/// For an immutable channel, matching a configured Mask must reject without changing
+	/// the guard's identity. The caller first settles any earlier semantic Mask hit;
+	/// this conversion does not undo already-produced edits or prepared output.
+	pub(super) fn reject_masking(&mut self) {
+		for stage in &mut self.stages {
+			if stage.action == BuiltinGuardAction::Mask {
+				stage.action = BuiltinGuardAction::Reject;
+			}
+		}
+	}
+
 	pub(super) fn take_guard_effect(&mut self) -> Option<GuardEffect> {
 		self.effect.take()
 	}
@@ -474,6 +486,7 @@ impl MaskPipeline {
 				stage.scanner.deactivate(stage.scanner.observed());
 				self.effect = Some(GuardEffect {
 					guard: stage.guard,
+					action: stage.action,
 					event: None,
 				});
 			}
@@ -526,6 +539,7 @@ impl MaskPipeline {
 						stage.scanner.deactivate(stage.scanner.observed());
 						self.effect = Some(GuardEffect {
 							guard: stage.guard,
+							action: stage.action,
 							event: None,
 						});
 					}
@@ -620,6 +634,7 @@ impl MaskPipeline {
 				stage.scanner.deactivate(target);
 				self.effect = Some(GuardEffect {
 					guard: stage.guard,
+					action: stage.action,
 					event: None,
 				});
 			}
@@ -665,6 +680,7 @@ impl MaskPipeline {
 		if matched {
 			self.effect = Some(GuardEffect {
 				guard: self.stages[index].guard,
+				action: BuiltinGuardAction::Mask,
 				event: None,
 			});
 		}
@@ -877,6 +893,7 @@ impl MaskPipeline {
 		if let Some(event) = effect_event {
 			self.effect = Some(GuardEffect {
 				guard: self.stages[index].guard,
+				action: BuiltinGuardAction::Mask,
 				event: Some(event),
 			});
 		}
@@ -936,3 +953,6 @@ mod allocation_tests;
 
 #[cfg(test)]
 mod reservation_tests;
+
+#[cfg(test)]
+mod immutable_tests;

@@ -656,13 +656,22 @@ fn streaming_response_guard_plan(
 				if !streaming && input_format != InputFormat::Realtime {
 					return Ok(Plan::Disabled);
 				}
-				if input_format != InputFormat::Completions {
+				if !matches!(
+					input_format,
+					InputFormat::Completions | InputFormat::Responses
+				) {
 					return Err(ProxyError::AIRequest(llm::AIError::UnsupportedConversion(
 						strng::literal!(
-							"Incremental built-in masking supports streaming Chat Completions content and refusal only"
+							"Incremental built-in masking supports streaming Chat Completions and Responses messages only"
 						),
 					)));
 				}
+			}
+			if streaming
+				&& input_format == InputFormat::Responses
+				&& let Some(capability) = llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response)
+			{
+				return Ok(Plan::VerifiedResponsesBuiltinSequence(capability));
 			}
 			if streaming && input_format == InputFormat::Completions {
 				if let Some(capability) = guard.verified_builtin() {
@@ -4516,7 +4525,6 @@ mod tests {
 			Plan::Windowed
 		);
 		for format in [
-			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Realtime,
@@ -4608,7 +4616,14 @@ mod tests {
 			llm::InputFormat::Detect(None),
 		] {
 			assert_eq!(select(&guard, format, false).unwrap(), Plan::Disabled);
-			if format != llm::InputFormat::Completions {
+			if format == llm::InputFormat::Responses {
+				assert_eq!(
+					select(&guard, format, true).unwrap(),
+					Plan::VerifiedResponsesBuiltinSequence(
+						llm::policy::VerifiedBuiltinSequence::from_guards(&guard.response).unwrap()
+					)
+				);
+			} else if format != llm::InputFormat::Completions {
 				assert!(select(&guard, format, true).is_err());
 			}
 		}
@@ -4670,7 +4685,6 @@ mod tests {
 			)
 		);
 		for format in [
-			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Detect(None),
@@ -4742,7 +4756,6 @@ mod tests {
 					})
 				);
 				for format in [
-					llm::InputFormat::Responses,
 					llm::InputFormat::Messages,
 					llm::InputFormat::GenerateContent,
 					llm::InputFormat::Detect(None),
@@ -4795,7 +4808,6 @@ mod tests {
 			Plan::VerifiedChatBuiltin(guard.verified_builtin().unwrap())
 		);
 		for format in [
-			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Detect(None),
@@ -4852,7 +4864,6 @@ mod tests {
 			expected
 		);
 		for format in [
-			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Detect(None),
@@ -4906,7 +4917,6 @@ mod tests {
 			expected
 		);
 		for format in [
-			llm::InputFormat::Responses,
 			llm::InputFormat::Messages,
 			llm::InputFormat::GenerateContent,
 			llm::InputFormat::Detect(None),
@@ -4992,7 +5002,6 @@ mod tests {
 				Plan::VerifiedChatBuiltinSequence(_)
 			));
 			for format in [
-				llm::InputFormat::Responses,
 				llm::InputFormat::Messages,
 				llm::InputFormat::GenerateContent,
 				llm::InputFormat::Detect(None),
@@ -5023,6 +5032,59 @@ mod tests {
 				"Buffered requires its explicit deadline"
 			);
 		}
+	}
+
+	#[test]
+	fn native_responses_plan_preserves_builtin_actions_order_and_unsupported_controls() {
+		use llm::policy::{StreamingResponseGuardPlan as Plan, VerifiedBuiltinSequence};
+		for action in ["mask", "reject", "audit"] {
+			for detector in ["email", "phoneNumber", "creditCard", "ssn", "caSin"] {
+				let mut guard: PromptGuard = serde_json::from_value(serde_json::json!({
+					"streaming":"Enabled", "response":[
+						{"regex":{"action":action,"rules":[{"builtin":detector}]}},
+						{"regex":{"action":"audit","rules":[{"builtin":"email"}]}}
+					]
+				}))
+				.unwrap();
+				let select = |guard: &PromptGuard, streaming| {
+					super::streaming_response_guard_plan(
+						Some(guard),
+						llm::InputFormat::Responses,
+						streaming,
+						None,
+					)
+				};
+				let expected = Plan::VerifiedResponsesBuiltinSequence(
+					VerifiedBuiltinSequence::from_guards(&guard.response).unwrap(),
+				);
+				assert_eq!(select(&guard, true).unwrap(), expected);
+				assert_eq!(
+					select(&guard, false).unwrap(),
+					if action == "mask" {
+						Plan::Disabled
+					} else {
+						Plan::Windowed
+					}
+				);
+				guard.response.reverse();
+				if action != "audit" || detector != "email" {
+					assert_ne!(select(&guard, true).unwrap(), expected);
+				}
+				guard.streaming = PromptGuardStreamingMode::Disabled;
+				assert_eq!(select(&guard, true).unwrap(), Plan::Disabled);
+				guard.streaming = PromptGuardStreamingMode::Buffered;
+				assert!(
+					select(&guard, true).is_err(),
+					"Buffered still requires an explicit deadline"
+				);
+			}
+		}
+		let custom: PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"pattern":"secret.*end"}]}}]})).unwrap();
+		assert_eq!(
+			super::streaming_response_guard_plan(Some(&custom), llm::InputFormat::Responses, true, None)
+				.unwrap(),
+			Plan::Windowed
+		);
 	}
 
 	#[test]

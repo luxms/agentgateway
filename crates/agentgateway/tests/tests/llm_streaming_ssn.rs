@@ -56,7 +56,9 @@ pub(super) async fn provider(
 				)
 			}
 		});
-		let _ = hyper::server::conn::http1::Builder::new()
+		// Gateway upstream requests may retain the downstream HTTP version.
+		// Keep the same explicit body gate for both HTTP/1.1 and HTTP/2.
+		let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
 			.serve_connection(TokioIo::new(socket), service)
 			.await;
 	});

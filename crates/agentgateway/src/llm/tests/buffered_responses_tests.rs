@@ -13,14 +13,14 @@ use crate::store::LLMResponsePolicies;
 use crate::telemetry::log::GuardrailLog;
 use crate::telemetry::metrics::GuardrailAction;
 
-const B: usize = 65_536;
-fn rule(action: &str, builtin: &str) -> ResponseGuard {
+pub(super) const B: usize = 65_536;
+pub(super) fn rule(action: &str, builtin: &str) -> ResponseGuard {
 	serde_json::from_value(json!({"regex":{"action":action,"rules":[{"builtin":builtin}]},"rejection":{"status":451,"body":"native blocked"}})).unwrap()
 }
-fn terminal(output: Vec<Value>, incomplete: bool) -> Value {
+pub(super) fn terminal(output: Vec<Value>, incomplete: bool) -> Value {
 	json!({"id":"resp_native","object":"response","created_at":1,"model":"test-model","status":if incomplete {"incomplete"}else{"completed"},"output":output,"incomplete_details":if incomplete {json!({"reason":"max_output_tokens"})}else{Value::Null},"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}})
 }
-fn item(kind: &str, text: &str) -> Value {
+pub(super) fn item(kind: &str, text: &str) -> Value {
 	match kind {
 		"output_text" => {
 			json!({"type":"message","id":"item0","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[],"logprobs":null}]})
@@ -37,7 +37,13 @@ fn item(kind: &str, text: &str) -> Value {
 		_ => unreachable!(),
 	}
 }
-fn events(kind: &str, text: &str, cut: usize, mode: &str, incomplete: bool) -> (Vec<Value>, Value) {
+pub(super) fn events(
+	kind: &str,
+	text: &str,
+	cut: usize,
+	mode: &str,
+	incomplete: bool,
+) -> (Vec<Value>, Value) {
 	let complete = terminal(vec![item(kind, text)], incomplete);
 	let mut created = terminal(vec![], false);
 	created["status"] = json!("in_progress");
@@ -80,7 +86,7 @@ fn events(kind: &str, text: &str, cut: usize, mode: &str, incomplete: bool) -> (
 	}
 	(events, complete)
 }
-fn wire(events: &[Value], name: &str) -> Bytes {
+pub(super) fn wire(events: &[Value], name: &str) -> Bytes {
 	let mut s = String::from("\u{feff}: native control\r\n\r\n");
 	for event in events {
 		if name == "typed" {
@@ -92,7 +98,7 @@ fn wire(events: &[Value], name: &str) -> Bytes {
 	}
 	Bytes::from(s)
 }
-fn chunks(wire: &Bytes, one_byte: bool) -> Vec<Bytes> {
+pub(super) fn chunks(wire: &Bytes, one_byte: bool) -> Vec<Bytes> {
 	if one_byte {
 		(0..wire.len()).map(|i| wire.slice(i..i + 1)).collect()
 	} else {
@@ -108,7 +114,7 @@ async fn collect(
 	));
 	buffered_responses::collect(&mut body, limit).await
 }
-fn actions(log: &GuardrailLog) -> Vec<GuardrailAction> {
+pub(super) fn actions(log: &GuardrailLog) -> Vec<GuardrailAction> {
 	log
 		.load_clone()
 		.unwrap_or_default()
@@ -125,7 +131,7 @@ impl Drop for Owner {
 		self.seen.lock().unwrap().push(actions(&self.log));
 	}
 }
-async fn run(
+pub(super) async fn run(
 	client: &PolicyClient,
 	guards: Vec<ResponseGuard>,
 	parts: Vec<Bytes>,
@@ -170,7 +176,7 @@ async fn run(
 		)
 		.await
 }
-async fn oracle(
+pub(super) async fn oracle(
 	guards: &[ResponseGuard],
 	canonical: Value,
 ) -> (Value, Vec<GuardrailAction>, Option<u16>) {
@@ -203,7 +209,7 @@ async fn oracle(
 		reject.map(|r| r.status().as_u16()),
 	)
 }
-fn output_events(bytes: &Bytes) -> Vec<Value> {
+pub(super) fn output_events(bytes: &Bytes) -> Vec<Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.lines()

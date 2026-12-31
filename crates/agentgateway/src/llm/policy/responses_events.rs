@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::error;
+fn error(reason: &'static str) -> crate::http::Error {
+	crate::http::Error::new(std::io::Error::other(reason))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -61,19 +63,54 @@ impl Key {
 	}
 }
 #[derive(Clone, Copy)]
-enum Location {
+pub(super) enum Location {
 	Scalar(&'static str),
 	Part,
 	Item,
 	Response,
 }
+#[derive(Clone)]
 pub(super) struct Copy {
 	pub event: usize,
 	pub key: Key,
-	location: Location,
+	pub location: Location,
+	pub fresh: std::ops::Range<usize>,
+	pub source: std::ops::Range<u64>,
 	pub append: bool,
 }
+#[derive(Clone, Copy)]
+pub(super) struct Destination {
+	pub key: Key,
+	location: Location,
+}
 impl Copy {
+	pub(super) fn destination(&self) -> Destination {
+		Destination {
+			key: self.key,
+			location: self.location,
+		}
+	}
+	pub(super) fn set(&self, value: &mut Value, text: String) {
+		self.destination().set(value, text);
+	}
+}
+impl Destination {
+	pub(super) fn text<'a>(&self, value: &'a Value) -> &'a str {
+		let value = match self.location {
+			Location::Scalar(field) => &value[field],
+			Location::Part => &value["part"][self.key.kind.field()],
+			Location::Item => {
+				let item = &value["item"];
+				if self.key.kind.protected() {
+					&item[self.key.kind.list()][self.key.part][self.key.kind.field()]
+				} else {
+					&item[self.key.kind.field()]
+				}
+			},
+			Location::Response => self.key.value(&value["response"]),
+		};
+		value.as_str().expect("validated Responses copy text")
+	}
 	pub(super) fn set(&self, value: &mut Value, text: String) {
 		match self.location {
 			Location::Scalar(field) => value[field] = Value::String(text),
@@ -95,7 +132,7 @@ pub(super) struct Channel {
 	pub first: Option<usize>,
 	pub first_final: Option<usize>,
 	pub immutable: bool,
-	finalized: bool,
+	pub finalized: bool,
 	added: bool,
 	scalar_done: bool,
 	part_done: bool,
@@ -123,6 +160,7 @@ struct Item {
 pub(super) struct ResponsesEventState {
 	pub channels: BTreeMap<Key, Channel>,
 	pub copies: Vec<Copy>,
+	pub newly_immutable: Vec<Key>,
 	items: BTreeMap<usize, Item>,
 	ids: BTreeMap<String, usize>,
 	annotations: BTreeSet<(Key, usize)>,
@@ -142,6 +180,7 @@ impl ResponsesEventState {
 		Self {
 			channels: BTreeMap::new(),
 			copies: Vec::new(),
+			newly_immutable: Vec::new(),
 			items: BTreeMap::new(),
 			ids: BTreeMap::new(),
 			annotations: BTreeSet::new(),
@@ -157,6 +196,34 @@ impl ResponsesEventState {
 			max_copies: (limit / 16).max(1),
 		}
 	}
+	pub(super) fn take_copies(&mut self) -> Vec<Copy> {
+		std::mem::take(&mut self.copies)
+	}
+	pub(super) fn canonical(
+		&self,
+		value: &Value,
+	) -> Result<(agent_llm::types::responses::Response, Value), crate::http::Error> {
+		let response: agent_llm::types::responses::Response =
+			serde_json::from_slice(&super::streaming_replay::bounded_json(value, self.limit)?)
+				.map_err(|_| error("invalid buffered Responses canonical response"))?;
+		let original: Value = serde_json::from_slice(&super::streaming_replay::bounded_json(
+			&response, self.limit,
+		)?)
+		.map_err(|_| error("invalid buffered Responses canonical response"))?;
+		for (key, field) in &self.channels {
+			if key.value(&original).as_str() != Some(field.text.as_str()) {
+				return Err(error("buffered Responses canonical field mapping changed"));
+			}
+		}
+		Ok((response, original))
+	}
+
+	pub(super) fn next_sequence(&self) -> Option<u64> {
+		self
+			.sequence
+			.map_or(Some(0), |sequence| sequence.checked_add(1))
+	}
+
 	pub(super) fn done(&mut self) -> Result<(), crate::http::Error> {
 		if !self.terminal || self.done {
 			return Err(error("invalid buffered Responses DONE ordering"));
@@ -326,6 +393,7 @@ impl ResponsesEventState {
 			);
 		}
 		let channel = self.channels.get_mut(&key).expect("inserted channel");
+		let before = channel.text.len();
 		let suffix = if append {
 			if channel.finalized || self.items[&key.output].closed {
 				return Err(error("buffered Responses delta follows finalized field"));
@@ -347,7 +415,10 @@ impl ResponsesEventState {
 		if finalize && channel.first_final.is_none() {
 			channel.first_final = Some(self.copies.len());
 		}
-		channel.immutable |= self.items[&key.output].immutable;
+		if self.items[&key.output].immutable && !channel.immutable {
+			channel.immutable = true;
+			self.newly_immutable.push(key);
+		}
 		if !text.is_empty() && channel.first.is_none() {
 			channel.first = Some(self.copies.len());
 		}
@@ -355,6 +426,12 @@ impl ResponsesEventState {
 			event,
 			key,
 			location,
+			fresh: if append {
+				0..text.len()
+			} else {
+				before..text.len()
+			},
+			source: before as u64..channel.text.len() as u64,
 			append,
 		});
 		Ok(())
@@ -387,11 +464,11 @@ impl ResponsesEventState {
 		let key = Key { output, part, kind };
 		self.field(key, text, event, location, false, finalize)?;
 		if value.get("annotations").is_some_and(nonempty) {
-			self
-				.channels
-				.get_mut(&key)
-				.expect("observed field")
-				.immutable = true;
+			let field = self.channels.get_mut(&key).expect("observed field");
+			if !field.immutable {
+				field.immutable = true;
+				self.newly_immutable.push(key);
+			}
 		}
 		Ok(key)
 	}
@@ -463,12 +540,15 @@ impl ResponsesEventState {
 			);
 
 		let immutable = std::iter::once("encrypted_content")
-			.chain(super::super::chat_events::SIGNATURES)
+			.chain(super::chat_events::SIGNATURES)
 			.any(|key| value.get(key).is_some_and(nonempty));
 		if immutable {
 			self.items.get_mut(&output).expect("bound item").immutable = true;
-			for (_, channel) in self.channels.range_mut(item_fields(output)) {
-				channel.immutable = true;
+			for (key, channel) in self.channels.range_mut(item_fields(output)) {
+				if !channel.immutable {
+					channel.immutable = true;
+					self.newly_immutable.push(*key);
+				}
 			}
 		}
 		let mut seen = BTreeSet::new();
@@ -536,6 +616,7 @@ impl ResponsesEventState {
 		value: &Value,
 		event: usize,
 	) -> Result<Option<Value>, crate::http::Error> {
+		self.newly_immutable.clear();
 		if self.terminal || self.done {
 			return Err(error("buffered Responses data follows terminal response"));
 		}
@@ -744,8 +825,11 @@ impl ResponsesEventState {
 				{
 					return Err(error("invalid buffered Responses annotation index"));
 				}
-				if let Some(channel) = self.channels.get_mut(&key) {
+				if let Some(channel) = self.channels.get_mut(&key)
+					&& !channel.immutable
+				{
 					channel.immutable = true;
+					self.newly_immutable.push(key);
 				}
 			},
 			"response.output_text.delta"

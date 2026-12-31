@@ -24,7 +24,50 @@ use super::{
 	VerifiedBuiltinSequence,
 };
 
-type Key = (u64, &'static str);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+	Chat(u64, &'static str),
+	Responses(super::responses_events::Key),
+}
+enum Protocol {
+	Chat(ChatEventState),
+	Responses(Box<super::streaming_responses::ResponsesInspection>),
+}
+#[derive(Clone, Copy)]
+enum FieldLocation {
+	Chat {
+		choice: usize,
+		field: &'static str,
+	},
+	Responses {
+		destination: super::responses_events::Destination,
+		append: bool,
+	},
+}
+impl FieldLocation {
+	fn text<'a>(&self, value: &'a Value) -> &'a str {
+		match self {
+			Self::Chat { choice, field } => value["choices"][*choice]["delta"][*field]
+				.as_str()
+				.expect("classified Chat field"),
+			Self::Responses { destination, .. } => destination.text(value),
+		}
+	}
+	fn set(&self, value: &mut Value, text: String) {
+		match self {
+			Self::Chat { choice, field } => {
+				value["choices"][*choice]["delta"][*field] = Value::String(text)
+			},
+			Self::Responses { destination, .. } => destination.set(value, text),
+		}
+	}
+}
+struct ClassifiedField {
+	key: Key,
+	location: FieldLocation,
+	fresh: Range<usize>,
+	source: Option<Range<u64>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerifiedAction {
@@ -59,6 +102,7 @@ struct Channel {
 	pipeline_records: usize,
 	pipeline_edits: usize,
 	work_charge: usize,
+	first_mask_hit: Option<usize>,
 }
 
 impl Channel {
@@ -72,6 +116,7 @@ impl Channel {
 			pipeline_records: 0,
 			pipeline_edits: 0,
 			work_charge: 0,
+			first_mask_hit: None,
 		}
 	}
 	fn insert_edits(
@@ -110,7 +155,8 @@ impl Channel {
 
 struct EventField {
 	key: Key,
-	choice_position: usize,
+	location: FieldLocation,
+	fresh: Range<usize>,
 	source: Range<u64>,
 }
 
@@ -130,7 +176,8 @@ struct RetainedEvent {
 
 struct ActiveField {
 	key: Key,
-	choice_position: usize,
+	location: FieldLocation,
+	fresh: Range<usize>,
 	offset: usize,
 	round_end: usize,
 	detector_index: usize,
@@ -208,7 +255,12 @@ struct SequenceGuardLedger {
 	cleanup_current: Option<Key>,
 }
 impl SequenceGuardLedger {
-	fn observe(&mut self, guard: usize, event: Option<u64>) -> Result<(), crate::http::Error> {
+	fn observe(
+		&mut self,
+		guard: usize,
+		event: Option<u64>,
+		action: BuiltinGuardAction,
+	) -> Result<(), crate::http::Error> {
 		let evidence = self
 			.evidence
 			.get_mut(guard)
@@ -222,7 +274,7 @@ impl SequenceGuardLedger {
 					.map_or(event, |old| old.min(event)),
 			);
 		}
-		let changed = match self.capability.actions[guard] {
+		let changed = match action {
 			BuiltinGuardAction::Mask => false,
 			BuiltinGuardAction::Audit => first,
 			BuiltinGuardAction::Reject => {
@@ -251,7 +303,7 @@ impl SequenceGuardLedger {
 }
 
 pub(super) struct CommittedChatInspection {
-	protocol: ChatEventState,
+	protocol: Protocol,
 	action: VerifiedAction,
 	detectors: StreamingBuiltins,
 	ordered_mask: Option<Arc<[StreamingBuiltin]>>,
@@ -289,7 +341,7 @@ impl CommittedChatInspection {
 			"Mask requires one detector"
 		);
 		Self {
-			protocol: ChatEventState::new(Some(limit)),
+			protocol: Protocol::Chat(ChatEventState::new(Some(limit))),
 			action,
 			detectors,
 			ordered_mask: None,
@@ -432,6 +484,33 @@ impl CommittedChatInspection {
 		});
 		Ok(inspection)
 	}
+	pub(super) fn new_responses_sequence(
+		limit: usize,
+		capability: VerifiedBuiltinSequence,
+	) -> Result<Self, crate::http::Error> {
+		let mut inspection = Self::new_sequence(limit, capability)?;
+		let ledger = inspection.sequence.as_mut().expect("sequence constructor");
+		// A native Mask may still reject a future immutable field. This is the
+		// conservative abort-evidence boundary, not a change to configured action.
+		ledger.first_reject = ledger
+			.capability
+			.actions
+			.iter()
+			.position(|action| *action != BuiltinGuardAction::Audit);
+
+		inspection.protocol = Protocol::Responses(Box::new(
+			super::streaming_responses::ResponsesInspection::new(limit),
+		));
+		Ok(inspection)
+	}
+
+	pub(super) fn native_error_sequence(&self) -> Option<u64> {
+		match &self.protocol {
+			Protocol::Responses(native) => native.next_sequence(),
+			Protocol::Chat(_) => None,
+		}
+	}
+
 	pub(super) fn sequence_outcome(
 		&self,
 		index: usize,
@@ -443,7 +522,11 @@ impl CommittedChatInspection {
 			return None;
 		}
 		let evidence = &ledger.evidence[index];
-		let action = ledger.capability.actions[index];
+		let action = if ledger.candidate == Some(index) {
+			BuiltinGuardAction::Reject
+		} else {
+			ledger.capability.actions[index]
+		};
 		if completed {
 			return Some(if !evidence.hit {
 				GuardrailAction::Allow
@@ -455,7 +538,12 @@ impl CommittedChatInspection {
 				}
 			});
 		}
-		if ledger.first_reject.is_some_and(|first| index >= first) {
+		if ledger.first_reject.is_some_and(|first| {
+			index > first
+				|| (index == first
+					&& (!matches!(self.protocol, Protocol::Responses(_))
+						|| ledger.capability.actions[index] != BuiltinGuardAction::Mask))
+		}) {
 			return None;
 		}
 		match action {
@@ -634,7 +722,12 @@ impl CommittedChatInspection {
 				.iter()
 				.enumerate()
 				.all(|(index, action)| {
-					completed || (*action != BuiltinGuardAction::Reject && ledger.evidence[index].hit)
+					completed
+						|| (ledger.evidence[index].hit
+							&& match self.protocol {
+								Protocol::Responses(_) => *action == BuiltinGuardAction::Audit,
+								Protocol::Chat(_) => *action != BuiltinGuardAction::Reject,
+							})
 				})
 				.then_some(candidate);
 		}
@@ -721,7 +814,8 @@ impl CommittedChatInspection {
 			})
 	}
 
-	/// Admit exactly one decoder-confirmed unit. No later event is admitted while it is active.
+	/// Admit exactly one decoder-confirmed unit; the transport remains shared.
+	#[cfg(test)]
 	pub(super) fn on_unit(
 		&mut self,
 		frame: Option<SseFrame>,
@@ -729,40 +823,61 @@ impl CommittedChatInspection {
 		progress: bool,
 		final_unit: bool,
 	) -> Result<(), crate::http::Error> {
+		self.on_typed_unit(frame, wire_end, progress, final_unit, None)
+	}
+	pub(super) fn on_typed_unit(
+		&mut self,
+		frame: Option<SseFrame>,
+		wire_end: u64,
+		progress: bool,
+		final_unit: bool,
+		event_type: Option<&[u8]>,
+	) -> Result<(), crate::http::Error> {
 		debug_assert!(self.active.is_none());
 		if final_unit {
-			self.protocol.validate_eof()?;
+			match &self.protocol {
+				Protocol::Chat(protocol) => protocol.validate_eof()?,
+				Protocol::Responses(protocol) => protocol.validate_eof()?,
+			}
 			self.eof_validated = true;
 		}
 		if frame.is_none() && !progress {
 			return Ok(());
 		}
 		if self.events.len() >= self.max_events {
-			return Err(error("verified Chat pending event limit exceeded"));
+			return Err(error("verified stream pending event limit exceeded"));
 		}
 		let id = self.next_event;
-		self.next_event = self
-			.next_event
+		self.next_event = id
 			.checked_add(1)
-			.ok_or_else(|| error("verified Chat event offset overflow"))?;
+			.ok_or_else(|| error("verified stream event offset overflow"))?;
 		let mut fields = VecDeque::new();
 		let mut finished = VecDeque::new();
+		let mut wait_keys = Vec::new();
 		let mut terminal = false;
 		let mut value = None;
 		let mut mask = None;
 		match frame {
-			Some(SseFrame::TooLarge) => return Err(error("verified Chat SSE event exceeds its budget")),
-			Some(SseFrame::Event(data)) if data.as_ref() == b"[DONE]" => {
-				self.protocol.observe_done()?;
-				terminal = true;
+			Some(SseFrame::TooLarge) => {
+				return Err(error("verified stream SSE event exceeds its budget"));
+			},
+			Some(SseFrame::Event(data)) if data.as_ref() == b"[DONE]" => match &mut self.protocol {
+				Protocol::Chat(protocol) => {
+					protocol.observe_done()?;
+					terminal = true;
+				},
+				Protocol::Responses(protocol) => {
+					protocol.observe_done(event_type)?;
+					terminal = true;
+				},
 			},
 			Some(SseFrame::Event(data)) => {
 				if self.action == VerifiedAction::Mask && !self.suppressing() {
 					self.json_bytes = self
 						.json_bytes
 						.checked_add(data.len())
-						.filter(|bytes| *bytes <= self.wire_limit)
-						.ok_or_else(|| error("verified Chat retained JSON budget exceeded"))?;
+						.filter(|n| *n <= self.wire_limit)
+						.ok_or_else(|| error("verified stream retained JSON budget exceeded"))?;
 					mask = Some(MaskEvent {
 						value: None,
 						fields: Vec::new(),
@@ -770,91 +885,172 @@ impl CommittedChatInspection {
 					});
 				}
 				let parsed = super::streaming_json::from_slice(&data)
-					.map_err(|_| error("invalid verified Chat event JSON"))?;
-				let suppressed = self.suppressing();
+					.map_err(|_| error("invalid verified stream event JSON"))?;
 				let mask_fields_only = self
 					.sequence
 					.as_ref()
 					.map_or(self.action == VerifiedAction::Mask, |ledger| {
 						ledger.capability.has_mask
 					});
-				finished = self
-					.protocol
-					.observe_json(&parsed, self.max_choices, |text| {
-						if text.text.is_empty() {
-							return Ok(());
-						}
-						if mask_fields_only && !matches!(text.field, "content" | "refusal") {
-							return Err(error(
-								"incremental built-in masking does not support nonempty reasoning fields; use content and refusal",
-							));
-						}
-						let key = (text.choice_index, text.field);
-						if !self.channels.contains_key(&key) && self.channels.len() >= self.max_channels {
-							return Err(error("verified Chat channel limit exceeded"));
-						}
-						if self.associations >= self.max_fields {
-							return Err(error("verified Chat field association limit exceeded"));
-						}
-						let channel = match self.channels.entry(key) {
-							std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-							std::collections::btree_map::Entry::Vacant(entry) => {
-								let mut channel = Channel::new(self.detectors);
-								if let Some(order) = &self.reject_guards {
-									for (index, detector) in self.detectors.iter().enumerate() {
-										if !order.needed(detector) { channel.text.member_mut(index).deactivate(0); }
-									}
+				let mut classified = Vec::new();
+				match &mut self.protocol {
+					Protocol::Chat(protocol) => {
+						let choices = protocol.observe_json(&parsed, self.max_choices, |text| {
+                            if text.text.is_empty() { return Ok(()); }
+                            if mask_fields_only && !matches!(text.field, "content" | "refusal") { return Err(error("incremental built-in masking does not support nonempty reasoning fields; use content and refusal")); }
+                            classified.push(ClassifiedField {key: Key::Chat(text.choice_index, text.field),
+                                location: FieldLocation::Chat {choice: text.choice_position, field: text.field},
+                                fresh: 0..text.text.len(), source: None});
+                            Ok(())
+                        })?;
+						finished.extend(
+							choices
+								.into_iter()
+								.flat_map(|choice| FIELDS.map(|field| Key::Chat(choice, field))),
+						);
+					},
+					Protocol::Responses(protocol) => {
+						let (copies, is_terminal) = protocol.observe(&parsed, id, event_type)?;
+						terminal = is_terminal;
+						for native_key in protocol.newly_immutable() {
+							if let Some(channel) = self.channels.get_mut(&Key::Responses(*native_key)) {
+								if let Some(guard) = channel.first_mask_hit {
+									self.sequence.as_mut().expect("native sequence").observe(
+										guard,
+										None,
+										BuiltinGuardAction::Reject,
+									)?;
 								}
-								if let Some(ledger) = &self.sequence {
-                                    let mut pipeline = MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
-                                    while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| ledger.audit_hit(guard)) {}
-                                    channel.text = ChannelState::OrderedMask(Box::new(pipeline));
-                                } else if let Some(ledger) = &self.mask_guards {
-                                    channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new_guarded(
-										self.limit, &ledger.capability.stages)?));
-								} else if let Some(order) = &self.ordered_mask {
-									channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(self.limit, order.clone())?));
+								if let Some(pipeline) = channel.text.ordered_mask_mut() {
+									pipeline.reject_masking();
 								}
-								entry.insert(channel)
 							}
-						};
-						let end = channel
-							.text
-							.observed()
-							.checked_add(text.text.len() as u64)
-							.ok_or_else(|| error("verified Chat field offset overflow"))?;
-						if let Some(pipeline) = channel.text.ordered_mask_mut() {
-							pipeline.set_limits(self.max_fields.saturating_sub(self.pipeline_records - channel.pipeline_records),
-								self.max_fields.saturating_sub(self.edits - channel.pipeline_edits));
-							pipeline.register_event_field(end, id)?;
-							self.pipeline_records = self.pipeline_records - channel.pipeline_records + pipeline.record_count();
-							channel.pipeline_records = pipeline.record_count();
 						}
-						if let Some(mask) = &mut mask {
-							if self.retained_fields >= self.max_fields {
-								return Err(error("verified Chat retained field limit exceeded"));
+						for copy in copies {
+							if copy.finalized {
+								finished.push_back(Key::Responses(copy.key));
 							}
-							self.retained_fields += 1;
-							mask.fields.push(EventField {
-								key,
-								choice_position: text.choice_position,
-								source: channel.text.observed()..end,
+							if copy.source.end == 0 {
+								continue;
+							}
+							classified.push(ClassifiedField {
+								key: Key::Responses(copy.key),
+								location: FieldLocation::Responses {
+									destination: copy.copy,
+									append: copy.append,
+								},
+								fresh: copy.fresh,
+								source: Some(copy.source),
 							});
 						}
-						if !suppressed {
-							channel.waiters.push_back((end, id));
-							self.associations += 1;
+					},
+				}
+				for field in classified {
+					let key = field.key;
+					let text = &field.location.text(&parsed)[field.fresh.clone()];
+					if !self.channels.contains_key(&key) && self.channels.len() >= self.max_channels {
+						return Err(error("verified stream channel limit exceeded"));
+					}
+					if self.associations >= self.max_fields {
+						return Err(error(match self.protocol {
+							Protocol::Chat(_) => "verified Chat field association limit exceeded",
+							Protocol::Responses(_) => "verified Responses field association limit exceeded",
+						}));
+					}
+					let suppressed = self.suppressing();
+					let channel = match self.channels.entry(key) {
+						std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+						std::collections::btree_map::Entry::Vacant(entry) => {
+							let mut channel = Channel::new(self.detectors);
+							if let Some(order) = &self.reject_guards {
+								for (index, detector) in self.detectors.iter().enumerate() {
+									if !order.needed(detector) {
+										channel.text.member_mut(index).deactivate(0);
+									}
+								}
+							}
+							if let Some(ledger) = &self.sequence {
+								let mut pipeline =
+									MaskPipeline::new_sequence(self.limit, &ledger.capability.stages)?;
+								while !pipeline.reconcile_step(ledger.revision, ledger.candidate, |guard| {
+									ledger.audit_hit(guard)
+								}) {}
+								channel.text = ChannelState::OrderedMask(Box::new(pipeline));
+							} else if let Some(ledger) = &self.mask_guards {
+								channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new_guarded(
+									self.limit,
+									&ledger.capability.stages,
+								)?));
+							} else if let Some(order) = &self.ordered_mask {
+								channel.text = ChannelState::OrderedMask(Box::new(MaskPipeline::new(
+									self.limit,
+									order.clone(),
+								)?));
+							}
+							entry.insert(channel)
+						},
+					};
+					if let (Key::Responses(native_key), Protocol::Responses(native)) = (key, &self.protocol)
+						&& native.immutable(native_key)
+						&& let Some(pipeline) = channel.text.ordered_mask_mut()
+					{
+						pipeline.reject_masking();
+					}
+					let start = channel.text.observed();
+					let end = start
+						.checked_add(text.len() as u64)
+						.ok_or_else(|| error("verified stream field offset overflow"))?;
+					if field
+						.source
+						.as_ref()
+						.is_some_and(|source| source.start != start || source.end != end)
+					{
+						return Err(error("Responses fresh source disagrees with scanner"));
+					}
+					if !text.is_empty()
+						&& let Some(pipeline) = channel.text.ordered_mask_mut()
+					{
+						pipeline.set_limits(
+							self
+								.max_fields
+								.saturating_sub(self.pipeline_records - channel.pipeline_records),
+							self
+								.max_fields
+								.saturating_sub(self.edits - channel.pipeline_edits),
+						);
+						pipeline.register_event_field(end, id)?;
+						self.pipeline_records =
+							self.pipeline_records - channel.pipeline_records + pipeline.record_count();
+						channel.pipeline_records = pipeline.record_count();
+					}
+					if let Some(mask) = &mut mask {
+						if self.retained_fields >= self.max_fields {
+							return Err(error("verified stream retained field limit exceeded"));
 						}
+						self.retained_fields += 1;
+						mask.fields.push(EventField {
+							key,
+							location: field.location,
+							fresh: field.fresh.clone(),
+							source: start..end,
+						});
+					}
+					if !suppressed {
+						channel.waiters.push_back((end, id));
+						self.associations += 1;
+						wait_keys.push(key);
+					}
+					if !text.is_empty() {
 						fields.push_back(ActiveField {
 							key,
-							choice_position: text.choice_position,
+							location: field.location,
+							fresh: field.fresh,
 							offset: 0,
 							round_end: 0,
 							detector_index: 0,
 						});
-						Ok(())
-					})?
-					.into();
+					}
+				}
 				value = Some(parsed);
 			},
 			None => {},
@@ -865,21 +1061,21 @@ impl CommittedChatInspection {
 			RetainedEvent {
 				wire: self.last_wire_end..wire_end,
 				mask,
-				unresolved: if self.suppressing() { 0 } else { fields.len() },
+				unresolved: wait_keys.len(),
 				complete: !active,
 				terminal,
 			},
 		);
 		self.last_wire_end = wire_end;
+		for key in wait_keys {
+			self.resolve(key);
+		}
 		if active {
 			self.active = Some(ActiveEvent {
 				id,
 				value,
 				fields,
-				finished: finished
-					.into_iter()
-					.flat_map(|choice| FIELDS.map(|field| (choice, field)))
-					.collect(),
+				finished,
 				pending_channel: None,
 				finish_all: terminal,
 				last_finished: None,
@@ -995,8 +1191,15 @@ impl CommittedChatInspection {
 		let channel = self.channels.get_mut(&key).expect("registered channel");
 		if let Some(pipeline) = channel.text.ordered_mask_mut() {
 			if let Some(effect) = pipeline.take_guard_effect() {
+				if effect.action == BuiltinGuardAction::Mask {
+					channel.first_mask_hit = Some(
+						channel
+							.first_mask_hit
+							.map_or(effect.guard, |old| old.min(effect.guard)),
+					);
+				}
 				if let Some(ledger) = &mut self.sequence {
-					ledger.observe(effect.guard, effect.event)?;
+					ledger.observe(effect.guard, effect.event, effect.action)?;
 				} else if let Some(ledger) = &mut self.mask_guards {
 					let evidence = ledger
 						.evidence
@@ -1167,11 +1370,9 @@ impl CommittedChatInspection {
 				outcome = Advance::WorkYield;
 			}
 		} else if let Some(field) = active.fields.front_mut() {
-			let text =
-				active.value.as_ref().expect("data event")["choices"][field.choice_position]["delta"]
-					[field.key.1]
-					.as_str()
-					.expect("shared classifier checked field");
+			let text = &field
+				.location
+				.text(active.value.as_ref().expect("data event"))[field.fresh.clone()];
 			let remaining = &text[field.offset..];
 			let candidate_limit = self.candidate_limit();
 			let before = self.channels[&field.key].text.retained_len();
@@ -1471,10 +1672,11 @@ impl CommittedChatInspection {
 				let value = mask.value.as_mut().expect("completed Mask event owns JSON");
 				let mut projected_bytes = 0usize;
 				for field in &mask.fields {
-					let text = value["choices"][field.choice_position]["delta"][field.key.1]
-						.as_str()
-						.expect("validated field");
-					let projected = if let Some(pipeline) = self.channels[&field.key].text.ordered_mask() {
+					let original = field.location.text(value);
+					let text = &original[field.fresh.clone()];
+					let fresh_projection = if field.fresh.is_empty() {
+						None
+					} else if let Some(pipeline) = self.channels[&field.key].text.ordered_mask() {
 						let output =
 							pipeline.field_text(field.source.end, self.limit.saturating_sub(projected_bytes))?;
 						(output != text).then_some(output)
@@ -1488,10 +1690,32 @@ impl CommittedChatInspection {
 							self.limit.saturating_sub(projected_bytes),
 						)?
 					};
+					let projected = match (&mut self.protocol, field.location) {
+						(
+							Protocol::Responses(native),
+							FieldLocation::Responses {
+								destination,
+								append,
+							},
+						) => native.project(
+							super::streaming_responses::CopyView {
+								destination,
+								source: &field.source,
+								fresh: &field.fresh,
+								append,
+							},
+							value,
+							(!field.fresh.is_empty()).then(|| fresh_projection.as_deref().unwrap_or(text)),
+							self.limit.saturating_sub(projected_bytes),
+						)?,
+						_ => fresh_projection,
+					};
 					if let Some(projected) = projected {
-						projected_bytes += projected.len();
-						value["choices"][field.choice_position]["delta"][field.key.1] =
-							Value::String(projected);
+						projected_bytes = projected_bytes
+							.checked_add(projected.len())
+							.filter(|n| *n <= self.limit)
+							.ok_or_else(|| error("verified stream projected text budget exceeded"))?;
+						field.location.set(value, projected);
 						changed = true;
 					}
 				}
@@ -1547,7 +1771,9 @@ impl CommittedChatInspection {
 						.get_mut(&field.key)
 						.expect("retained field channel");
 					let before = channel.text.retained_len();
-					if let Some(pipeline) = channel.text.ordered_mask_mut() {
+					if !field.fresh.is_empty()
+						&& let Some(pipeline) = channel.text.ordered_mask_mut()
+					{
 						pipeline.release_field(field.source.end)?;
 					}
 					channel.released = field.source.end;
