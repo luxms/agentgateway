@@ -304,7 +304,7 @@ export function GuardrailsPage() {
 												{policy.streaming === 'Buffered'
 													? 'Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
 													: policy.streaming === 'Enabled'
-														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions, Responses and Messages. Chat Mask covers content/refusal; Responses checks supported reasoning and repeated copies; Messages checks text and visible thinking. Other policies use windows that can miss content across boundaries.'
+														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions, Responses, Messages and Gemini GenerateContent. Chat Mask covers content/refusal; Responses checks supported reasoning and repeated copies; Messages checks text and visible thinking; GenerateContent checks visible and thought text per candidate. Other policies use windows that can miss content across boundaries.'
 														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
 											</p>
 											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
@@ -455,7 +455,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	);
 	return index < 0
 		? null
-		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered SSN, Canadian SIN, credit-card, email or phone rules across messages guards, including mixed Mask, Reject and Audit. Policies containing Mask support Chat content/refusal, supported Responses fields and Messages text/thinking. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered SSN, Canadian SIN, credit-card, email or phone rules across messages guards, including mixed Mask, Reject and Audit. Policies containing Mask support Chat content/refusal, supported Responses fields, Messages text/thinking and GenerateContent visible/thought text. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
 }
 
 function StreamingGuardDrawer(props: {
@@ -585,14 +585,15 @@ function StreamingGuardDrawer(props: {
 				) : (
 					<StatusBanner state="warn" title="Streaming inspection limitations">
 						<p>
-							Enabled inspects Chat Completions, Responses and Messages incrementally when the
-							effective response policy contains only messages guards using built-in SSN, Canadian
-							SIN, credit-card, email or phone rules. Mask, Reject and Audit can be combined in
-							configured order across guards. Mask applies built-in rules in their configured order;
-							each later rule or guard inspects the preceding transformed text. Safe text is
-							released while unresolved candidates remain held. Reject and Audit without Mask also
-							cover simple reasoning fields. In Chat Completions, Mask supports content and refusal;
-							nonempty reasoning is rejected. Tools and copied Chat output fields are not covered.
+							Enabled inspects Chat Completions, Responses, Messages and Gemini GenerateContent
+							incrementally when the effective response policy contains only messages guards using
+							built-in SSN, Canadian SIN, credit-card, email or phone rules. Mask, Reject and Audit
+							can be combined in configured order across guards. Mask applies built-in rules in
+							their configured order; each later rule or guard inspects the preceding transformed
+							text. Safe text is released while unresolved candidates remain held. Reject and Audit
+							without Mask also cover simple reasoning fields. In Chat Completions, Mask supports
+							content and refusal; nonempty reasoning is rejected. Tools and copied Chat output
+							fields are not covered.
 						</p>
 						<p>
 							Responses inspection covers output text, refusal and supported reasoning/summary
@@ -609,6 +610,14 @@ function StreamingGuardDrawer(props: {
 							text stops the stream with an error; earlier delivered content cannot be recalled.
 							Tool inputs and redacted thinking are excluded. Pending text and retained metadata are
 							bounded; ordinary released text does not accumulate as complete history.
+						</p>
+						<p>
+							GenerateContent streaming inspection covers visible and thought text per candidate for
+							Gemini and Vertex Gemini, with SSE or JSON-array replies. Safe text can arrive before
+							completion. Signed or attributed text cannot be changed; incompatible metadata
+							arriving later stops the stream with an error. Released text is not retained as full
+							history. Tool and media payloads are preserved without inspection; streamed audio
+							transcripts and continuation protocols remain unsupported.
 						</p>
 						<p>
 							Guards keep configuration-order precedence. If a later Reject matches first, output

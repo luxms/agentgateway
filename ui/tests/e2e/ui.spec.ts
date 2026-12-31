@@ -2696,6 +2696,12 @@ for (const builtin of ['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber']) {
 			).toBeVisible();
 			await expect(page.getByText(/Signed or cited text cannot be changed/)).toBeVisible();
 			await expect(
+				page.getByText(/GenerateContent streaming inspection covers visible and thought text/)
+			).toBeVisible();
+			await expect(
+				page.getByText(/for Gemini and Vertex Gemini, with SSE or JSON-array replies/)
+			).toBeVisible();
+			await expect(
 				page.getByText(/ordinary released text does not accumulate as complete history/)
 			).toBeVisible();
 			await page.getByRole('button', { name: 'Save streaming inspection' }).click();
