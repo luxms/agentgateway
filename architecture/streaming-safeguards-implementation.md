@@ -22,9 +22,9 @@ Changes are developed and reviewed on a scoped `feat/` branch and published to t
 | Stage | Scope | Current status |
 | --- | --- | --- |
 | S1 | Containment and truthful diagnostics | Implemented and independently reviewed; local validation below, GitHub CI unreported |
-| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and one-guard ordered built-in Mask pipelines implemented; broader protocol/helper integration remains open |
+| S2 | Small protocol/channel/release helpers | Shared Chat validation, bounded scheduling, SSN/SIN/card/email/phone commitments, shared Reject-set scheduling, source-edit projection and one-guard ordered built-in Mask pipelines and pure Reject guard precedence implemented; broader protocol/helper integration remains open |
 | S3 | Explicit Buffered execution | Initial local Chat Completions cell implemented; broader remote-mutation coverage remains open |
-| S4 | Proven incremental built-ins and masks | Built-in Reject sets and ordered built-in content/refusal Mask rules in one messages guard implemented; multiple guards and reasoning mutation remain open |
+| S4 | Proven incremental built-ins and masks | Pure built-in Reject guard sequences and ordered built-in content/refusal Mask rules in one messages guard implemented; separate Mask/mixed-action guards and reasoning mutation remain open |
 | S5 | Additional protocols, tools and Realtime | Planned per capability cell |
 | S6 | Recognizer accuracy improvements | Separate follow-up work |
 
@@ -643,3 +643,53 @@ pnpm build
 Rust 1.100.0 was selected explicitly. All 19 Rust/test and two UI source hashes matched the final tested versions. UI gates used Node 26.13.0 and pnpm 12.18.0; repository pins are Node 26.15.0 and pnpm 12.29.0, so these are not claims of pinned-toolchain CI validation. No lockfile/toolchain change was made. PostgreSQL/Keycloak dependencies were not enabled; tests can skip internally beyond the seven ignored tests. The manual Phone timing probe remains ignored, and Cargo default members exclude `xtask` and fuzz packages. Browser configuration APIs were mocked. Architect and independent test engineer found no scoped source/test blocker. These are local checks; remote CI and deployment are separate evidence.
 
 Next work is multiple-response-guard ordering, rejection/logging precedence and its capability matrix, with custom/remote mutation, reasoning and native protocol coverage still separate. No automatic Buffered fallback is introduced. S2–S6 remain open; this increment does not publish upstream, merge a release branch or change production configuration.
+
+
+## S4 increment — Configured priority across Reject guards (SG-23)
+
+Complete/Buffered reference tests are isolated in [`18603b3b`](https://github.com/luxms/agentgateway/commit/18603b3b), runtime/admission/regressions in [`ba7fdd0f`](https://github.com/luxms/agentgateway/commit/ba7fdd0f), and UI guidance/persistence in [`60af8575`](https://github.com/luxms/agentgateway/commit/60af8575). Multiple messages-scope Regex Reject guards containing only the five reviewed built-ins now use committed inspection on streamed client Chat Completions. Existing singleton and ordered Mask execution stay separate. No schema, default or public streaming-mode change is introduced.
+
+The [multiple-guard contract](streaming-safeguards-multiple-guards.md) explains the unavoidable priority dependency. If a later Email guard matches now and an earlier SSN guard matches later, the configured SSN rejection must win. A first-observed-window result cannot preserve complete evaluation. SG-23 uses one canonical set of at most five scanners per channel and a guard-priority map, while retaining raw configured guard order and duplicates for distinct outcomes.
+
+A tentative later rejection suppresses client output and discards wire that will never be sent. It continues only the earlier detectors that can change the selected guard. Obsolete events and detector contexts retire one event or channel per scheduler step before further input; stable inactive slots preserve source offsets and pending finish continuations. The existing body, decoder, candidate budgets and Phone-row yield remain shared. This is bounded precedence scanning, not complete-response buffering. An endless provider can leave earlier negatives unresolved; existing optional timeouts and cancellation apply without a new implicit deadline.
+
+The final result records exactly the visited configured prefix: earlier Allows then the selected Reject, or every Allow on valid complete success. Repeated Regex guards retain separate entries and metrics. Valid empty completion follows complete evaluation and records each guard's Allow; existing singleton empty-response behavior is unchanged. A tentative finding has no public verdict if inspection fails or the client cancels before settlement. `[DONE]` alone does not finalize a later candidate while the transport remains open: valid EOF settles it, whereas a subsequent read/parser error leaves no invented guard outcome. Provider trailers are discarded on rejection.
+
+Raw guard metadata is checked at construction, including duplicate guards and empty responses. All scanner source remains within the existing shared budget; dead output is not retained for later replay. Discard offsets and retained-prefix bounds are checked. These are logical component limits, not RSS or a hard per-poll latency promise. Existing detector patterns and accuracy are unchanged.
+
+### SG-23 local validation — 2026-12-31
+
+| Gate | Result |
+| --- | --- |
+| New Rust coverage | **24 tests: 19 unit/body/admission/reference and five HTTP cases**, all passed |
+| Focused `multi` gate | **147 passed, 0 failed** across the selected default-member harnesses |
+| Corrected legacy admission assertion | **1 passed** in a separate focused check |
+| Repository default-member tests/benches/examples | **5,143 passed, 0 failed, 7 ignored**, 19 standard harnesses |
+| Gateway unit / integration harnesses | **3,165 / 525 passed** |
+| Repository formatting / diff whitespace | Passed |
+| All-target Clippy | Passed without warnings |
+| UI lint, typecheck, schema generation, Biome / unit tests | Passed / **53 tests** |
+| Selected streaming/Buffered browser cases | **28 passed** |
+| UI production build | Passed |
+
+Five reference tests invoke the actual complete and Buffered guard loop, checking whole-guard order, Mask/Audit interactions, field separation, rejection status/headers/CEL and per-guard metrics. They do not admit incremental mixed actions. Nine new body tests cover all five isolated positive detectors across guard rotations and duplicates, semantic/transport cuts, interleaved choice/content/refusal fields, raw metadata limits, over-buffer draining with observed retained high-water counts, cancellation and actual one-Phone-row-per-poll behavior. A Phone prefix survives pruning after a later Email finding. The final terminal test separately gates source EOF after DONE, read errors, malformed tails and trailers. Five admission/runtime/inheritance tests cover exact capability order and unsupported controls. Five actual HTTP cases verify delayed winner/CEL selection, long drains and progressive safe-prefix delivery.
+
+The first full run found one stale negative planner assertion that expected two built-in Reject guards to remain Windowed. It now asserts the new capability and retains a mixed Reject/Audit negative control; the complete suite was rerun. One browser wording assertion was updated for the newly documented capability. Clippy's large-variant warning was resolved by boxing the singleton guard payload, then revalidated. No runtime test failure was observed in the new focused cases.
+
+```sh
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast multi
+cargo test --locked --profile ci -p agentgateway --lib incremental_ssn_plan_selects_only_the_proven_response_cell
+cargo test --locked --profile ci --tests --benches --examples --no-fail-fast
+cargo clippy --locked --profile ci --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_fields
+cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true
+# From ui/:
+pnpm lint
+CI=true pnpm test:e2e --grep 'streaming guardrail|streaming response guard editor|buffered inspection|global Enabled masks|response guard editor permits masks'
+pnpm build
+```
+
+Rust 1.100.0 was explicitly selected; all 14 Rust/test source digests matched final full/Clippy validation, and both UI files matched their final gates. UI used Node 26.13.0/pnpm 12.18.0 rather than repository pins 26.15.0/12.29.0; no lockfile/toolchain change was made. PostgreSQL/Keycloak dependencies were not enabled, and some tests skip internally beyond the seven ignored cases. The manual Phone timing probe remains ignored. Default Cargo members exclude `xtask` and fuzz packages. Browser configuration APIs were mocked. GitHub CI remains unreported; these are local checks.
+
+No new explicit request-deadline-expiry test, reasoning-channel identity matrix or measured cleanup-channel-count-per-poll test was added here; those rely on existing shared-path coverage and source review. Actual Phone rows, retained component high-water bounds, tentative cancellation and post-DONE trailers/errors are newly exercised. Do not turn those distinct evidence scopes into a claim about every protocol or failure combination.
+
+Next: multiple pure built-in Mask guards with one flattened, guard-tagged SG-22 pipeline and a central outcome ledger, followed by mixed Mask/Reject/Audit reachability. The design now retains factual partial Mask evidence on termination without inventing earlier Allows, using earliest original-event witnesses rather than first discovery order. None of that subsequent admission is enabled by SG-23. Remote/custom mutations, reasoning mutation, native protocols, separate email-token integration and detector accuracy remain open. No upstream publication, branch merge, deployment or production configuration change belongs to this increment.

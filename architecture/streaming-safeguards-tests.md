@@ -375,3 +375,18 @@ The [ordered Mask contract](streaming-safeguards-ordered-masks.md) requires a re
 - UI persistence must preserve raw Mask order and duplicates, default/explicit Mask, complete effective-policy constraints and request masks. Existing custom-mask/multiple-guard negatives must remain meaningful after built-in composition becomes supported.
 
 Multiple response guards, custom/remote incremental mutations, reasoning masks, other native protocols and reversible token restoration remain separate gates. No automatic Buffered fallback is permitted.
+
+
+### Multiple built-in Reject guard precedence gate (SG-23)
+
+The [multiple-guard design](streaming-safeguards-multiple-guards.md) preserves configured guard order, not first-observed matching order. Only the pure built-in Reject slice is implemented here; Mask/Audit/mixed guards retain later acceptance gates.
+
+- Exercise the actual complete and Buffered evaluator as an oracle for selected rejection body/status/headers, CEL synthetic rejecting-guard context, configured outcome order and per-guard metrics. Separate guards of the same kind must remain separate entries; skipped guards have no entry. Reference-only Mask/Audit tests must not imply Enabled support.
+- For multiple Reject guards, an early later-guard finding cannot publish its rejection while an earlier guard might match future text or a different choice. Test both earlier-late-positive and earlier-clean-completion cases, and an immediate first-guard finding. Include all five detector types, raw guard duplicates and overlapping memberships.
+- Keep semantic cuts independent of HTTP partitions, choice and content/refusal/simple-reasoning identities, actual terminal completion and unchanged safe wire. Existing singleton and ordered Mask paths must remain unchanged. Compare raw configured order after effective global/model merges and runtime plan checks.
+- After a tentative finding, stop client content but continue only necessary earlier recognition. Stream well beyond the operation buffer budget, checking retained source, decoder and wire bounds. Retire dead detector state in bounded steps before further input; repeated configured guards must not duplicate Phone scan work. Each actual Phone row still yields.
+- Check parser/read/deadline errors, trailers and cancellation while precedence remains unresolved: no held original replay, no DONE leak and no fabricated final guard verdict. An already settled first-guard rejection may stop before unread future errors; do not claim complete-collection error equivalence for unread input.
+- Raw guard metadata must be checked before runtime ledger/outcome allocation even for valid empty responses. Test the exact two-guard bound and one byte below it. Valid empty completion records one Allow per configured guard; malformed input or cancellation does not.
+- Real HTTP must demonstrate early safe-prefix delivery, no later-candidate response before earlier settlement, selected CEL body, and long suppression/drain with an actual gateway policy. Browser persistence keeps guard order, duplicates and distinct rejection bodies while explaining possible verdict delay and no implicit Buffered fallback.
+
+These gates do not certify mixed guard mutation, remote services, native protocols, detector accuracy, process RSS or hard latency. Retain explicit scope and local-versus-CI evidence in the implementation plan.

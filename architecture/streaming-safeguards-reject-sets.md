@@ -1,7 +1,7 @@
 # Composing built-in Reject rules in one streamed guard
 
 > [!IMPORTANT]
-> This increment is implemented and locally validated as SG-19; final evidence is recorded in the implementation plan. It extends one messages-scope Regex guard under the YAML setting `streaming: Enabled` to any nonempty set of the five reviewed built-in detectors. It does not compose ordered masks or multiple guards. Buffered remains explicit.
+> This increment is implemented and locally validated as SG-19; final evidence is recorded in the implementation plan. It extends one messages-scope Regex guard under the YAML setting `streaming: Enabled` to any nonempty set of the five reviewed built-in detectors. SG-19 itself does not compose ordered masks or multiple guards; SG-22 adds ordered masks, and [SG-23](streaming-safeguards-multiple-guards.md) adds pure built-in Reject guard sequences with distinct configured outcomes. Buffered remains explicit.
 
 ## Semantics and admission
 

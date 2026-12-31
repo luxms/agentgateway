@@ -102,7 +102,7 @@ The implementation selects the phone engine for exactly one effective response g
 
 Reject inspects each choice’s `content`, `refusal`, `reasoning` and `reasoning_content` as independent channels. Mask supports `content` and `refusal`; nonempty reasoning terminates the operation without releasing that event. Mask uses the fixed `<PHONE_NUMBER>` marker and original-source edits through the existing projector. It does not restore original values. Tool payloads and vendor metadata remain outside messages scope.
 
-SG-22 also uses this unchanged per-stage proof in [ordered built-in masks](streaming-safeguards-ordered-masks.md). Other valid Enabled custom, Audit or multiple-guard policies retain the legacy window path and do not inherit this proof. Unsupported Enabled Mask combinations are rejected. Ordinary non-streaming phone recognition is unchanged. There is no new public setting, default or execution mode, and no automatic fallback to Buffered. [Buffered](streaming-safeguards-buffered.md) remains an explicit choice.
+SG-22 also uses this unchanged per-stage proof in [ordered built-in masks](streaming-safeguards-ordered-masks.md). SG-23 also shares this scanner across [multiple built-in Reject guards](streaming-safeguards-multiple-guards.md), retaining configured rejection order. Other valid Enabled custom, Audit or mixed-action guard policies retain the legacy window path and do not inherit this proof. Unsupported Enabled Mask combinations are rejected. Ordinary non-streaming phone recognition is unchanged. There is no new public setting, default or execution mode, and no automatic fallback to Buffered. [Buffered](streaming-safeguards-buffered.md) remains an explicit choice.
 
 ## Runtime acceptance gates
 

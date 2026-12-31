@@ -1,11 +1,11 @@
 # Incremental built-in response inspection
 
 > [!IMPORTANT]
-> The incremental capabilities on `feat/streaming-safeguards` are **built-in Reject or ordered Mask rules in one messages guard on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Custom regex, Audit and multiple response guards still use the legacy window implementation where supported; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
+> The incremental capabilities on `feat/streaming-safeguards` are **built-in Reject guards, or ordered Mask rules within one messages guard, on streamed Chat Completions**, locally validated in the implementation plan. Reject covers message text fields; Mask initially covers content and refusal only. Custom regex, Audit and other combinations of response guards still use the legacy window implementation where supported; unsupported Mask combinations are rejected. They do not inherit this capability's boundary guarantee. The [implementation plan](streaming-safeguards-implementation.md) records validation and remaining stages.
 
 ## Configuration and selection
 
-Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with exactly one effective response guard. YAML `action: reject` supports any nonempty combination of YAML `builtin: ssn`, `builtin: caSin`, `builtin: creditCard`, `builtin: email` and `builtin: phoneNumber` rules. YAML `action: mask` supports the same built-ins in their raw configured order, including duplicates. Each Mask rule inspects the preceding rule's transformed text; the default regex action remains Mask:
+Use the existing YAML setting `llm.policies.guardrails.streaming: Enabled` with messages-scope response guards. One or more pure built-in Reject guards are supported; Mask still requires exactly one effective response guard. YAML `action: reject` supports any nonempty combination of YAML `builtin: ssn`, `builtin: caSin`, `builtin: creditCard`, `builtin: email` and `builtin: phoneNumber` rules. YAML `action: mask` supports the same built-ins in their raw configured order, including duplicates. Each Mask rule inspects the preceding rule's transformed text; the default regex action remains Mask:
 
 ```yaml
 llm:
@@ -57,7 +57,7 @@ The engine selects the detector explicitly. Finite detectors use the stored patt
 > [!IMPORTANT]
 > Current Canadian SIN recognition has **no checksum validation**. This increment preserves that behavior, including matches such as `123456789` and `000-000-000`. Streaming correctness does not establish real-world identifier validity or improve detector accuracy. SSN issuance/number validation is also unchanged.
 
-To select SIN in the example above, set the sole rule to YAML `builtin: caSin`; choose YAML `action: mask` to replace matches with `<CA_SIN>`. For cards, use YAML `builtin: creditCard`, producing `<CREDIT_CARD>` with Mask. Current card patterns and checksum behavior are preserved; this is not an expansion of accepted card brands or lengths. Adding SSN and SIN to the same Reject guard is supported. Ordered built-in Mask rules within that same guard are supported. Custom Mask rules or masks combined with separate response guards require an explicit supported Buffered configuration; custom Reject/Audit or multiple-guard Enabled policies retain legacy window limitations.
+To select SIN in the example above, set the sole rule to YAML `builtin: caSin`; choose YAML `action: mask` to replace matches with `<CA_SIN>`. For cards, use YAML `builtin: creditCard`, producing `<CREDIT_CARD>` with Mask. Current card patterns and checksum behavior are preserved; this is not an expansion of accepted card brands or lengths. Adding SSN and SIN to the same Reject guard is supported. Ordered built-in Mask rules within that same guard are supported. Custom Mask rules or masks combined with separate response guards require an explicit supported Buffered configuration; custom Reject/Audit or mixed-action Enabled policies retain legacy window limitations.
 
 For each finite-detector channel the engine retains unresolved text and its actual preceding Unicode scalar. A match at the temporary end of an available delta remains provisional. A following letter, digit, underscore, combining mark or joiner can change the boundary decision. A genuine choice finish or `[DONE]` supplies a real end of text; transport EOF without semantic completion does not.
 
@@ -127,7 +127,7 @@ All member source retention shares `B`; it is not multiplied by the number of ru
 
 ## Review and tests
 
-The release gate compares incremental results with the unchanged complete selected recognizer and the Buffered path. It includes every supported identifier delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Phone additionally has complete-candidate oracle, true-prefix/compaction, workspace accounting and actual one-row-per-poll tests through terminal and cancellation paths. Ordered rule composition, reasoning masking and additional native protocols retain separate gates.
+The release gate compares incremental results with the unchanged complete selected recognizer and the Buffered path. It includes every supported identifier delta cut and HTTP byte split, Unicode left/right contexts, provisional ends, interleaved choices and fields, exact unchanged wire, progressive HTTP delivery, head-of-line retention, explicit budgets, terminal errors, cancellation and truthful guard outcomes. Phone additionally has complete-candidate oracle, true-prefix/compaction, workspace accounting and actual one-row-per-poll tests through terminal and cancellation paths. Separate Mask/Audit/mixed-guard composition, reasoning masking and additional native protocols retain separate gates.
 
 
 ## Ordered Mask resources and limits
@@ -137,3 +137,14 @@ Multiple built-in Mask rules use the same body/parser and each existing singleto
 Source slabs are copied in portions of at most 4,096 bytes. Later stages slice them or use static marker bytes. The global fragment count bounds retained slab backing by that count times 4,096 (sharing only reduces it); logical text bytes and allocator/RSS measurements are different quantities. Pending Card projection preserves replacement-tail headroom and can defer without mutation until the same scan drains. Only one Phone/Card operation is pending, and each actual Phone row still yields.
 
 SG-22 does not add multiple-guard verdict precedence, reasoning masks, custom/remote mutation, additional native protocols or reversible email-token restoration. Buffered stays an explicit YAML/UI mode; no failure selects it automatically.
+
+
+## Multiple Reject guards and verdict timing
+
+Multiple messages-scope guards containing only the reviewed built-in Reject rules share scanner work but keep configured guard order, rejection bodies and separate log entries. See the [multiple-guard contract](streaming-safeguards-multiple-guards.md). If a later Email guard finds a match before an earlier SSN guard, the response is known to be rejectable but the winning rejection is not yet settled: a later SSN must still select the earlier configured guard.
+
+The gateway stops releasing content after that tentative finding and discards output it will never send. It continues bounded inspection only for earlier guards that can affect the decision. This is not full-response buffering or an automatic switch to YAML `streaming: Buffered`. An earlier positive finding can settle immediately; earlier negative findings can require completion of all protected channels. An endless upstream may therefore leave the selected verdict pending; existing optional request/backend timeouts and client cancellation still apply, with no new default deadline.
+
+Only a settled winner or valid successful completion publishes ordered per-guard results. Errors or cancellation during precedence scanning do not fabricate a final rejection. Valid empty completion records Allow for each configured guard, matching complete evaluation; the existing singleton empty-stream behavior is unchanged. Raw duplicate guards count toward runtime metadata limits even when their scanners are shared. Guard conditions, discarded wire and required detector candidates remain subject to explicit component budgets.
+
+Separate Mask guards, mixed Mask/Reject/Audit chains, custom/remote guards and additional native protocols remain outside this new multiple-Reject capability. Complete/Buffered ordering tests for those combinations are reference evidence, not incremental admission.
