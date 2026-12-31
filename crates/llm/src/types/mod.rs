@@ -129,7 +129,8 @@ pub enum ContentScope {
 	/// Ordinary Completions guards inspect opaque encoded arguments as one string,
 	/// so a mask may produce invalid JSON. Supported streaming Chat tool guards instead inspect decoded JSON string values
 	/// and re-encode changed arguments: local rules in Buffered, or scoped built-in
-	/// sequences in Enabled. Messages and ToolInput can share ordered guards.
+	/// sequences in Enabled. Buffered native Responses also inspects decoded function
+	/// arguments and plain custom-tool input. Messages and ToolInput can share ordered guards.
 	/// Object keys and non-string values are not inspected.
 	ToolInput,
 }

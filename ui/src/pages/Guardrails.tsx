@@ -416,7 +416,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 			);
 		});
 		if (index >= 0)
-			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope; local Chat rules also support toolInput.`;
+			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope; local Chat and Responses rules also support toolInput.`;
 		const azureIndex = (policy.response ?? []).findIndex(
 			guard => 'azureContentSafety' in guard && !valueRecord(guard.azureContentSafety).analyzeText
 		);
@@ -580,6 +580,14 @@ function StreamingGuardDrawer(props: {
 							replacement requires one existing output-text part per changed message. Changed fields
 							are coalesced into an original text position and every later copy is updated
 							consistently.
+						</p>
+						<p>
+							For native Responses, local guards with YAML scope [toolInput] inspect decoded JSON
+							string values in function-call arguments and the plain input of custom tool calls.
+							Every delta and full snapshot copy is updated consistently. Keys and numeric tokens
+							are preserved; signed calls cannot be masked. Combine [messages, toolInput] or
+							separate guards in configured order. Hosted tools and remote toolInput inspection
+							remain unsupported. Incomplete function arguments must still be valid JSON.
 						</p>
 						<p>
 							Messages inspection covers text and visible thinking in independent content blocks.
