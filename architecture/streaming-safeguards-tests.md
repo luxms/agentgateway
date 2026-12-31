@@ -555,3 +555,29 @@ The [native tool contract](streaming-safeguards-responses-tools.md#n2-implementa
 Require item closure rather than parseable prefixes or scalar argument completion. Demonstrate unchanged-call progress and semantic-Mask terminal withholding, late direct/nested signature promotion after leaf retirement and suppression, both scope orders, exact every-copy replay, five built-ins/actions, strict decoded leaves and original numeric/no-op roots. Cancel during observed Card drain or Phone row work; length alone is not pending-work evidence. Verify true EOF/error/trailers and native H1/H2 error delivery.
 
 Budget witnesses must reach the intended resource: measure original/intermediate/final event sizes, leave piece-count headroom, and compare both tool orders with Buffered under whole/bytewise transport. Shared history uses actual concurrent owners in both directions, exact internal diagnostics, and a generous-limit positive control. A tool-first arrival order alone does not establish retained tool archive during later message projection. Final local gate: **5,687 passed, 0 failed, 7 ignored**; limitations are in the linked evidence.
+
+## RT1 — Realtime containment execution
+
+RT1 closes existing-path request-mutation, fragmented-message, response-copy and writer-lifetime defects (SG-42–SG-45). Its [contract](streaming-safeguards-realtime.md) keeps RT2 verified response release and ordered verdict settlement explicitly open. Explicit YAML `streaming: Buffered` remains supported for its admitted HTTP protocols; Realtime does not gain Buffered execution or response Mask.
+
+| Layer | Regression evidence |
+| --- | --- |
+| Complete message decoder | Four [decoder tests](../crates/agentgateway/src/parse/websocket/message.rs): every transport cut, mid-payload progress, fragmented UTF-8 with interleaved Ping, mask/continuation/control errors, truncated EOF, and raw-header exhaustion by empty fragments. |
+| Response state | Five [ledger tests](../crates/agentgateway/src/parse/websocket/realtime_response.rs): completed text retirement and full-copy reinspection, FIFO release endpoints, unbound blocked identity gaining a targeted cancellation without a second intervention, held prefix reconciliation, and initially absent audio transcript. |
+| Actual duplex peers | Nineteen [socket tests](../crates/agentgateway/src/parse/websocket/realtime_tests.rs) use an independent peer frame decoder. They assert actual upstream masks for all five built-ins, field boundaries/scopes/order, exact unchanged wire, strict JSON and buffer failures, response/channel isolation, every blocked terminal copy, residual/final-only inspection, precise cancellation, pending remote cancellation, audio exclusions, later copy reinspection, and saturated-output teardown. |
+| Remote request decisions | Local HTTP Webhook fixtures exercise valid mutation, changed message count/roles, duplicate/malformed/oversized responses, genuine HTTP 503 FailOpen, and local invalid-backend failure. Malformed mapping must neither forward original request content nor log Mask. One [moderation coverage test](../crates/agentgateway/src/llm/policy/moderation.rs) requires exactly one result per submitted field in the bounded path. |
+| Gateway HTTP upgrade | Ten [real HTTP 101 cases](../crates/agentgateway/tests/tests/llm_realtime.rs): request Mask/Audit/Reject/Disabled, targeted response cancellation and terminal-copy suppression, selected upgrade headers reaching Webhook, and four compression negotiation controls. Enabled protected upgrades strip the extension offer; Disabled/unguarded preserve it; unsolicited extensions fail before downstream 101 without a guard verdict. |
+
+Local final-source validation (2027-01-01, Mac local time):
+
+| Command / gate | Result |
+| --- | --- |
+| `cargo test --locked --profile ci --tests --benches --examples --no-fail-fast` | **5,726 passed, 0 failed, 7 ignored, 19 harnesses**; 39 additional regression cases. Passed again after lint-only cleanup. |
+| `cargo clippy --locked --profile ci --all-targets -- -D warnings -D clippy::disallowed_methods -D clippy::disallowed_fields` | Passed with warnings denied. |
+| `cargo fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,normalize_comments=true` | Passed. |
+| `cargo run --locked --profile ci -p xtask -- schema` | Passed; no generated schema diff. |
+| Final source identity | Rust 1.100.0 explicitly selected; recorded hashes cover 691 Rust/manifest files. Final hashes matched after all gates; no Rust/manifest drift. |
+
+Local artifacts: `/tmp/streaming-safeguards-rt1-final-tests.log`, `/tmp/streaming-safeguards-rt1-clippy-final.log`, `/tmp/streaming-safeguards-rt1-fmt-final.log`, `/tmp/streaming-safeguards-rt1-schema.log` and `/tmp/streaming-safeguards-rt1-final-source.json`. GitHub CI and deployment are separate evidence.
+
+These tests establish the exercised wire and lifecycle behavior. They do not establish live-provider compatibility, audio privacy, exhaustive RFC close-status validation, historical byte equality after retirement, hard RSS/CPU ceilings, or safe legacy-window release. A prior actual window Allow can remain in telemetry after a later protocol failure; zero-inspection failures must not invent an Allow. Optional PostgreSQL/Keycloak and live-cloud prerequisites were not enabled. This stage changes no UI source or public schema, and no new browser/deployment result is claimed.

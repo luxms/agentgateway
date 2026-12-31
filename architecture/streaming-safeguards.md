@@ -23,7 +23,7 @@ The proposed policy field remains `llm.policies.guardrails.streaming` in YAML, o
 | `Enabled` | Progressive inspection for explicitly supported detector/action/scope/protocol combinations. Reject/mask rules withhold unresolved sensitive candidates until their decision is stable. |
 | `Buffered` | Explicit bounded collection and whole-response inspection before returning headers or content, followed by sanitized SSE replay. Delays first byte until completion and evaluation. |
 
-The existing setting also gates Realtime WebSocket request and response guards. Disabled skips that guarded WebSocket path; ordinary HTTP request guards are independent. S1 does not repair Realtime terminal-copy or request-mutation gaps. Do not infer complete Realtime protection from enabling the setting.
+The existing setting also gates Realtime WebSocket request and response guards. Disabled skips that guarded WebSocket path; ordinary HTTP request guards are independent. S1 did not repair Realtime terminal-copy or request-mutation gaps. The subsequent [RT1 implementation](streaming-safeguards-realtime.md) addresses those existing paths, with passing local gates; it retains legacy response windows. Do not infer verified Realtime prefix protection from enabling the setting.
 
 There is no public best-effort mode, automatic enablement or silent fallback from Enabled to Buffered. Arbitrary regex and remote contextual guards are Buffered-only unless a separate contract establishes incremental commitment. Buffering does not automatically support arbitrary remote mutations: the result must be representable in the selected client protocol.
 
@@ -44,6 +44,8 @@ The incremental plans support one messages Regex Reject guard containing any non
 SG-37 adds explicit Buffered local Chat `toolInput` inspection through the [decoded argument contract](streaming-safeguards-chat-tools.md). It uses the same ordered guard loop, strict call identity and string-token replay, preserving untouched numeric lexemes and signed metadata. General regex remains eligible here. SG-40 adds [Buffered native Responses function/custom input](streaming-safeguards-responses-tools.md), sharing decoded JSON leaves and the existing native copy ledger. SG-38/39 separately admit Enabled built-in Chat sequences across messages and ToolInput through shared scoped stages and sealed-value jobs; other native client tool cells require separate gates. This does not change the ordinary opaque nonstreaming argument visitor or promise sanitized provider-content logs.
 
 SG-41 adds Enabled native Responses function/custom ToolInput through the [native tool contract](streaming-safeguards-responses-tools.md). It reuses the shared scoped pipeline; semantic Mask hits wait for terminal signature association, every copy is reconciled, and native message/tool transformed histories share a bound. Other native tool protocols and arbitrary incremental regex remain outside this capability.
+
+RT1 implements four existing Realtime repairs, with passing local execution gates: actual bounded native request mutations (SG-42), complete strict WebSocket messages and protected-only extension negotiation (SG-43), response-owned all-copy containment and targeted cancellation (SG-44), and scoped writer lifecycle with bounded teardown (SG-45). Completed text retires and later complete copies receive full reinspection. These changes do not add response Mask/Buffered, audio privacy or verified Realtime release frontiers; see the [contract and RT2 obligations](streaming-safeguards-realtime.md).
 
 ## Correctness invariants
 
@@ -92,7 +94,7 @@ Tool arguments form separate channels. Buffer a bounded complete JSON value unti
 
 Terminal snapshots must agree with previously inspected content where the protocol promises that agreement. Rebuild from canonical protected content when possible; otherwise evaluate the bounded snapshot and verify consistency. Include retained canonical content in budgets. Never strip a signature to permit mutation.
 
-Realtime has its own response-ID lifecycle. A block remains in force through text-done and aggregate response-done events; do not forward raw terminal output after blocking a delta. Allow only safe terminal metadata. Request masks must change the actual outgoing frame. Unsupported mutations fail before the relevant upstream operation; do not assume the SSE engine alone solves WebSocket behavior.
+Realtime has its own response-ID lifecycle. RT1 keeps a block in force through text-done and aggregate response-done events and suppresses the whole blocked terminal payload. Allowed full copies receive inspection; completed histories retire and later complete copies are reinspected without claiming lifetime byte equality. Request masks change actual native outgoing fields, and unrepresentable mutations fail before forwarding. Local test, lint, formatting and schema gates passed. RT2 must still replace legacy window release and future-guard precedence; the SSE engine alone does not establish those WebSocket guarantees.
 
 ## Tokenization integration boundary
 
