@@ -6,83 +6,220 @@ use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http_body_util::BodyDataStream;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio_util::codec::Decoder;
 
-use super::pii;
+use super::recognizers;
 use super::streaming_replay::{LimitedWriter, replace_data};
 use crate::llm::AIError;
 use crate::llm::types::{RequestType, ResponseType};
-use crate::*;
 
-#[apply(schema!)]
+/// Per-recognizer reversible tokenization. Omitted keys inherit from a broader scope.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(transparent)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Tokenization {
-	/// Replace standard email addresses in Chat Completions text with request-scoped tokens and restore them in replies, including streams.
-	#[serde(
-		default,
-		deserialize_with = "deserialize_email",
-		skip_serializing_if = "Option::is_none"
-	)]
-	#[cfg_attr(feature = "schema", schemars(with = "bool"))]
-	pub email: Option<bool>,
+	pub recognizers: BTreeMap<String, bool>,
 }
 
-fn deserialize_email<'de, D: Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
-	bool::deserialize(de).map(Some)
+impl<'de> Deserialize<'de> for Tokenization {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = Tokenization;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("a map of recognizer IDs to booleans")
+			}
+			fn visit_map<M: serde::de::MapAccess<'de>>(
+				self,
+				mut map: M,
+			) -> Result<Self::Value, M::Error> {
+				let mut recognizers = BTreeMap::new();
+				while let Some((id, enabled)) = map.next_entry::<String, bool>()? {
+					if recognizers.insert(id.clone(), enabled).is_some() {
+						return Err(serde::de::Error::custom(format!(
+							"duplicate tokenization recognizer '{id}'"
+						)));
+					}
+				}
+				Ok(Tokenization { recognizers })
+			}
+		}
+		deserializer.deserialize_map(Visitor)
+	}
 }
 
-pub struct EmailTokens {
-	prefix: String,
-	values: Vec<String>,
+impl Tokenization {
+	pub fn any_enabled(&self) -> bool {
+		self.recognizers.values().any(|enabled| *enabled)
+	}
+
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		recognizers::validate_registry()?;
+		for (id, enabled) in &self.recognizers {
+			let descriptor = recognizers::descriptor(id).ok_or_else(|| {
+				format!("tokenization recognizer '{id}' is not compiled into this gateway")
+			})?;
+			if *enabled && descriptor.tokenization.is_none() {
+				return Err(format!("recognizer '{id}' does not support tokenization"));
+			}
+		}
+		Ok(())
+	}
+
+	/// Apply only explicitly configured keys, preserving unrelated inherited values.
+	pub(crate) fn overlay(&mut self, overrides: Self) {
+		self.recognizers.extend(overrides.recognizers);
+	}
 }
 
-impl std::fmt::Debug for EmailTokens {
+struct TokenValue {
+	tag: &'static str,
+	original: String,
+}
+
+/// Request-owned storage shared by every tokenizing recognizer. Recognizers
+/// return ranges; the provider sees issued markers, never the original-value map.
+pub struct TokenStore {
+	nonce: String,
+	prefixes: BTreeMap<&'static str, String>,
+	values: Vec<TokenValue>,
+	indices: HashMap<(&'static str, String), usize>,
+}
+
+impl std::fmt::Debug for TokenStore {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("EmailTokens")
+		f.debug_struct("TokenStore")
 			.field("count", &self.values.len())
 			.finish_non_exhaustive()
 	}
 }
 
-impl EmailTokens {
-	pub fn tokenize(req: &mut impl RequestType) -> Result<Arc<Self>, AIError> {
-		let mut tokens = Self {
-			prefix: format!("<AGW_EMAIL_{}_", uuid::Uuid::new_v4().simple()),
+impl TokenStore {
+	fn new() -> Self {
+		Self {
+			nonce: uuid::Uuid::new_v4().simple().to_string(),
+			prefixes: BTreeMap::new(),
 			values: Vec::new(),
-		};
-		let mut indices = HashMap::<String, usize>::new();
-		let mut overflow = false;
-		req.visit_text_mut(&mut |_, text| {
-			let mut output = String::new();
-			let mut end = 0;
-			for found in pii::recognizer(pii::EMAIL.as_ref(), text) {
-				let email = &text[found.start..found.end];
-				let index = if let Some(index) = indices.get(email) {
-					*index
-				} else {
-					if tokens.values.len() == 4096 {
-						overflow = true;
-						return;
-					}
-					let index = tokens.values.len();
-					tokens.values.push(email.to_owned());
-					indices.insert(email.to_owned(), index);
-					index
-				};
-				output.push_str(&text[end..found.start]);
-				output.push_str(&format!("{}{index}>", tokens.prefix));
-				end = found.end;
+			indices: HashMap::new(),
+		}
+	}
+
+	fn issue(&mut self, tag: &'static str, original: &str) -> Result<String, AIError> {
+		// Tags are registry-owned; keep this boundary defensive for future adapters.
+		if !recognizers::valid_token_tag(tag) {
+			return Err(AIError::UnsupportedContent);
+		}
+		let key = (tag, original.to_owned());
+		let index = if let Some(index) = self.indices.get(&key) {
+			*index
+		} else {
+			if self.values.len() == 4096 {
+				return Err(AIError::RequestTooLarge);
 			}
-			if end != 0 {
-				output.push_str(&text[end..]);
-				*text = output;
+			let index = self.values.len();
+			self.values.push(TokenValue {
+				tag,
+				original: original.to_owned(),
+			});
+			self.indices.insert(key, index);
+			index
+		};
+		let prefix = self
+			.prefixes
+			.entry(tag)
+			.or_insert_with(|| format!("<AGW_TOKEN_{tag}_{}_", self.nonce));
+		Ok(format!("{prefix}{index}>"))
+	}
+
+	pub fn tokenize(
+		req: &mut impl RequestType,
+		configuration: &Tokenization,
+	) -> Result<Arc<Self>, AIError> {
+		configuration
+			.validate()
+			.map_err(|_| AIError::UnsupportedContent)?;
+		let mut active = Vec::new();
+		for (id, enabled) in &configuration.recognizers {
+			if !enabled {
+				continue;
+			}
+			let descriptor = recognizers::descriptor(id).ok_or(AIError::UnsupportedContent)?;
+			let tag = descriptor
+				.tokenization
+				.ok_or(AIError::UnsupportedContent)?
+				.tag;
+			let recognizer = recognizers::get_by_id(id).ok_or(AIError::UnsupportedContent)?;
+			active.push((tag, recognizer));
+		}
+		let mut tokens = Self::new();
+		let mut failure = None;
+		req.visit_text_mut(&mut |_, text| {
+			if failure.is_some() {
+				return;
+			}
+			match tokens.tokenize_text(text, &active) {
+				Ok(Some(output)) => *text = output,
+				Ok(None) => {},
+				Err(error) => failure = Some(error),
 			}
 		});
-		if overflow {
-			return Err(AIError::RequestTooLarge);
+		if let Some(error) = failure {
+			return Err(error);
 		}
 		Ok(Arc::new(tokens))
+	}
+
+	fn tokenize_text(
+		&mut self,
+		text: &str,
+		active: &[(&'static str, &dyn recognizers::Recognizer)],
+	) -> Result<Option<String>, AIError> {
+		// Inspect original text with every recognizer, never generated markers.
+		let mut spans = Vec::new();
+		for (priority, (tag, recognizer)) in active.iter().enumerate() {
+			let findings: Vec<recognizers::RecognizerResult> = recognizer.recognize(text);
+			for found in findings {
+				if found.start >= found.end
+					|| found.end > text.len()
+					|| !text.is_char_boundary(found.start)
+					|| !text.is_char_boundary(found.end)
+				{
+					return Err(AIError::UnsupportedContent);
+				}
+				spans.push((found.start, priority, found.end, *tag));
+			}
+		}
+		// Resolve exact duplicates deterministically, but reject partial overlaps:
+		// skipping a finding could expose its otherwise unprotected suffix.
+		spans.sort_unstable();
+		let mut previous = None;
+		for &(start, _, stop, _) in &spans {
+			if let Some((previous_start, previous_stop)) = previous
+				&& start < previous_stop
+				&& (start, stop) != (previous_start, previous_stop)
+			{
+				return Err(AIError::UnsupportedContent);
+			}
+			previous = Some((start, stop));
+		}
+		let mut output = String::new();
+		let mut end = 0;
+		for (start, _, stop, tag) in spans {
+			if start < end {
+				continue;
+			}
+			let token = self.issue(tag, &text[start..stop])?;
+			output.push_str(&text[end..start]);
+			output.push_str(&token);
+			end = stop;
+		}
+		if end == 0 {
+			return Ok(None);
+		}
+		output.push_str(&text[end..]);
+		Ok(Some(output))
 	}
 
 	pub fn restore_response(&self, response: &mut dyn ResponseType) {
@@ -97,36 +234,52 @@ impl EmailTokens {
 		let input = std::mem::take(pending) + text;
 		let mut rest = input.as_str();
 		let mut output = String::new();
-		while let Some(start) = rest.find(&self.prefix) {
+		while let Some((start, tag, prefix)) = self
+			.prefixes
+			.iter()
+			.filter_map(|(tag, prefix)| rest.find(prefix).map(|start| (start, *tag, prefix)))
+			.min_by_key(|(start, _, _)| *start)
+		{
 			output.push_str(&rest[..start]);
 			rest = &rest[start..];
-			let tail = &rest[self.prefix.len()..];
+			let tail = &rest[prefix.len()..];
 			let digits_end = tail.bytes().take_while(u8::is_ascii_digit).count();
 			let suffix = &tail[digits_end..];
 			if digits_end > 0 && suffix.starts_with('>') {
 				let digits = &tail[..digits_end];
-				let size = self.prefix.len() + digits_end + 1;
+				let size = prefix.len() + digits_end + 1;
 				let value = digits
 					.parse::<usize>()
 					.ok()
 					.filter(|index| index.to_string() == digits)
-					.and_then(|index| self.values.get(index));
-				output.push_str(value.map(String::as_str).unwrap_or(&rest[..size]));
+					.and_then(|index| self.values.get(index))
+					.filter(|value| value.tag == tag);
+				output.push_str(
+					value
+						.map(|value| value.original.as_str())
+						.unwrap_or(&rest[..size]),
+				);
 				rest = &rest[size..];
 			} else if !finished && digits_end <= 20 && suffix.is_empty() {
 				pending.push_str(rest);
 				return output;
 			} else {
-				output.push_str(&rest[..self.prefix.len()]);
+				output.push_str(&rest[..prefix.len()]);
 				rest = tail;
 			}
 		}
 		let hold = if finished {
 			0
 		} else {
-			(1..self.prefix.len())
-				.rev()
-				.find(|&n| rest.ends_with(&self.prefix[..n]))
+			self
+				.prefixes
+				.values()
+				.filter_map(|prefix| {
+					(1..prefix.len())
+						.rev()
+						.find(|&n| rest.ends_with(&prefix[..n]))
+				})
+				.max()
 				.unwrap_or(0)
 		};
 		output.push_str(&rest[..rest.len() - hold]);
@@ -239,7 +392,7 @@ enum Channel {
 }
 
 struct StreamTokens {
-	tokens: Arc<EmailTokens>,
+	tokens: Arc<TokenStore>,
 	pending: BTreeMap<(u64, Channel), String>,
 }
 
@@ -373,6 +526,10 @@ impl StreamTokens {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-email"))]
 #[path = "tokenization_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "token_store_tests.rs"]
+mod store_tests;

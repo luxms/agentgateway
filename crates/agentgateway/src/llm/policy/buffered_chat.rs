@@ -418,7 +418,7 @@ fn changed_fields(
 	Ok(changes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-ssn"))]
 mod tests;
 
 #[cfg(test)]

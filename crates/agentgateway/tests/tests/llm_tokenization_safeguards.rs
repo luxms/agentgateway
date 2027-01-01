@@ -71,12 +71,12 @@ fn issued_token(body: &[u8]) -> String {
 		.strip_suffix(" 世界")
 		.unwrap();
 	assert!(
-		token.starts_with("<AGW_EMAIL_") && token.ends_with("_0>"),
+		token.starts_with("<AGW_TOKEN_EMAIL_") && token.ends_with("_0>"),
 		"{token}"
 	);
 	assert_eq!(
 		token.len(),
-		"<AGW_EMAIL_00000000000000000000000000000000_0>".len()
+		"<AGW_TOKEN_EMAIL_00000000000000000000000000000000_0>".len()
 	);
 	token.to_owned()
 }
@@ -146,7 +146,7 @@ async fn tokenization_safeguards_restore_real_issued_token_at_every_marker_split
 		.mount(&mock)
 		.await;
 	let (_bind, io) = gateway(*mock.address(), guards(mode)).await;
-	let marker_len = "<AGW_EMAIL_00000000000000000000000000000000_0>".len();
+	let marker_len = "<AGW_TOKEN_EMAIL_00000000000000000000000000000000_0>".len();
 	for cut in 0..=marker_len {
 		split.store(cut, Ordering::SeqCst);
 		let response = RequestBuilder::new(Method::POST, "http://lo/v1/chat/completions")
@@ -162,7 +162,7 @@ async fn tokenization_safeguards_restore_real_issued_token_at_every_marker_split
 		let (wire, failed) = collect(response.into_body()).await;
 		assert!(!failed, "{mode}, marker cut {cut}");
 		assert_eq!(content(&wire), ORIGINAL, "{mode}, marker cut {cut}");
-		assert!(!String::from_utf8_lossy(&wire).contains("AGW_EMAIL"));
+		assert!(!String::from_utf8_lossy(&wire).contains("AGW_TOKEN_EMAIL"));
 		assert!(wire.ends_with(DONE));
 	}
 	assert_eq!(
@@ -360,7 +360,7 @@ async fn tokenization_safeguards_progress_matches_selected_execution_mode(#[case
 				wire.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
 			}
 			assert_eq!(content(&wire), "Привет ");
-			assert!(!String::from_utf8_lossy(&wire).contains("AGW_EMAIL"));
+			assert!(!String::from_utf8_lossy(&wire).contains("AGW_TOKEN_EMAIL"));
 			started.await.unwrap();
 			release.send(()).unwrap(); // Client receipt, not a timer, opens the provider.
 			let (rest, failed) = collect(body).await;
@@ -482,7 +482,7 @@ async fn tokenization_safeguards_messages_only_guard_restores_all_existing_chann
 	for (field, value) in restored {
 		assert_eq!(value, EMAIL, "{mode}, {field}");
 	}
-	assert!(!String::from_utf8_lossy(&wire).contains("AGW_EMAIL"));
+	assert!(!String::from_utf8_lossy(&wire).contains("AGW_TOKEN_EMAIL"));
 }
 
 #[rstest::rstest]
@@ -545,7 +545,7 @@ async fn tokenization_safeguards_buffered_restoration_obeys_existing_output_budg
 		.respond_with(move |req: &wiremock::Request| {
 			let value: Value = serde_json::from_slice(&req.body).unwrap();
 			let token = value["messages"][0]["content"].as_str().unwrap();
-			assert!(token.starts_with("<AGW_EMAIL_") && token.ends_with("_0>"));
+			assert!(token.starts_with("<AGW_TOKEN_EMAIL_") && token.ends_with("_0>"));
 			assert!(!token.contains('@'));
 			let text = vec![token; repetitions].join(" ");
 			let wire = [event(&text, true), bytes::Bytes::from_static(DONE)].concat();
@@ -582,6 +582,8 @@ async fn tokenization_safeguards_buffered_restoration_obeys_existing_output_budg
 		);
 		let (wire, _) = collect(response.into_body()).await;
 		let text = String::from_utf8_lossy(&wire);
-		assert!(!text.contains(&email) && !text.contains("AGW_EMAIL") && !text.contains("[DONE]"));
+		assert!(
+			!text.contains(&email) && !text.contains("AGW_TOKEN_EMAIL") && !text.contains("[DONE]")
+		);
 	}
 }

@@ -1165,12 +1165,14 @@ impl LocalLLMModels {
 			if let Some(tokenization) = defaults
 				.guardrails
 				.and_then(|guardrails| guardrails.tokenization)
-				.filter(|tokenization| tokenization.email.is_some())
+				.filter(|tokenization| !tokenization.recognizers.is_empty())
 			{
 				let guardrails = self.guardrails.get_or_insert_with(PromptGuard::default);
-				if guardrails.email_tokenization().is_none() {
-					guardrails.tokenization = Some(tokenization);
+				let mut inherited = tokenization;
+				if let Some(model) = guardrails.tokenization.take() {
+					inherited.overlay(model);
 				}
+				guardrails.tokenization = Some(inherited);
 			}
 		}
 		Ok(())
@@ -4556,8 +4558,11 @@ fn merge_prompt_guards(
 		(Some(guardrails), None) | (None, Some(guardrails)) => Some(guardrails),
 		(Some(mut shared), Some(model)) => {
 			shared.streaming = shared.streaming.merge(model.streaming);
-			if model.email_tokenization().is_some() {
-				shared.tokenization = model.tokenization;
+			if let Some(model) = model.tokenization {
+				shared
+					.tokenization
+					.get_or_insert_with(Default::default)
+					.overlay(model);
 			}
 			shared.request.extend(model.request);
 			shared.response.extend(model.response);
@@ -5331,6 +5336,19 @@ async fn convert_llm_config(
 	let mut router_models = Vec::new();
 	let mut providers_by_name = HashMap::new();
 	for provider in providers {
+		// Validate each declared fragment before model overrides can hide invalid values,
+		// including providers that no model currently references.
+		if let Some(tokenization) = provider
+			.defaults
+			.as_ref()
+			.and_then(|defaults| defaults.guardrails.as_ref())
+			.and_then(|guardrails| guardrails.tokenization.as_ref())
+		{
+			tokenization
+				.validate()
+				.map_err(anyhow::Error::msg)
+				.with_context(|| format!("llm.providers.{}.defaults.guardrails", provider.name))?;
+		}
 		if providers_by_name
 			.insert(provider.name.clone(), provider)
 			.is_some()

@@ -75,12 +75,12 @@ build-target: $(UI_PREREQ)
 # also drops jemalloc/mimalloc, which the Linux allocator requires, so they are re-added.
 .PHONY: build-symcrypt
 build-symcrypt: $(UI_PREREQ)
-	cargo build --release --no-default-features --features jemalloc,mimalloc,crypto-symcrypt $(UI_FEATURE) $(CARGO_BUILD_ARGS)
+	cargo build --release --no-default-features --features jemalloc,mimalloc,crypto-symcrypt,recognizers-all $(UI_FEATURE) $(CARGO_BUILD_ARGS)
 
 # Build the AWS-LC provider in FIPS mode.
 .PHONY: build-fips
 build-fips: $(UI_PREREQ)
-	cargo build --release --no-default-features --features jemalloc,mimalloc,crypto-aws-lc,fips $(UI_FEATURE) $(CARGO_BUILD_ARGS)
+	cargo build --release --no-default-features --features jemalloc,mimalloc,crypto-aws-lc,fips,recognizers-all $(UI_FEATURE) $(CARGO_BUILD_ARGS)
 
 # lint
 .PHONY: lint

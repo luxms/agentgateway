@@ -126,7 +126,7 @@ impl RealtimeSequence {
 				.saturating_sub(self.charges.edits - current.edits),
 		);
 		let others = self.charges.bytes - current.bytes;
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		pipeline.set_allocation_context(others, self.limit);
 		Ok(limits.bytes.saturating_sub(others))
 	}

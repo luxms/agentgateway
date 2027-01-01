@@ -74,7 +74,7 @@ pub(super) struct MaskPipeline {
 	discarding: bool,
 	control_revision: u64,
 	control_cursor: usize,
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	allocation_context: (usize, usize),
 }
 
@@ -226,7 +226,7 @@ impl MaskPipeline {
 			discarding: false,
 			control_revision: 0,
 			control_cursor: 0,
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			allocation_context: (0, limit),
 		})
 	}
@@ -272,11 +272,11 @@ impl MaskPipeline {
 		self.record_limit = records;
 		self.edit_limit = edits;
 	}
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn set_allocation_context(&mut self, others: usize, budget: usize) {
 		self.allocation_context = (others, budget);
 	}
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn accounting(&self) -> (usize, usize, usize, usize, usize) {
 		let kind = self.pending.map(|p| self.stages[p.stage].detector);
 		(
@@ -287,7 +287,7 @@ impl MaskPipeline {
 			usize::from(kind == Some(StreamingBuiltin::Phone)),
 		)
 	}
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	fn allocation_scope(&self, index: usize, allowance: usize, finishing: bool, retained: bool) {
 		super::streaming_finite::set_allocation_scope(super::streaming_finite::FiniteAllocationScope {
 			aggregate_retained: self.allocation_context.0 + self.retained_len(),
@@ -305,7 +305,7 @@ impl MaskPipeline {
 		});
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn register_field(&mut self, end: u64) -> Result<(), crate::http::Error> {
 		self.register_event_field(end, 0)
 	}
@@ -507,7 +507,7 @@ impl MaskPipeline {
 			}
 			let before = self.stages[pending.stage].scanner.retained_len();
 			let allowance = self.scanner_budget(pending.stage, budget);
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			self.allocation_scope(pending.stage, allowance, pending.finishing, true);
 			let probe = self.stages[pending.stage].action != BuiltinGuardAction::Mask;
 			let progress = self.stages[pending.stage]
@@ -554,7 +554,7 @@ impl MaskPipeline {
 			if self.can_finish(index) {
 				let before = self.stages[index].scanner.retained_len();
 				let allowance = self.scanner_budget(index, budget);
-				#[cfg(test)]
+				#[cfg(all(test, agw_all_builtin_recognizers))]
 				self.allocation_scope(index, allowance, true, false);
 				if self.stages[index].action == BuiltinGuardAction::Mask {
 					let edits = self.stages[index]
@@ -615,7 +615,7 @@ impl MaskPipeline {
 		candidates: usize,
 	) -> Result<(), crate::http::Error> {
 		let allowance = self.scanner_budget(index, budget);
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		self.allocation_scope(index, allowance, false, false);
 		let stage = &mut self.stages[index];
 		let Item::Text(piece) = &stage.items[stage.feed_index] else {
@@ -980,14 +980,14 @@ fn idle() -> PendingProgress {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod allocation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod reservation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod immutable_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod cutoff_tests;

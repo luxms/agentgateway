@@ -311,6 +311,7 @@ async fn authorize_route(
 #[serde(rename_all = "camelCase")]
 struct RuntimeInfo {
 	user: Option<RuntimeUser>,
+	recognizers: Vec<crate::llm::policy::recognizers::RecognizerMetadata>,
 	build: RuntimeBuildInfo,
 	ui: RuntimeUiInfo,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -456,7 +457,11 @@ impl From<ConfigResourcesResponse> for UiConfigResourcesResponse {
 	}
 }
 
-async fn get_runtime(State(app): State<App>, req: axum::extract::Request) -> impl IntoResponse {
+async fn get_runtime(
+	State(app): State<App>,
+	req: axum::extract::Request,
+) -> Result<impl IntoResponse, ErrorResponse> {
+	crate::llm::policy::recognizers::validate_registry().map_err(ErrorResponse::String)?;
 	let req = req.map(crate::http::Body::new);
 	// Use the same compiled, reloadable mapping as request logs, even when log
 	// storage is disabled. This is display metadata, not an authentication check.
@@ -511,10 +516,11 @@ async fn get_runtime(State(app): State<App>, req: axum::extract::Request) -> imp
 	};
 	let reload = app.state.config_reload_status.state.read().unwrap();
 	let build = BuildInfo::new();
-	(
+	Ok((
 		[("cache-control", "no-store")],
 		Json(RuntimeInfo {
 			user,
+			recognizers: crate::llm::policy::recognizers::descriptors(),
 			build: RuntimeBuildInfo {
 				version: build.version,
 				git_revision: build.git_revision,
@@ -541,7 +547,7 @@ async fn get_runtime(State(app): State<App>, req: axum::extract::Request) -> imp
 				last_error: reload.last_error.clone(),
 			},
 		}),
-	)
+	))
 }
 
 async fn serve_ui_asset(
@@ -2357,6 +2363,10 @@ mod tests {
 				.await
 				.unwrap();
 			let runtime: Value = serde_json::from_slice(&body).unwrap();
+			assert_eq!(
+				runtime["recognizers"],
+				serde_json::to_value(crate::llm::policy::recognizers::descriptors()).unwrap()
+			);
 			let expected = expected_subject
 				.map(|subject| {
 					serde_json::json!({

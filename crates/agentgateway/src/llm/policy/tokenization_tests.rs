@@ -1,14 +1,18 @@
+fn email_configuration() -> Tokenization {
+	serde_json::from_value(json!({"email": true})).unwrap()
+}
+
 use http_body_util::BodyExt;
 
 use super::*;
 use crate::llm::types::completions::Request;
 
-fn tokenize(text: &str) -> (Arc<EmailTokens>, String) {
+fn tokenize(text: &str) -> (Arc<TokenStore>, String) {
 	let mut req: Request = serde_json::from_value(json!({
 		"model": "test", "messages": [{"role": "user", "content": text}]
 	}))
 	.unwrap();
-	let tokens = EmailTokens::tokenize(&mut req).unwrap();
+	let tokens = TokenStore::tokenize(&mut req, &email_configuration()).unwrap();
 	let value = serde_json::to_value(req).unwrap();
 	(
 		tokens,
@@ -33,7 +37,7 @@ fn email_round_trip_repeats_unicode_and_request_isolation() {
 fn restoration_handles_every_split_and_releases_plain_text_immediately() {
 	let (tokens, masked) = tokenize("alice@example.org");
 	assert!(
-		regex::Regex::new(r"^<AGW_EMAIL_[0-9a-f]{32}_0>$")
+		regex::Regex::new(r"^<AGW_TOKEN_EMAIL_[0-9a-f]{32}_0>$")
 			.unwrap()
 			.is_match(&masked)
 	);
@@ -73,7 +77,7 @@ fn restoration_preserves_surrounding_angle_brackets_and_markup() {
 #[test]
 fn unknown_and_truncated_tokens_remain_literal() {
 	let (tokens, masked) = tokenize("alice@example.org");
-	let unknown = format!("{}9000>", tokens.prefix);
+	let unknown = format!("{}9000>", tokens.prefixes["EMAIL"]);
 	assert_eq!(tokens.restore(&unknown, &mut String::new(), true), unknown);
 	for split in 0..masked.len() {
 		let partial = &masked[..split];
@@ -93,7 +97,7 @@ fn request_visits_system_tool_results_and_arguments() {
 			{"role":"tool","tool_call_id":"1","content":"alice@example.org"}
 		]
 	})).unwrap();
-	let tokens = EmailTokens::tokenize(&mut req).unwrap();
+	let tokens = TokenStore::tokenize(&mut req, &email_configuration()).unwrap();
 	let masked = serde_json::to_string(&req).unwrap();
 	assert!(!masked.contains("alice@example.org"));
 	let restored = tokens.restore(&masked, &mut String::new(), true);
@@ -589,7 +593,7 @@ fn oversized_mapping_rejects_request_instead_of_leaking_remaining_addresses() {
 		serde_json::from_value(json!({"model":"test","messages":[{"role":"user","content":text}]}))
 			.unwrap();
 	assert!(matches!(
-		EmailTokens::tokenize(&mut req),
+		TokenStore::tokenize(&mut req, &email_configuration()),
 		Err(AIError::RequestTooLarge)
 	));
 }
@@ -597,10 +601,10 @@ fn oversized_mapping_rejects_request_instead_of_leaking_remaining_addresses() {
 #[test]
 fn malformed_prefix_does_not_consume_a_later_valid_token() {
 	let (tokens, token) = tokenize("alice@example.org");
-	let text = format!("{}invalid {token}", tokens.prefix);
+	let text = format!("{}invalid {token}", tokens.prefixes["EMAIL"]);
 	assert_eq!(
 		tokens.restore(&text, &mut String::new(), true),
-		format!("{}invalid alice@example.org", tokens.prefix)
+		format!("{}invalid alice@example.org", tokens.prefixes["EMAIL"])
 	);
 }
 
@@ -794,6 +798,6 @@ async fn tokenization_unicode_restoration_survives_every_transport_byte_cut() {
 			})
 			.collect();
 		assert_eq!(restored, "Привет alice@example.org 世界");
-		assert!(!output.contains("AGW_EMAIL"));
+		assert!(!output.contains("AGW_TOKEN_EMAIL"));
 	}
 }

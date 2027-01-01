@@ -5,9 +5,9 @@ use std::ops::Range;
 use super::pii;
 
 pub(super) const SEMANTIC_QUANTUM: usize = 4096;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 use allocation_observer::record_allocation;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 pub(super) use allocation_observer::{
 	FiniteAllocation, FiniteAllocationScope, set_allocation_scope, start_allocation_observation,
 	take_allocation_observations,
@@ -42,7 +42,7 @@ struct CardDrainState {
 	base: u64,
 	target: usize,
 	terminal: bool,
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	allocation_limit: usize,
 }
 
@@ -94,7 +94,7 @@ impl FiniteCommitState {
 		}
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn pending_allocation_limit(&self) -> Option<usize> {
 		self
 			.card_drain
@@ -184,7 +184,14 @@ impl FiniteCommitState {
 
 	/// Card rejection needs one settled accepted match; it need not close the entire overlap chain.
 	/// SSN/SIN retain their proven fixed-width early rejection behavior.
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "recognizer-credit-card",
+			feature = "recognizer-ssn",
+			feature = "recognizer-ca-sin"
+		)
+	))]
 	pub(super) fn append_reject(
 		&mut self,
 		text: &str,
@@ -226,7 +233,7 @@ impl FiniteCommitState {
 						"finite builtin stream text offset overflow",
 					))
 				})?;
-			if pii::finite_has_final_match(self.detector, &context, start, false) {
+			if pii::finite_has_final_match(self.detector, &context, start, false).map_err(failure)? {
 				return Ok(true);
 			}
 			// Any future match beginning strictly before N-11 already has its right boundary.
@@ -256,13 +263,13 @@ impl FiniteCommitState {
 		let start = context.len();
 		context.push_str(&self.tail);
 		context.push_str(part);
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		record_allocation(context.len(), 0, self.retained_len(), Some(limit));
 		Ok((context, start))
 	}
 
 	fn commit(&mut self, context: &str, keep: usize) {
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		record_allocation(
 			context.len(),
 			context.len() - keep
@@ -281,7 +288,14 @@ impl FiniteCommitState {
 
 	/// Cards publish settled accepted spans, which can extend beyond the committed source
 	/// frontier and grow a previously returned component. Fixed detectors return closed edits.
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "recognizer-credit-card",
+			feature = "recognizer-ssn",
+			feature = "recognizer-ca-sin"
+		)
+	))]
 	pub(super) fn append_mask(
 		&mut self,
 		text: &str,
@@ -293,7 +307,14 @@ impl FiniteCommitState {
 			.map(|progress| progress.edits)
 	}
 
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "recognizer-credit-card",
+			feature = "recognizer-ssn",
+			feature = "recognizer-ca-sin"
+		)
+	))]
 	fn append_progress(
 		&mut self,
 		mut text: &str,
@@ -363,7 +384,14 @@ impl FiniteCommitState {
 			.scan_step("", true, working_limit, max_edits)
 			.map(|progress| progress.edits)
 	}
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "recognizer-credit-card",
+			feature = "recognizer-ssn",
+			feature = "recognizer-ca-sin"
+		)
+	))]
 	pub(super) fn finish_mask(
 		&mut self,
 		working_limit: usize,
@@ -422,7 +450,7 @@ impl FiniteCommitState {
 				base,
 				target: keep,
 				terminal,
-				#[cfg(test)]
+				#[cfg(all(test, agw_all_builtin_recognizers))]
 				allocation_limit: working_limit,
 			}));
 			return Ok(ScanProgress {
@@ -466,7 +494,14 @@ impl FiniteCommitState {
 		}
 		self.finish_fixed(working_limit)
 	}
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "recognizer-credit-card",
+			feature = "recognizer-ssn",
+			feature = "recognizer-ca-sin"
+		)
+	))]
 	pub(super) fn finish_reject(
 		&mut self,
 		working_limit: usize,
@@ -485,7 +520,7 @@ impl FiniteCommitState {
 
 	fn finish_fixed(&mut self, working_limit: usize) -> Result<bool, crate::http::Error> {
 		let (context, start) = self.context("", working_limit)?;
-		if pii::finite_has_final_match(self.detector, &context, start, true) {
+		if pii::finite_has_final_match(self.detector, &context, start, true).map_err(failure)? {
 			return Ok(true);
 		}
 		self.tail.clear();
@@ -494,12 +529,12 @@ impl FiniteCommitState {
 		Ok(false)
 	}
 	// Keep existing fixed-detector test fixtures concise; production always supplies budgets.
-	#[cfg(test)]
+	#[cfg(all(test, any(feature = "recognizer-ssn", feature = "recognizer-ca-sin")))]
 	pub(super) fn append(&mut self, text: &str) -> Result<bool, crate::http::Error> {
 		self.append_reject(text, usize::MAX, usize::MAX)
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, any(feature = "recognizer-ssn", feature = "recognizer-ca-sin")))]
 	pub(super) fn finish(&mut self) -> bool {
 		self
 			.finish_reject(usize::MAX, usize::MAX)
@@ -528,19 +563,22 @@ fn failure(reason: &'static str) -> crate::http::Error {
 	crate::http::Error::new(std::io::Error::other(reason))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-ssn"))]
+#[path = "finite/ssn_tests.rs"]
 mod ssn_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-ca-sin"))]
+#[path = "finite/sin_tests.rs"]
 mod sin_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-credit-card"))]
+#[path = "finite/card_tests.rs"]
 mod card_tests;
 
 /// Test-only logical-byte observations at the actual copy sites. These include
 /// retained source, live context and replacement tail; they do not measure spare
 /// String capacity, allocator bookkeeping or process RSS.
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod allocation_observer {
 	#[derive(Clone, Copy, Debug)]
 	pub(in crate::llm::policy) struct FiniteAllocationScope {
@@ -618,5 +656,6 @@ fn delimiter_end(context: &str, start: usize) -> usize {
 		.map_or(start, |at| start + at + 1)
 }
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
+#[path = "finite/finite_delimiter_tests.rs"]
 mod finite_delimiter_tests;

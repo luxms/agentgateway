@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use agent_llm::parse::sse_decoder::SseFrame;
 use bytes::Bytes;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 pub(super) use ordered_observer::{
 	OrderedSnapshot, start_ordered_observation, take_ordered_observation,
 };
@@ -1029,7 +1029,7 @@ impl CommittedChatInspection {
 		Ok(true)
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn has_pending_card(&self) -> bool {
 		self.channels.values().any(|channel| {
 			channel
@@ -1545,12 +1545,12 @@ impl CommittedChatInspection {
 				last_finished: None,
 			});
 		}
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		self.observe_ordered();
 		Ok(())
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	fn observe_ordered(&self) {
 		if !self.uses_mask_pipeline() {
 			return;
@@ -1639,7 +1639,7 @@ impl CommittedChatInspection {
 	fn set_pipeline_limits(&mut self, key: Key) {
 		let channel = self.channels.get_mut(&key).expect("registered channel");
 		if let Some(pipeline) = channel.text.ordered_mask_mut() {
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			pipeline.set_allocation_context(self.pending_bytes - pipeline.retained_len(), self.limit);
 			pipeline.set_limits(
 				self
@@ -1707,7 +1707,7 @@ impl CommittedChatInspection {
 			.and_then(|bytes| bytes.checked_add(work_charge))
 			.ok_or_else(|| error("verified Chat phone workspace accounting overflow"))?;
 		channel.work_charge = work_charge;
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		self.observe_ordered();
 		Ok(())
 	}
@@ -1769,7 +1769,7 @@ impl CommittedChatInspection {
 			}
 			let before = self.channels[&pending.key].text.retained_len();
 			let budget = self.member_budget(pending.key, pending.detector_index)?;
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			super::streaming_finite::set_allocation_scope(
 				super::streaming_finite::FiniteAllocationScope {
 					aggregate_retained: self.pending_bytes,
@@ -1930,7 +1930,7 @@ impl CommittedChatInspection {
 				.channels
 				.get_mut(&field.key)
 				.expect("registered channel");
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			super::streaming_finite::set_allocation_scope(
 				super::streaming_finite::FiniteAllocationScope {
 					aggregate_retained: self.pending_bytes,
@@ -2173,7 +2173,7 @@ impl CommittedChatInspection {
 		self.phone_work_bytes -= channel.work_charge;
 		self.pipeline_records -= channel.pipeline_records;
 		self.edits -= channel.pipeline_edits + channel.edits.len();
-		#[cfg(test)]
+		#[cfg(all(test, agw_all_builtin_recognizers))]
 		self.observe_ordered();
 		Ok(())
 	}
@@ -2371,7 +2371,7 @@ impl CommittedChatInspection {
 				return Err(error("built-in candidate text budget exceeded"));
 			}
 			let channel = self.channels.get_mut(&key).expect("registered channel");
-			#[cfg(test)]
+			#[cfg(all(test, agw_all_builtin_recognizers))]
 			super::streaming_finite::set_allocation_scope(
 				super::streaming_finite::FiniteAllocationScope {
 					aggregate_retained: self.pending_bytes,
@@ -2654,7 +2654,7 @@ mod tool_projection_tests;
 
 /// Actual logical ownership after each pipeline operation, across every channel.
 /// Transient finite context/tail copies use the separate allocation-site observer.
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod ordered_observer {
 	#[derive(Debug, Default)]
 	pub(in crate::llm::policy) struct OrderedSnapshot {

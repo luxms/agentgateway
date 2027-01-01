@@ -860,7 +860,7 @@ async fn apply_llm_request_policies(
 	Ok(store::LLMResponsePolicies {
 		tokenization: req
 			.extensions()
-			.get::<Arc<llm::policy::tokenization::EmailTokens>>()
+			.get::<Arc<llm::policy::tokenization::TokenStore>>()
 			.cloned(),
 		local_rate_limit,
 		remote_rate_limit: response,

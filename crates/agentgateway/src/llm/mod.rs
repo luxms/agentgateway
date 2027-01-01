@@ -2694,13 +2694,17 @@ impl AIProvider {
 
 		if guardrail_rejection.is_none()
 			&& original_format == InputFormat::Completions
-			&& policies
+			&& let Some(configuration) = policies
 				.and_then(|p| p.prompt_guard.as_ref())
-				.is_some_and(|g| g.email_tokenization_enabled())
+				.and_then(|g| g.tokenization.as_ref())
+				.filter(|configuration| configuration.any_enabled())
 		{
 			parts
 				.extensions
-				.insert(policy::tokenization::EmailTokens::tokenize(req)?);
+				.insert(policy::tokenization::TokenStore::tokenize(
+					req,
+					configuration,
+				)?);
 		}
 
 		let mut llm_info =

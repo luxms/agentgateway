@@ -103,18 +103,24 @@ mod multiguard_reference_tests;
 mod pii;
 pub(crate) mod realtime_request;
 pub(crate) mod realtime_sequence;
+pub(crate) mod recognizers;
 mod responses_events;
 mod streaming_channel;
 mod streaming_chat;
 mod streaming_chat_tools;
 mod streaming_committed_chat;
+#[cfg(feature = "recognizer-email")]
+#[path = "recognizers/email/stream.rs"]
 mod streaming_email;
+#[path = "recognizers/common/finite.rs"]
 mod streaming_finite;
 mod streaming_generate_content;
 pub mod streaming_guardrails;
 mod streaming_json;
 mod streaming_mask_pipeline;
 mod streaming_messages;
+#[cfg(feature = "recognizer-phone")]
+#[path = "recognizers/phone/stream.rs"]
 mod streaming_phone;
 mod streaming_projection;
 mod streaming_replay;
@@ -366,12 +372,11 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
-	pub(crate) fn email_tokenization(&self) -> Option<bool> {
-		self.tokenization.as_ref().and_then(|p| p.email)
-	}
-
-	pub fn email_tokenization_enabled(&self) -> bool {
-		self.email_tokenization().unwrap_or_default()
+	pub fn tokenization_enabled(&self) -> bool {
+		self
+			.tokenization
+			.as_ref()
+			.is_some_and(tokenization::Tokenization::any_enabled)
 	}
 
 	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
@@ -382,6 +387,9 @@ impl PromptGuard {
 	}
 
 	pub(crate) fn validate_fragment(&self) -> Result<(), String> {
+		if let Some(tokenization) = &self.tokenization {
+			tokenization.validate()?;
+		}
 		for guard in &self.request {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
@@ -2306,13 +2314,12 @@ impl Policy {
 		for r in rgx.rules.iter() {
 			match r {
 				RegexRule::Builtin { builtin } => {
-					let rec: &dyn pii::Recognizer = match builtin {
-						Builtin::Ssn => &*pii::SSN,
-						Builtin::CreditCard => &*pii::CC,
-						Builtin::PhoneNumber => &*pii::PHONE,
-						Builtin::Email => &**pii::EMAIL,
-						Builtin::CaSin => &*pii::CA_SIN,
-					};
+					let rec = recognizers::get(builtin).ok_or_else(|| {
+						anyhow::anyhow!(
+							"recognizer '{}' is not compiled into this gateway",
+							builtin.id()
+						)
+					})?;
 					let results = pii::recognizer(rec, working.as_deref().unwrap_or(original_content));
 					if results.is_empty() {
 						continue;
@@ -2704,6 +2711,9 @@ impl RequestGuardKind {
 	}
 
 	fn validate(&self) -> Result<(), String> {
+		if let Self::Regex(rules) = self {
+			rules.validate()?;
+		}
 		if let RequestGuardKind::AzureContentSafety(acs) = self {
 			if acs.analyze_text.is_none() && acs.detect_jailbreak.is_none() {
 				return Err(
@@ -2725,6 +2735,23 @@ pub struct RegexRules {
 	pub action: Action,
 	/// Regex or built-in patterns to evaluate.
 	pub rules: Arc<Vec<RegexRule>>,
+}
+
+impl RegexRules {
+	fn validate(&self) -> Result<(), String> {
+		recognizers::validate_registry()?;
+		for rule in self.rules.iter() {
+			if let RegexRule::Builtin { builtin } = rule
+				&& recognizers::get(builtin).is_none()
+			{
+				return Err(format!(
+					"recognizer '{}' is not compiled into this gateway",
+					builtin.id()
+				));
+			}
+		}
+		Ok(())
+	}
 }
 
 #[apply(schema!)]
@@ -2749,6 +2776,7 @@ impl RegexRule {
 		let Self::Builtin { builtin } = self else {
 			return None;
 		};
+		recognizers::get(builtin)?;
 		Some(match builtin {
 			Builtin::Ssn => StreamingBuiltin::Ssn,
 			Builtin::CaSin => StreamingBuiltin::CaSin,
@@ -2844,6 +2872,18 @@ pub enum Builtin {
 	Email,
 	/// Canadian Social Insurance Number pattern.
 	CaSin,
+}
+
+impl Builtin {
+	pub(crate) const fn id(&self) -> &'static str {
+		match self {
+			Self::Email => "email",
+			Self::PhoneNumber => "phoneNumber",
+			Self::CreditCard => "creditCard",
+			Self::Ssn => "ssn",
+			Self::CaSin => "caSin",
+		}
+	}
 }
 
 #[apply(schema!)]
@@ -3316,6 +3356,9 @@ impl ResponseGuardKind {
 	}
 
 	fn validate(&self) -> Result<(), String> {
+		if let Self::Regex(rules) = self {
+			rules.validate()?;
+		}
 		if let ResponseGuardKind::AzureContentSafety(acs) = self {
 			// detectJailbreak is request-only, so a response guard needs analyzeText.
 			if acs.detect_jailbreak.is_some() {

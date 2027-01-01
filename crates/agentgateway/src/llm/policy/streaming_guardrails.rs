@@ -1031,7 +1031,7 @@ impl GuardedSseBody {
 		)
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	#[allow(clippy::too_many_arguments)]
 	fn configured_chat_tool_sequence(
 		inner: agent_http::RawBody,
@@ -1757,28 +1757,31 @@ fn take_text_delta(
 	Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "recognizer-email"))]
+mod email_feature_tests;
+
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod sin_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod card_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod email_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod mask_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod committed_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod duplicate_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod retention_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod tests {
 	use http_body_util::BodyExt as _;
 
@@ -3113,40 +3116,40 @@ mod tests {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod phone_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod reject_set_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod finite_budget_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod delimiter_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod ordered_mask_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod multiguard_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod mask_guard_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod mixed_guard_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod generate_content_lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod messages_lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod responses_lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod responses_tool_lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod transport_eof_tests;
 
-#[cfg(test)]
+#[cfg(all(test, agw_all_builtin_recognizers))]
 mod chat_tool_tests;

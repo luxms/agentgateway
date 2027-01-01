@@ -937,7 +937,7 @@ fn tokenization_echo_response(model: &str, content: &str, streaming: bool) -> Re
 		// Split inside a token to exercise restoration across SSE chunks (ASCII fixtures).
 		let (start, end) = content.split_at(
 			content
-				.find("<AGW_EMAIL_")
+				.find("<AGW_TOKEN_EMAIL_")
 				.map_or(content.len() / 2, |start| start + 15),
 		);
 		let wire: String = [(start, None), (end, None), ("", Some("stop"))]
@@ -1133,7 +1133,7 @@ llm:
 		let content = last["messages"][0]["content"].as_str().unwrap();
 		if enabled {
 			assert!(
-				content.starts_with("Hello <AGW_EMAIL_"),
+				content.starts_with("Hello <AGW_TOKEN_EMAIL_"),
 				"{requested}: {content}"
 			);
 			assert!(!content.contains("alice@example.org"), "{requested}");
@@ -1235,7 +1235,7 @@ llm:
 			assert_eq!(request["model"], model);
 			let content = request["messages"][0]["content"].as_str().unwrap();
 			if enabled {
-				assert!(content.starts_with("Hello <AGW_EMAIL_"), "{content}");
+				assert!(content.starts_with("Hello <AGW_TOKEN_EMAIL_"), "{content}");
 				assert!(!content.contains("alice@example.org"));
 			} else {
 				assert_eq!(content, PROMPT);

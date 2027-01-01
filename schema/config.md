@@ -6185,7 +6185,6 @@
 |`llm.providers[].defaults.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`llm.providers[].defaults.guardrails`|object|Guardrail defaults for models referencing this provider.|
 |`llm.providers[].defaults.guardrails.tokenization`|object|Reversible replacement of sensitive text before provider calls.|
-|`llm.providers[].defaults.guardrails.tokenization.email`|boolean|Replace standard email addresses in Chat Completions text with request-scoped tokens and restore them in replies, including streams.|
 |`llm.models`|[]object|models defines the set of models that can be served by this gateway. The model name refers to the<br>model in the users request that is matched; the model sent to the actual LLM can be overridden<br>on a per-model basis.|
 |`llm.models[].id`|string|id is a stable identity for this model config entry. The name field remains the model match pattern.|
 |`llm.models[].name`|string|name is the name of the model we are matching from a users request. If params.model is set, that<br>will be used in the request to the LLM provider. If not, the incoming model is used.|
@@ -8320,7 +8319,6 @@ These types are used by many fields. Fields of these types link here instead of 
 |Field|Type|Description|
 |-|-|-|
 |`<Guardrails>.tokenization`|object|Reversible replacement of sensitive text before provider calls.|
-|`<Guardrails>.tokenization.email`|boolean|Replace standard email addresses in Chat Completions text with request-scoped tokens and restore them in replies, including streams.|
 |`<Guardrails>.streaming`|enum|Apply prompt guards to streaming responses and realtime websocket messages.<br>Possible values: `Disabled`, `Enabled`, `Buffered`.|
 |`<Guardrails>.request`|[]object|Guards applied to client requests before they reach the LLM.|
 |`<Guardrails>.request[].regex`|object|Apply regex-based masking or rejection rules.|

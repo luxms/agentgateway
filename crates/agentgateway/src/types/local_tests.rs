@@ -59,6 +59,7 @@ async fn buffered_model_promotion_validates_all_effective_attachments() {
 	);
 }
 
+#[cfg(feature = "recognizer-email")]
 #[tokio::test]
 async fn buffered_chat_tools_model_promotion_preserves_scopes_and_allows_builtin_unpromoted_sibling()
  {
@@ -3516,6 +3517,7 @@ frontendPolicies:
 		.unwrap();
 }
 
+#[cfg(feature = "recognizer-email")]
 #[tokio::test]
 async fn email_tokenization_uses_the_most_specific_explicit_value() {
 	use serde_json::json;
@@ -3545,12 +3547,117 @@ async fn email_tokenization_uses_the_most_specific_explicit_value() {
 					})
 					.unwrap();
 				assert_eq!(
-					guard.email_tokenization_enabled(),
+					guard.tokenization_enabled(),
 					model.or(provider).or(global).unwrap_or(false),
 					"global={global:?}, provider={provider:?}, model={model:?}"
 				);
 			}
 		}
+	}
+}
+
+#[cfg(feature = "recognizer-ssn")]
+#[tokio::test]
+async fn provider_tokenization_rejects_unsupported_true_before_model_override() {
+	let config = serde_json::json!({"llm": {
+		"providers": [{"name": "test", "provider": "openAI", "defaults": {
+			"guardrails": {"tokenization": {"ssn": true}}
+		}}],
+		"models": [{"name": "concrete", "provider": {"reference": "test"},
+			"guardrails": {"tokenization": {"ssn": false}}
+		}]
+	}});
+	let error = normalize_test_config(&config.to_string())
+		.await
+		.unwrap_err();
+	let message = format!("{error:#}");
+	assert!(
+		message.contains("llm.providers.test.defaults.guardrails"),
+		"{message}"
+	);
+	assert!(
+		message.contains("recognizer 'ssn' does not support tokenization"),
+		"{message}"
+	);
+}
+
+#[tokio::test]
+async fn provider_tokenization_rejects_unknown_keys_on_unused_providers() {
+	for enabled in [false, true] {
+		let config = serde_json::json!({"llm": {
+			"providers": [{"name": "unused", "provider": "openAI", "defaults": {
+				"guardrails": {"tokenization": {"unknown": enabled}}
+			}}],
+			"models": [{"name": "concrete", "provider": "openAI"}]
+		}});
+		let error = normalize_test_config(&config.to_string())
+			.await
+			.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(
+			message.contains("llm.providers.unused.defaults.guardrails"),
+			"{message}"
+		);
+		assert!(
+			message.contains("tokenization recognizer 'unknown' is not compiled"),
+			"{message}"
+		);
+	}
+}
+
+#[cfg(all(feature = "recognizer-email", feature = "recognizer-ssn"))]
+#[tokio::test]
+async fn tokenization_inheritance_preserves_other_keys_across_all_scopes() {
+	use serde_json::json;
+
+	// SSN has no tokenization capability yet, but an explicit false is valid. Its
+	// key must survive independent email overrides, and vice versa.
+	for (global, provider, model, expected) in [
+		(
+			json!({"email": true}),
+			json!({"ssn": false}),
+			json!({}),
+			json!({"email": true, "ssn": false}),
+		),
+		(
+			json!({"ssn": false}),
+			json!({"email": true}),
+			json!({"email": false}),
+			json!({"email": false, "ssn": false}),
+		),
+		(
+			json!({"email": false}),
+			json!({"email": true}),
+			json!({"ssn": false}),
+			json!({"email": true, "ssn": false}),
+		),
+	] {
+		let config = json!({"llm": {
+			"policies": {"guardrails": {"tokenization": global}},
+			"providers": [{"name": "test", "provider": "openAI", "defaults": {
+				"guardrails": {"tokenization": provider}
+			}}],
+			"models": [{"name": "concrete", "provider": {"reference": "test"},
+				"guardrails": {"tokenization": model}
+			}]
+		}});
+		let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+		let backend = normalized.backends.iter().find(|backend| {
+			matches!(&backend.backend, Backend::AI(name, _) if name.name == "llm:model:concrete:0")
+		}).unwrap();
+		let guard = backend
+			.inline_policies
+			.iter()
+			.find_map(|policy| match policy {
+				BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+				_ => None,
+			})
+			.unwrap();
+		assert_eq!(
+			serde_json::to_value(&guard.tokenization).unwrap(),
+			expected,
+			"{config}"
+		);
 	}
 }
 

@@ -2,9 +2,11 @@
 
 use std::ops::Range;
 
+#[cfg(feature = "recognizer-email")]
 use super::streaming_email::EmailCommitState;
 use super::streaming_finite::{FiniteBuiltin, FiniteCommitState};
 use super::streaming_mask_pipeline::MaskPipeline;
+#[cfg(feature = "recognizer-phone")]
 use super::streaming_phone::PhoneCommitState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,13 +81,19 @@ pub(super) struct PendingProgress {
 }
 
 pub(super) enum ChannelState {
+	// Invalid runtime construction fails inspection instead of silently skipping a guard.
+	Unavailable,
 	// A detector no longer needed after a definite lower-priority rejection.
-	Inactive { observed: u64 },
+	Inactive {
+		observed: u64,
+	},
 	// Members are constructed only with new(singleton), never nested sets.
 	RejectSet(Vec<ChannelState>),
 	OrderedMask(Box<MaskPipeline>),
 	Finite(FiniteCommitState),
+	#[cfg(feature = "recognizer-email")]
 	Email(EmailCommitState),
+	#[cfg(feature = "recognizer-phone")]
 	Phone(Box<PhoneCommitState>),
 }
 
@@ -171,27 +179,39 @@ impl ChannelState {
 	}
 	pub(super) fn new(detector: StreamingBuiltin) -> Self {
 		match detector {
-			StreamingBuiltin::Ssn => Self::Finite(FiniteCommitState::new(FiniteBuiltin::Ssn)),
-			StreamingBuiltin::CaSin => Self::Finite(FiniteCommitState::new(FiniteBuiltin::CaSin)),
-			StreamingBuiltin::CreditCard => {
+			StreamingBuiltin::Ssn if cfg!(feature = "recognizer-ssn") => {
+				Self::Finite(FiniteCommitState::new(FiniteBuiltin::Ssn))
+			},
+			StreamingBuiltin::CaSin if cfg!(feature = "recognizer-ca-sin") => {
+				Self::Finite(FiniteCommitState::new(FiniteBuiltin::CaSin))
+			},
+			StreamingBuiltin::CreditCard if cfg!(feature = "recognizer-credit-card") => {
 				Self::Finite(FiniteCommitState::new(FiniteBuiltin::CreditCard))
 			},
+			#[cfg(feature = "recognizer-email")]
 			StreamingBuiltin::Email => Self::Email(EmailCommitState::new()),
+			#[cfg(feature = "recognizer-phone")]
 			StreamingBuiltin::Phone => Self::Phone(Box::new(PhoneCommitState::new())),
+			#[allow(unreachable_patterns)]
+			_ => Self::Unavailable,
 		}
 	}
 	pub(super) fn observed(&self) -> u64 {
 		match self {
+			Self::Unavailable => 0,
 			Self::Inactive { observed } => *observed,
 			Self::RejectSet(states) => states[0].observed(),
 			Self::Finite(s) => s.observed(),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.observed(),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => s.observed(),
 			Self::OrderedMask(s) => s.observed(),
 		}
 	}
 	pub(super) fn committed(&self) -> u64 {
 		match self {
+			Self::Unavailable => 0,
 			Self::Inactive { observed } => *observed,
 			Self::RejectSet(states) => states
 				.iter()
@@ -199,25 +219,31 @@ impl ChannelState {
 				.min()
 				.expect("nonempty set"),
 			Self::Finite(s) => s.committed(),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.committed(),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => s.committed(),
 			Self::OrderedMask(s) => s.committed(),
 		}
 	}
 	pub(super) fn retained_len(&self) -> usize {
 		match self {
+			Self::Unavailable => 0,
 			Self::Inactive { .. } => 0,
 			Self::RejectSet(states) => states.iter().fold(0usize, |total, state| {
 				total.saturating_add(state.retained_len())
 			}),
 			Self::Finite(s) => s.retained_len(),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.retained_len(),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => s.retained_len(),
 			Self::OrderedMask(s) => s.retained_len(),
 		}
 	}
 	pub(super) fn scan_quantum(&self, limit: usize) -> usize {
 		match self {
+			Self::Unavailable => 4096,
 			Self::Inactive { .. } => 4096,
 			Self::RejectSet(states) => states
 				.iter()
@@ -225,15 +251,21 @@ impl ChannelState {
 				.min()
 				.expect("nonempty set"),
 			Self::Finite(s) => s.scan_quantum(limit),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.scan_quantum(limit),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => s.scan_quantum(),
 			Self::OrderedMask(_) => 4096,
 		}
 	}
 	pub(super) fn open_component_start(&self) -> Option<u64> {
 		match self {
+			Self::Unavailable => None,
 			Self::Inactive { .. } | Self::RejectSet(_) | Self::OrderedMask(_) => None,
-			Self::Finite(_) | Self::Phone(_) => None,
+			Self::Finite(_) => None,
+			#[cfg(feature = "recognizer-phone")]
+			Self::Phone(_) => None,
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.open_component_start(),
 		}
 	}
@@ -244,6 +276,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::Unavailable => Err(unavailable()),
 			Self::Inactive { observed } => {
 				*observed = observed.checked_add(text.len() as u64).ok_or_else(|| {
 					crate::http::Error::new(std::io::Error::other(
@@ -255,7 +288,9 @@ impl ChannelState {
 			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_reject(text, budget, limit),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.append_reject(text, budget, limit),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => {
 				s.begin(text, budget)?;
 				Ok(false)
@@ -269,6 +304,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::Unavailable => Err(unavailable()),
 			Self::Inactive { .. } => unreachable!("inactive states belong to Reject guards"),
 			Self::OrderedMask(s) => {
 				s.append(text, budget)?;
@@ -276,7 +312,9 @@ impl ChannelState {
 			},
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_mask(text, budget, limit),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.append_mask(text, budget, limit),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => {
 				s.begin(text, budget)?;
 				Ok(Vec::new())
@@ -289,11 +327,14 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<bool, crate::http::Error> {
 		match self {
+			Self::Unavailable => Err(unavailable()),
 			Self::Inactive { .. } => Ok(false),
 			Self::OrderedMask(_) => unreachable!("ordered Mask has no Reject operation"),
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_finish_reject(budget, limit),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.finish_reject(budget, limit),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => {
 				s.begin_finish(budget)?;
 				Ok(false)
@@ -306,6 +347,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<Vec<Range<u64>>, crate::http::Error> {
 		match self {
+			Self::Unavailable => Err(unavailable()),
 			Self::Inactive { .. } => unreachable!("inactive states belong to Reject guards"),
 			Self::OrderedMask(s) => {
 				s.finish()?;
@@ -313,7 +355,9 @@ impl ChannelState {
 			},
 			Self::RejectSet(_) => unreachable!("scheduler selects one set member"),
 			Self::Finite(s) => s.begin_finish_mask(budget, limit),
+			#[cfg(feature = "recognizer-email")]
 			Self::Email(s) => s.finish_mask(budget, limit),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => {
 				s.begin_finish(budget)?;
 				Ok(Vec::new())
@@ -322,8 +366,11 @@ impl ChannelState {
 	}
 
 	pub(super) fn phone_input_capacity(&self, budget: usize) -> Option<usize> {
+		#[cfg(not(feature = "recognizer-phone"))]
+		let _ = budget;
 		match self {
 			Self::RejectSet(_) => None,
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => Some(s.input_capacity(budget)),
 			_ => None,
 		}
@@ -331,14 +378,16 @@ impl ChannelState {
 
 	pub(super) fn work_charge(&self) -> usize {
 		match self {
+			Self::Unavailable => 0,
 			Self::RejectSet(states) => states.iter().map(Self::work_charge).sum(),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(s) => s.work_charge(),
 			Self::OrderedMask(s) => s.work_charge(),
 			_ => 0,
 		}
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, agw_all_builtin_recognizers))]
 	pub(super) fn pending_allocation_limit(&self) -> Option<usize> {
 		match self {
 			Self::Finite(state) => state.pending_allocation_limit(),
@@ -347,7 +396,9 @@ impl ChannelState {
 	}
 	pub(super) fn has_pending_work(&self) -> bool {
 		match self {
+			Self::Unavailable => false,
 			Self::RejectSet(states) => states.iter().any(Self::has_pending_work),
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(state) => state.has_pending(),
 			Self::Finite(state) => state.has_pending_work(),
 			Self::OrderedMask(state) => state.has_work(),
@@ -362,6 +413,7 @@ impl ChannelState {
 		limit: usize,
 	) -> Result<PendingProgress, crate::http::Error> {
 		match self {
+			Self::Unavailable => Err(unavailable()),
 			Self::OrderedMask(state) => state.step(budget, limit),
 			Self::Finite(state) => {
 				// Its immutable context was reserved at begin and is already counted in
@@ -373,6 +425,7 @@ impl ChannelState {
 					evaluated_row: false,
 				})
 			},
+			#[cfg(feature = "recognizer-phone")]
 			Self::Phone(state) => {
 				let progress = state.resume(reject, budget, limit)?;
 				Ok(PendingProgress {
@@ -384,4 +437,10 @@ impl ChannelState {
 			_ => unreachable!("scheduler selects a member with pending work"),
 		}
 	}
+}
+
+fn unavailable() -> crate::http::Error {
+	crate::http::Error::new(std::io::Error::other(
+		"recognizer is not compiled into this gateway",
+	))
 }

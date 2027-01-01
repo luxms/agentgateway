@@ -602,7 +602,7 @@ impl LLMRequestPolicies {
 
 #[derive(Debug, Default)]
 pub struct LLMResponsePolicies {
-	pub tokenization: Option<Arc<llm::policy::tokenization::EmailTokens>>,
+	pub tokenization: Option<Arc<llm::policy::tokenization::TokenStore>>,
 	pub local_rate_limit: Vec<http::localratelimit::ChargedBucket>,
 	pub remote_rate_limit: Option<http::remoteratelimit::LLMResponseAmend>,
 	pub request_traceparent: Option<HeaderValue>,

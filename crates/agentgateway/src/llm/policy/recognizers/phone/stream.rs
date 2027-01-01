@@ -303,7 +303,9 @@ fn error(reason: &'static str) -> crate::http::Error {
 }
 
 #[cfg(test)]
+#[path = "stream/tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "stream/phone_delimiter_tests.rs"]
 mod phone_delimiter_tests;

@@ -9,7 +9,7 @@ publish = { workspace = true }
 path = "src/lib.rs"
 
 [features]
-default = ["jemalloc", "mimalloc", "crypto-aws-lc"]
+default = ["jemalloc", "mimalloc", "crypto-aws-lc", "recognizers-all"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["pprof-alloc/allocator-mimalloc"]
 # Crypto provider selection. `crypto-aws-lc` (the default) backs all crypto with
@@ -27,6 +27,14 @@ crypto-symcrypt = ["dep:symcrypt", "dep:rustls-symcrypt", "dep:aws-lc-rs", "json
 schema = ["schemars", "agent-core/schema", "agent-llm/schema", "agent-policy/schema", "agent-policy-cors/schema"]
 internal_benches = ["divan"]
 assert_size_runtime = ["agent-core/assert_size_runtime"]
+
+# Recognizers are linked into the final executable; no dynamic libraries.
+recognizers-all = ["recognizer-email", "recognizer-phone", "recognizer-credit-card", "recognizer-ssn", "recognizer-ca-sin"]
+recognizer-email = []
+recognizer-phone = ["dep:phonenumber"]
+recognizer-credit-card = []
+recognizer-ssn = []
+recognizer-ca-sin = []
 
 [dependencies]
 agent-core.workspace = true
@@ -106,7 +114,7 @@ opentelemetry_sdk.workspace = true
 parking_lot.workspace = true
 pem.workspace = true
 percent-encoding.workspace = true
-phonenumber.workspace = true
+phonenumber = { workspace = true, optional = true }
 pin-project-lite.workspace = true
 ppp.workspace = true
 prometheus-client.workspace = true
