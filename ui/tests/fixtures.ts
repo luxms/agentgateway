@@ -4,6 +4,22 @@ import { dump, load } from 'js-yaml';
 import { llmSettingsFields, mcpSettingsFields } from '@/config';
 import type { DumpModel, StoresDump } from '@/gateway-admin';
 import { mcpResourceId, trimTrailingSlash } from '@/mcp';
+import type { RecognizerMetadata } from '@/recognizers';
+
+export const defaultRecognizers: RecognizerMetadata[] = [
+	['email', 'Email'],
+	['phoneNumber', 'Phone'],
+	['creditCard', 'Credit card'],
+	['ssn', 'SSN'],
+	['caSin', 'CA SIN']
+].map(([id, name]) => ({
+	id,
+	name,
+	description: `${name} recognizer.`,
+	settingsSchema: { type: 'object', properties: {}, additionalProperties: false },
+	streaming: { profile: 'monotone-open-spans' },
+	...(id === 'email' ? { tokenization: { tag: 'EMAIL' } } : {})
+}));
 
 export type TestConfig = Record<string, unknown>;
 
@@ -429,6 +445,7 @@ export async function mockXdsGateway(page: Page, dump: StoresDump = xdsDump()) {
 
 	await page.route('**/api/runtime', async route => {
 		await json(route, {
+			recognizers: defaultRecognizers,
 			build: {
 				version: 'test',
 				gitRevision: 'test',
@@ -567,7 +584,11 @@ export function runtimeEndpoints(config: TestConfig) {
 	return { llm: endpoint('llm', 4000), mcp: endpoint('mcp', 3000) };
 }
 
-export async function mockGateway(page: Page, initialConfig: TestConfig = populatedConfig()) {
+export async function mockGateway(
+	page: Page,
+	initialConfig: TestConfig = populatedConfig(),
+	recognizers: RecognizerMetadata[] = defaultRecognizers
+) {
 	let config = structuredClone(initialConfig);
 	let rawConfig: string | null = null;
 	const postedConfigs: TestConfig[] = [];
@@ -581,6 +602,7 @@ export async function mockGateway(page: Page, initialConfig: TestConfig = popula
 
 	await page.route('**/api/runtime', async route => {
 		await json(route, {
+			recognizers,
 			build: {
 				version: 'test',
 				gitRevision: 'test',

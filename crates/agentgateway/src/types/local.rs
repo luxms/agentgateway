@@ -550,6 +550,16 @@ pub struct LocalLLMProviderDefaults {
 	/// Cache-point insertion for LLM providers that support prompt caching.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	prompt_caching: Option<PromptCachingConfig>,
+	/// Guardrail defaults for models referencing this provider.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	guardrails: Option<LocalLLMProviderGuardrails>,
+}
+
+#[apply(schema_de!)]
+struct LocalLLMProviderGuardrails {
+	/// Reversible replacement of sensitive text before provider calls.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tokenization: Option<llm::policy::tokenization::Tokenization>,
 }
 
 #[apply(schema_de!)]
@@ -1152,6 +1162,18 @@ impl LocalLLMModels {
 			self.health = self.health.take().or(defaults.health);
 			self.backend_tunnel = self.backend_tunnel.take().or(defaults.backend_tunnel);
 			self.prompt_caching = self.prompt_caching.take().or(defaults.prompt_caching);
+			if let Some(tokenization) = defaults
+				.guardrails
+				.and_then(|guardrails| guardrails.tokenization)
+				.filter(|tokenization| !tokenization.recognizers.is_empty())
+			{
+				let guardrails = self.guardrails.get_or_insert_with(PromptGuard::default);
+				let mut inherited = tokenization;
+				if let Some(model) = guardrails.tokenization.take() {
+					inherited.overlay(model);
+				}
+				guardrails.tokenization = Some(inherited);
+			}
 		}
 		Ok(())
 	}
@@ -4535,8 +4557,12 @@ fn merge_prompt_guards(
 		(None, None) => None,
 		(Some(guardrails), None) | (None, Some(guardrails)) => Some(guardrails),
 		(Some(mut shared), Some(model)) => {
-			if model.streaming.is_enabled() {
-				shared.streaming = model.streaming;
+			shared.streaming = shared.streaming.merge(model.streaming);
+			if let Some(model) = model.tokenization {
+				shared
+					.tokenization
+					.get_or_insert_with(Default::default)
+					.overlay(model);
 			}
 			shared.request.extend(model.request);
 			shared.response.extend(model.response);
@@ -5252,7 +5278,7 @@ async fn convert_llm_config(
 		} = pol;
 		// Guardrail is per-model config, but we let users configure it top level. Pull it out here.
 		if let Some(guard) = &guardrails {
-			guard.validate().map_err(anyhow::Error::msg)?;
+			guard.validate_fragment().map_err(anyhow::Error::msg)?;
 		}
 		shared_prompt_guard = guardrails;
 		let feature_route_policies = split_policies(
@@ -5310,6 +5336,19 @@ async fn convert_llm_config(
 	let mut router_models = Vec::new();
 	let mut providers_by_name = HashMap::new();
 	for provider in providers {
+		// Validate each declared fragment before model overrides can hide invalid values,
+		// including providers that no model currently references.
+		if let Some(tokenization) = provider
+			.defaults
+			.as_ref()
+			.and_then(|defaults| defaults.guardrails.as_ref())
+			.and_then(|guardrails| guardrails.tokenization.as_ref())
+		{
+			tokenization
+				.validate()
+				.map_err(anyhow::Error::msg)
+				.with_context(|| format!("llm.providers.{}.defaults.guardrails", provider.name))?;
+		}
 		if providers_by_name
 			.insert(provider.name.clone(), provider)
 			.is_some()

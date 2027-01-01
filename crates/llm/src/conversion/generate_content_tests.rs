@@ -2005,3 +2005,17 @@ fn image_detail_sets_part_media_resolution(#[case] detail: &str, #[case] expecte
 	}));
 	assert_eq!(out["contents"][0]["parts"][0]["mediaResolution"], expected);
 }
+
+#[test]
+fn converted_chat_tool_signature_presence_uses_existing_id_encoding() {
+	use super::{has_tool_call_signature, join_tool_call_id};
+	for signature in [None, Some(""), Some("opaque"), Some("a__thought__b")] {
+		let id = join_tool_call_id("call".into(), signature);
+		assert_eq!(
+			has_tool_call_signature(&id),
+			signature.is_some_and(|s| !s.is_empty())
+		);
+	}
+	assert!(!has_tool_call_signature("call__thought__"));
+	assert!(!has_tool_call_signature("ordinary-call"));
+}

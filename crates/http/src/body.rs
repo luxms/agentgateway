@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,11 +26,94 @@ pub trait BodyObserver: Send + 'static {
 }
 
 #[derive(Default)]
-struct BodyObservers(Vec<Box<dyn BodyObserver>>);
+struct BodyObservers {
+	entries: Vec<Box<dyn BodyObserver>>,
+	// Weak identities deduplicate a shared replay report without retaining old
+	// attempt failures. Expired attempts are pruned on the next notification.
+	semantic_seen: Vec<Weak<SemanticFailure>>,
+}
+
+type SemanticErrorSlot = Arc<parking_lot::Mutex<Option<Arc<SemanticFailure>>>>;
+#[derive(Debug)]
+struct SemanticFailure(axum_core::Error);
+#[derive(Debug)]
+struct SemanticFailureNotification(Arc<SemanticFailure>);
+impl std::fmt::Display for SemanticFailureNotification {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		std::fmt::Display::fmt(&self.0.0, f)
+	}
+}
+impl std::error::Error for SemanticFailureNotification {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.0.0)
+	}
+}
+
+/// Reports an application-level body failure without aborting delivery of its
+/// terminal payload. The managed owner notifies its lifecycle observers; HTTP
+/// data and EOF remain unchanged. The handle never retains that owner.
+#[derive(Clone, Debug)]
+pub struct SemanticErrorReporter(Weak<parking_lot::Mutex<Option<Arc<SemanticFailure>>>>);
+impl SemanticErrorReporter {
+	/// The first reported failure wins. Reports after owner destruction are ignored.
+	pub fn report(&self, error: axum_core::Error) {
+		if let Some(slot) = self.0.upgrade() {
+			let mut first = slot.lock();
+			if first.is_none() {
+				*first = Some(Arc::new(SemanticFailure(error)));
+			}
+		}
+	}
+}
+impl BodyObservers {
+	fn remember_semantic(&mut self, failure: &Arc<SemanticFailure>) -> bool {
+		self.semantic_seen.retain(|seen| seen.strong_count() > 0);
+		let identity = Arc::downgrade(failure);
+		if self.semantic_seen.iter().any(|seen| seen.ptr_eq(&identity)) {
+			return false;
+		}
+		self.semantic_seen.push(identity);
+		true
+	}
+	fn semantic_error(&mut self, failure: Arc<SemanticFailure>) {
+		if !self.remember_semantic(&failure) {
+			return;
+		}
+		let error = axum_core::Error::new(SemanticFailureNotification(failure));
+		for observer in &mut self.entries {
+			observer.on_error(&error);
+		}
+	}
+	fn on_error(&mut self, error: &axum_core::Error) {
+		if let Some(notification) = std::error::Error::source(error)
+			.and_then(|source| source.downcast_ref::<SemanticFailureNotification>())
+			&& !self.remember_semantic(&notification.0)
+		{
+			return;
+		}
+		for observer in &mut self.entries {
+			observer.on_error(error);
+		}
+	}
+	fn push(&mut self, mut observer: Box<dyn BodyObserver>) {
+		self.semantic_seen.retain(|seen| seen.strong_count() > 0);
+		for failure in self.semantic_seen.iter().filter_map(Weak::upgrade) {
+			observer.on_error(&axum_core::Error::new(SemanticFailureNotification(failure)));
+		}
+		self.entries.push(observer);
+	}
+}
+
+fn reported_failure(slot: &Option<SemanticErrorSlot>) -> Option<Arc<SemanticFailure>> {
+	// Clone under the mailbox lock, then release it before arbitrary observer callbacks.
+	slot.as_ref().and_then(|slot| slot.lock().clone())
+}
 
 impl std::fmt::Debug for BodyObservers {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_tuple("BodyObservers").field(&self.0.len()).finish()
+		f.debug_tuple("BodyObservers")
+			.field(&self.entries.len())
+			.finish()
 	}
 }
 
@@ -77,6 +161,21 @@ struct BodyInner {
 	deadline: Option<tokio::time::Instant>,
 	recorded: Option<RecordedBodyHandle>,
 	observers: BodyObservers,
+	semantic_error: Option<SemanticErrorSlot>,
+}
+
+impl BodyInner {
+	fn flush_semantic_error(&mut self) {
+		if let Some(failure) = reported_failure(&self.semantic_error) {
+			self.observers.semantic_error(failure);
+		}
+	}
+}
+impl Drop for BodyInner {
+	fn drop(&mut self) {
+		drop(std::mem::take(&mut self.representation));
+		self.flush_semantic_error();
+	}
 }
 
 /// State shared across sequential delivery attempts of the same original content.
@@ -88,18 +187,25 @@ pub struct ReplayBodyState {
 	deadline: Option<tokio::time::Instant>,
 	record_limit: Option<usize>,
 	observers: std::sync::Arc<parking_lot::Mutex<BodyObservers>>,
+	semantic_error: Option<SemanticErrorSlot>,
+}
+
+impl Drop for ReplayBodyState {
+	fn drop(&mut self) {
+		if let Some(failure) = reported_failure(&self.semantic_error) {
+			self.observers.lock().semantic_error(failure);
+		}
+	}
 }
 
 struct ReplayObservers(std::sync::Arc<parking_lot::Mutex<BodyObservers>>);
 
 impl BodyObserver for ReplayObservers {
 	fn on_error(&mut self, error: &axum_core::Error) {
-		for observer in &mut self.0.lock().0 {
-			observer.on_error(error);
-		}
+		self.0.lock().on_error(error);
 	}
 	fn on_frame(&mut self, frame: &Frame<Bytes>) {
-		for observer in &mut self.0.lock().0 {
+		for observer in &mut self.0.lock().entries {
 			observer.on_frame(frame);
 		}
 	}
@@ -130,8 +236,10 @@ impl ReplayBodyState {
 			representation,
 			recorded: None,
 			observers: BodyObservers::default(),
+			semantic_error: self.semantic_error.clone(),
 		}));
-		if !self.observers.lock().0.is_empty() {
+		let has_observers = !self.observers.lock().entries.is_empty();
+		if has_observers {
 			body = body.with_observer(ReplayObservers(self.observers.clone()));
 		}
 		if let Some(limit) = self.record_limit {
@@ -208,6 +316,7 @@ impl Body {
 			extensions: self.0.extensions.clone(),
 			deadline: self.0.deadline,
 			record_limit: self.0.recorded.as_ref().map(RecordedBodyHandle::limit),
+			semantic_error: self.0.semantic_error.take(),
 			observers: std::sync::Arc::new(parking_lot::Mutex::new(std::mem::take(
 				&mut self.0.observers,
 			))),
@@ -231,6 +340,7 @@ impl Body {
 			},
 			recorded: None,
 			observers: BodyObservers::default(),
+			semantic_error: None,
 		}))
 	}
 
@@ -271,8 +381,19 @@ impl Body {
 	/// observer may see the old and new body frames with no ability to distinguish these; its generally
 	/// recommended to not mutate the body after an observer is added.
 	pub fn with_observer(mut self, observer: impl BodyObserver) -> Self {
-		self.0.observers.0.push(Box::new(observer));
+		self.0.flush_semantic_error();
+		self.0.observers.push(Box::new(observer));
 		self
+	}
+
+	/// Opt into a first-failure mailbox retained with this body's lifecycle
+	/// observers, including content transforms and replay of the same exchange.
+	pub fn semantic_error_reporter(&mut self) -> SemanticErrorReporter {
+		let slot = self
+			.0
+			.semantic_error
+			.get_or_insert_with(|| Arc::new(parking_lot::Mutex::new(None)));
+		SemanticErrorReporter(Arc::downgrade(slot))
 	}
 
 	pub fn with_drop_guard(self, guard: impl Send + 'static) -> Self {
@@ -393,6 +514,7 @@ impl Body {
 			representation,
 			recorded: None,
 			observers: BodyObservers::default(),
+			semantic_error: None,
 		}))
 	}
 
@@ -422,7 +544,11 @@ impl Body {
 	/// its inspection and remaining delivery state. The owner's observers
 	/// remain attached. This is not a replacement API for unrelated request/response bodies.
 	pub fn restore_content(&mut self, mut content: Body) {
-		debug_assert!(content.0.recorded.is_none() && content.0.observers.0.is_empty());
+		debug_assert!(
+			content.0.recorded.is_none()
+				&& content.0.observers.entries.is_empty()
+				&& content.0.semantic_error.is_none()
+		);
 		self.0.representation = std::mem::take(&mut content.0.representation);
 		self.0.extensions = std::mem::take(&mut content.0.extensions);
 		if let Some(recorded) = &self.0.recorded {
@@ -662,6 +788,7 @@ impl From<Bytes> for Body {
 			},
 			recorded: None,
 			observers: BodyObservers::default(),
+			semantic_error: None,
 		}))
 	}
 }
@@ -688,14 +815,13 @@ impl http_body::Body for Body {
 	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let this = &mut *self.get_mut().0;
 		let poll = Pin::new(&mut this.representation).poll_frame(cx);
+		this.flush_semantic_error();
 		if let Poll::Ready(frame) = &poll {
 			if let Some(Err(error)) = frame {
-				for observer in &mut this.observers.0 {
-					observer.on_error(error);
-				}
+				this.observers.on_error(error);
 			}
 			if let Some(Ok(frame)) = frame {
-				for observer in &mut this.observers.0 {
+				for observer in &mut this.observers.entries {
 					observer.on_frame(frame);
 				}
 			}

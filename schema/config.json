@@ -6162,6 +6162,17 @@
     "PromptGuard": {
       "type": "object",
       "properties": {
+        "tokenization": {
+          "description": "Reversible replacement of sensitive text before provider calls.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokenization"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "streaming": {
           "description": "Apply prompt guards to streaming responses and realtime websocket messages.",
           "$ref": "#/$defs/PromptGuardStreamingMode"
@@ -6183,6 +6194,13 @@
       },
       "additionalProperties": false
     },
+    "Tokenization": {
+      "description": "Per-recognizer reversible tokenization. Omitted keys inherit from a broader scope.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
     "PromptGuardStreamingMode": {
       "oneOf": [
         {
@@ -6194,6 +6212,11 @@
           "description": "Apply prompt guards to streaming responses and realtime websocket messages.",
           "type": "string",
           "const": "Enabled"
+        },
+        {
+          "description": "Inspect complete supported streamed responses before sending headers or content.\nRequires an explicit request timeout. Chat local toolInput guards inspect decoded\nfunction-argument string values; supported remote guards inspect messages only.",
+          "type": "string",
+          "const": "Buffered"
         }
       ]
     },
@@ -6358,7 +6381,7 @@
           "const": "toolOutput"
         },
         {
-          "description": "Tool call arguments.\n\nIn APIs that send tool arguments as opaque JSON, such as Completions, the arguments are masked as a single string,\nmeaning a prompt guard has the potential to rewrite the arguments into invalid JSON.",
+          "description": "Tool call arguments.\n\nOrdinary Completions guards inspect opaque encoded arguments as one string,\nso a mask may produce invalid JSON. Supported streaming Chat tool guards instead inspect decoded JSON string values\nand re-encode changed arguments: local rules in Buffered, or scoped built-in\nsequences in Enabled. Native Responses inspects decoded function arguments\nand plain custom-tool input: local rules in Buffered, scoped built-ins in Enabled.\nEnabled calls with a Mask finding wait for terminal signature association.\nMessages and ToolInput can share ordered guards.\nObject keys and non-string values are not inspected.",
           "type": "string",
           "const": "toolInput"
         }
@@ -14480,6 +14503,17 @@
               "type": "null"
             }
           ]
+        },
+        "guardrails": {
+          "description": "Guardrail defaults for models referencing this provider.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalLLMProviderGuardrails"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -14493,6 +14527,23 @@
           }
         }
       ]
+    },
+    "LocalLLMProviderGuardrails": {
+      "type": "object",
+      "properties": {
+        "tokenization": {
+          "description": "Reversible replacement of sensitive text before provider calls.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokenization"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "LocalLLMModels": {
       "type": "object",

@@ -197,3 +197,85 @@ fn provider_streams_decode_the_same_however_they_are_split() {
 		}
 	}
 }
+
+fn decode_with_types(
+	chunks: &[&[u8]],
+	limit: usize,
+	capture: bool,
+) -> Vec<(SseFrame, Option<Vec<u8>>)> {
+	let mut decoder = if capture {
+		SseDecoder::new(limit).with_event_type()
+	} else {
+		SseDecoder::new(limit)
+	};
+	let mut input = BytesMut::new();
+	let mut output = Vec::new();
+	for chunk in chunks {
+		input.extend_from_slice(chunk);
+		while let Some(frame) = decoder.decode(&mut input).unwrap() {
+			output.push((frame, decoder.event_type().map(<[u8]>::to_vec)));
+		}
+	}
+	while let Some(frame) = decoder.decode_eof(&mut input).unwrap() {
+		output.push((frame, decoder.event_type().map(<[u8]>::to_vec)));
+	}
+	output
+}
+
+#[test]
+fn buffered_responses_event_types_follow_framing_at_every_split() {
+	for ending in ["\n", "\r", "\r\n"] {
+		let input = format!("\u{feff}{}", "event: discarded\n\nevent: old\ndata: a\nevent: right\ndata: b\n\nevent: discarded-again\n\ndata: c\n\nevent: old\nevent\ndata: d\n\nevent: event\ndata: e\n\nevent: response.completed\ndata: [DONE]".replace('\n', ending)).into_bytes();
+		let expected = vec![
+			(event("a\nb"), Some(b"right".to_vec())),
+			(event("c"), None),
+			(event("d"), Some(vec![])),
+			(event("e"), Some(b"event".to_vec())),
+			(event("[DONE]"), Some(b"response.completed".to_vec())),
+		];
+		for cut in 0..=input.len() {
+			let chunks = [&input[..cut], &input[cut..]];
+			assert_eq!(
+				decode_with_types(&chunks, 1024, true),
+				expected,
+				"split {cut}, ending {ending:?}"
+			);
+			let plain = decode_with_types(&chunks, 1024, false);
+			assert_eq!(
+				plain.iter().map(|(frame, _)| frame).collect::<Vec<_>>(),
+				expected.iter().map(|(frame, _)| frame).collect::<Vec<_>>()
+			);
+			assert!(plain.iter().all(|(_, kind)| kind.is_none()));
+		}
+		let bytes: Vec<&[u8]> = input.chunks(1).collect();
+		assert_eq!(decode_with_types(&bytes, 1024, true), expected);
+	}
+}
+
+#[test]
+fn buffered_responses_event_type_is_cleared_on_oversize_recovery() {
+	let input = b"event: old\ndata: oversized value\n\nevent: x\ndata: a\n\ndata: b\n\n";
+	for cut in 0..=input.len() {
+		assert_eq!(
+			decode_with_types(&[&input[..cut], &input[cut..]], 16, true),
+			vec![
+				(SseFrame::TooLarge, None),
+				(event("a"), Some(b"x".to_vec())),
+				(event("b"), None),
+			]
+		);
+	}
+}
+
+#[test]
+fn buffered_responses_event_type_capture_preserves_raw_bytes_and_exact_limit() {
+	let input = b"event: \xff\ndata: a\n\n";
+	assert_eq!(
+		decode_with_types(&[input], 15, true),
+		vec![(event("a"), Some(vec![0xff]))]
+	);
+	assert_eq!(
+		decode_with_types(&[input], 14, true),
+		vec![(SseFrame::TooLarge, None)]
+	);
+}

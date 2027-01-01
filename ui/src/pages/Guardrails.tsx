@@ -1,5 +1,5 @@
 import { useBlocker } from '@tanstack/react-router';
-import { Button, Checkbox, Input, InputNumber, Select } from 'antd';
+import { Button, Checkbox, Input, InputNumber, Select, Tag } from 'antd';
 import {
 	Braces,
 	ChevronDown,
@@ -57,10 +57,18 @@ import { InlineRows } from '@/policies/InlineRows';
 import { FailureModeField } from '@/policies/PolicyFormControls';
 import { PolicySteps } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
+import type { RecognizerMetadata } from '@/recognizers';
+import {
+	recognizerOptions,
+	tokenizationConfigError,
+	tokenizationOptions,
+	tokenizingRecognizers,
+	unavailableRecognizerError
+} from '@/recognizers';
 import { type SchemaHelp, useSchemaHelp } from '@/schemaHelp';
 import type { GatewayConfig, LlmGuardrail } from '@/types';
 
-type BuiltinRule = 'ssn' | 'creditCard' | 'phoneNumber' | 'email' | 'caSin';
+type BuiltinRule = string;
 type GuardPhase = 'request' | 'response';
 type GuardObject = NonNullable<LlmGuardrail['request']>[number];
 type GuardKind =
@@ -143,13 +151,6 @@ type RegexRulesShape = {
 	action?: RegexAction;
 	rules?: Array<{ builtin?: BuiltinRule; pattern?: string }>;
 };
-const builtinOptions: Array<{ value: BuiltinRule; label: string }> = [
-	{ value: 'email', label: 'Email' },
-	{ value: 'phoneNumber', label: 'Phone' },
-	{ value: 'creditCard', label: 'Credit card' },
-	{ value: 'ssn', label: 'SSN' },
-	{ value: 'caSin', label: 'CA SIN' }
-];
 
 const requestGuardKinds: Array<{ value: GuardKind; label: string; icon: ReactNode }> = [
 	{
@@ -193,6 +194,8 @@ const responseGuardKinds = requestGuardKinds.filter(kind => kind.value !== 'open
 
 export function GuardrailsPage() {
 	const runtime = useRuntimeInfo();
+	const catalogue = runtime.data?.recognizers;
+	const tokenizers = tokenizingRecognizers(catalogue ?? []);
 	const hybrid = runtime.data?.ui.configStoreMode === 'hybrid';
 	const query = useConfigResourcesByKind('llm.policy');
 	const current = query.data?.resources.find(item => item.id === 'guardrails');
@@ -205,6 +208,7 @@ export function GuardrailsPage() {
 	const resource = action && snapshot.action === action ? snapshot.resource : current;
 	const stale = !deepEqual(resource, current);
 	const policy = (resource?.value ?? {}) as LlmGuardrail;
+	const tokenizationError = tokenizationConfigError(policy.tokenization ?? {}, catalogue);
 	const fileOwned = hybrid && resource?.source === 'file';
 	const loading = runtime.isLoading || query.isLoading;
 	const error = runtime.error ?? query.error;
@@ -295,6 +299,23 @@ export function GuardrailsPage() {
 											Add {side} guard
 										</Button>
 									</header>
+									{side === 'response' && (
+										<StatusBanner
+											state={policy.streaming === 'Enabled' ? 'warn' : 'info'}
+											title={`Global streaming inspection: ${policy.streaming ?? 'Disabled'}`}
+										>
+											<p>
+												{policy.streaming === 'Buffered'
+													? 'Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies are fully buffered before headers or content are sent. Requires a route request timeout. Supports local rules and remote guards; webhook inspection covers content only.'
+													: policy.streaming === 'Enabled'
+														? 'Enabled inspects built-in Mask, Reject and Audit guards in configured order for Chat Completions, Responses, Messages and Gemini GenerateContent. Chat Mask covers content/refusal; Responses checks supported reasoning and repeated copies; Messages checks text and visible thinking; GenerateContent checks visible and thought text per candidate. Other policies use windows that can miss content across boundaries.'
+														: 'Streaming responses are not inspected by this global setting. Model settings may additionally enable streaming inspection.'}
+											</p>
+											<Button disabled={saving || fileOwned} onClick={() => setDrawer('streaming')}>
+												Edit streaming inspection
+											</Button>
+										</StatusBanner>
+									)}
 									{items.map((item, i) => {
 										const guard = parseGuard(item);
 										const label = guardKindLabel(guard.kind);
@@ -310,7 +331,7 @@ export function GuardrailsPage() {
 													{guardKindIcon(guard.kind)}
 													<span>
 														<strong>{label}</strong>
-														<small>{guardSummary(guard)}</small>
+														<small>{guardSummary(guard, catalogue ?? [])}</small>
 													</span>
 													{guard.kind !== 'unsupported' && (
 														<span className="guard-action">{capitalize(guard.action)}</span>
@@ -332,8 +353,75 @@ export function GuardrailsPage() {
 							</Panel>
 						);
 					})}
+					<Panel>
+						<section className="guard-section">
+							<header>
+								<div>
+									<h3>
+										Data tokenization <Tag color="warning">(Beta)</Tag>
+									</h3>
+									<p>
+										Replace sensitive data with temporary tokens before sending it to the model.
+										Restore original values in replies, including streaming replies.
+									</p>
+								</div>
+								<Button
+									icon={<Pencil size={15} />}
+									disabled={saving || fileOwned}
+									onClick={() => setDrawer('tokenization')}
+								>
+									Edit tokenization
+								</Button>
+							</header>
+							<p>
+								{!catalogue
+									? 'Recognizer catalogue unavailable.'
+									: tokenizers.length === 0
+										? 'No recognizers in this build support tokenization.'
+										: tokenizers
+												.map(
+													item =>
+														`${item.name}: ${policy.tokenization?.[item.id] ? 'Enabled' : 'Disabled'}`
+												)
+												.join(' · ')}
+							</p>
+							<p className="muted-copy">Provider and model settings can override this default.</p>
+							{tokenizationError && (
+								<StatusBanner state="warn" title="Tokenization unavailable">
+									{tokenizationError}
+								</StatusBanner>
+							)}
+						</section>
+					</Panel>
+					{drawer === 'tokenization' && !fileOwned && (
+						<TokenizationDrawer
+							catalogue={catalogue}
+							policy={policy}
+							config={config.data}
+							databaseBacked={hybrid}
+							stale={stale}
+							saving={saving}
+							error={saveError}
+							onSave={save}
+							onClose={close}
+						/>
+					)}
+					{drawer === 'streaming' && !fileOwned && (
+						<StreamingGuardDrawer
+							catalogue={catalogue}
+							policy={policy}
+							config={config.data}
+							databaseBacked={hybrid}
+							stale={stale}
+							saving={saving}
+							error={saveError}
+							onSave={save}
+							onClose={close}
+						/>
+					)}
 					{editing && !fileOwned && (
 						<GuardDrawer
+							catalogue={catalogue}
 							key={drawer}
 							phase={phase}
 							index={index}
@@ -372,7 +460,433 @@ export function GuardrailsPage() {
 	);
 }
 
+function TokenizationDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
+	policy: LlmGuardrail;
+	config?: GatewayConfig | null;
+	databaseBacked: boolean;
+	stale: boolean;
+	saving: boolean;
+	error?: string;
+	onSave: (next: LlmGuardrail) => void;
+	onClose: () => void;
+}) {
+	const [values, setValues] = useState<Record<string, boolean>>({ ...props.policy.tokenization });
+	const options = tokenizationOptions(props.catalogue ?? [], values);
+	const validationError = tokenizationConfigError(values, props.catalogue);
+	const dirty = !deepEqual(values, props.policy.tokenization ?? {});
+	const next = cleanEmpty({
+		...props.policy,
+		tokenization: Object.keys(values).length ? values : undefined
+	}) as LlmGuardrail;
+	function setValue(id: string, enabled: boolean) {
+		setValues(previous => {
+			const next = { ...previous };
+			if (enabled) next[id] = true;
+			else delete next[id];
+			return next;
+		});
+	}
+	const blocker = useBlocker({
+		shouldBlockFn: ({ current, next }) =>
+			dirty && !props.saving && current.pathname !== next.pathname,
+		enableBeforeUnload: false,
+		withResolver: true
+	});
+	return (
+		<>
+			{blocker.status === 'blocked' && (
+				<ConfirmDialog
+					title="Discard unsaved changes?"
+					destructive
+					confirmLabel="Discard changes"
+					onCancel={blocker.reset}
+					onConfirm={blocker.proceed}
+				>
+					<p>Your guard changes will be lost.</p>
+				</ConfirmDialog>
+			)}
+			<Drawer
+				title="Data tokenization (Beta)"
+				onClose={props.onClose}
+				dirty={dirty}
+				saving={props.saving}
+				error={props.error ?? validationError ?? undefined}
+				footer={requestClose => (
+					<ConfigDiffSaveActions
+						config={props.config}
+						resourceDiff={
+							props.databaseBacked ? { original: props.policy, modified: next } : undefined
+						}
+						diffTitle="Guardrails config diff"
+						saveLabel="Save tokenization"
+						saving={props.saving}
+						saveDisabled={!dirty || props.stale || Boolean(validationError)}
+						diffDisabled={!dirty}
+						onCancel={requestClose}
+						onSave={() => {
+							if (!validationError) props.onSave(next);
+						}}
+						applyDiff={config => setLlmGuardrails(config, next)}
+					/>
+				)}
+			>
+				{options.map(item => (
+					<div key={item.value}>
+						{item.available ? (
+							<Checkbox
+								checked={values[item.value] ?? false}
+								onChange={event => setValue(item.value, event.target.checked)}
+							>
+								{item.label}
+							</Checkbox>
+						) : (
+							<Button danger onClick={() => setValue(item.value, false)}>
+								Remove {item.compiled ? 'disabled' : 'unavailable'} tokenization {item.value}
+							</Button>
+						)}
+						{item.description && <p className="muted-copy">{item.description}</p>}
+					</div>
+				))}
+				{options.length === 0 && (
+					<p className="muted-copy">
+						This gateway build has no recognizers with tokenization support.
+					</p>
+				)}
+				<p className="muted-copy">
+					Repeated recognized values reuse the same token within a request and recognizer. Tokens
+					are private to each request.
+				</p>
+				<p className="muted-copy">
+					This early feature applies only to Chat Completions, including streaming replies. Other
+					APIs continue normally without tokenization and can send sensitive values to the provider
+					unchanged. Images, attachments, metadata and tool definitions are not inspected. Request
+					guards run before tokenization. Response guards run before restoration.
+				</p>
+			</Drawer>
+		</>
+	);
+}
+
+function streamingPolicyError(
+	policy: LlmGuardrail,
+	config: GatewayConfig | null | undefined,
+	catalogue: RecognizerMetadata[] | undefined
+) {
+	const configured = [...(policy.request ?? []), ...(policy.response ?? [])].flatMap(guard => {
+		const rules = valueRecord(valueRecord(guard).regex).rules;
+		return Array.isArray(rules)
+			? rules.flatMap(rule =>
+					typeof valueRecord(rule).builtin === 'string' ? [String(valueRecord(rule).builtin)] : []
+				)
+			: [];
+	});
+	if (configured.length > 0) {
+		const unavailable = unavailableRecognizerError(configured, catalogue);
+		if (unavailable) return unavailable;
+	}
+	if (policy.streaming === 'Buffered') {
+		const index = (policy.response ?? []).findIndex(guard => {
+			const scope = valueRecord(guard).scope;
+			return (
+				!['regex', 'webhook', 'bedrockGuardrails', 'googleModelArmor', 'azureContentSafety'].some(
+					key => valueRecord(guard)[key]
+				) ||
+				(Array.isArray(scope) &&
+					scope.some(
+						item => item !== 'messages' && !(valueRecord(guard).regex && item === 'toolInput')
+					))
+			);
+		});
+		if (index >= 0)
+			return `Response guard ${index + 1} is not supported by Buffered inspection. Buffered supports local rules and remote guards in the messages scope; local Chat and Responses rules also support toolInput.`;
+		const azureIndex = (policy.response ?? []).findIndex(
+			guard => 'azureContentSafety' in guard && !valueRecord(guard.azureContentSafety).analyzeText
+		);
+		return azureIndex < 0
+			? null
+			: `Response guard ${azureIndex + 1}: Azure Buffered response inspection requires analyzeText; detectJailbreak applies only to requests.`;
+	}
+	if (policy.streaming !== 'Enabled') return null;
+	// The backend validates complete merged attachments and the selected API.
+	if (!config) return null;
+	const models = config.llm?.models ?? [];
+	if (models.length > 0 && models.every(model => model.guardrails?.streaming === 'Buffered')) {
+		return streamingPolicyError({ ...policy, streaming: 'Buffered' }, config, catalogue);
+	}
+
+	const responses = policy.response ?? [];
+	const scopedBuiltins =
+		responses.length > 0 &&
+		responses.every(guard => {
+			const scope = valueRecord(guard).scope;
+			const rules = 'regex' in guard && guard.regex ? valueRecord(guard.regex).rules : undefined;
+			return (
+				Array.isArray(rules) &&
+				rules.length > 0 &&
+				rules.every(rule =>
+					catalogue?.some(
+						item => item.id === valueRecord(rule).builtin && item.streaming.profile !== 'none'
+					)
+				) &&
+				(scope === undefined ||
+					(Array.isArray(scope) &&
+						scope.length > 0 &&
+						scope.every(item => item === 'messages' || item === 'toolInput')))
+			);
+		});
+	if (scopedBuiltins) return null;
+	const scopedIndex = responses.findIndex(guard => {
+		const scope = valueRecord(guard).scope;
+		return Array.isArray(scope) && scope.some(item => item !== 'messages');
+	});
+	if (scopedIndex >= 0)
+		return `Response guard ${scopedIndex + 1} uses a scope unsupported by Enabled inspection. Chat and Responses support messages/toolInput built-in sequences; custom tool regex requires Buffered.`;
+
+	const index = (policy.response ?? []).findIndex(
+		guard =>
+			'regex' in guard && guard.regex && (valueRecord(guard.regex).action ?? 'mask') === 'mask'
+	);
+	return index < 0
+		? null
+		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered compiled-in recognizer rules across messages guards, including mixed Mask, Reject and Audit. Policies containing Mask support Chat content/refusal, supported Responses fields, Messages text/thinking and GenerateContent visible/thought text. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+}
+
+function StreamingGuardDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
+	policy: LlmGuardrail;
+	config?: GatewayConfig | null;
+	databaseBacked: boolean;
+	stale: boolean;
+	saving: boolean;
+	error?: string;
+	onSave: (next: LlmGuardrail) => void;
+	onClose: () => void;
+}) {
+	const [mode, setMode] = useState(props.policy.streaming ?? 'Disabled');
+	const next: LlmGuardrail = { ...props.policy, streaming: mode };
+	const dirty = mode !== (props.policy.streaming ?? 'Disabled');
+	const error = streamingPolicyError(next, props.config, props.catalogue);
+	const blocker = useBlocker({
+		shouldBlockFn: ({ current, next }) =>
+			dirty && !props.saving && current.pathname !== next.pathname,
+		enableBeforeUnload: false,
+		withResolver: true
+	});
+	return (
+		<>
+			{blocker.status === 'blocked' && (
+				<ConfirmDialog
+					title="Discard unsaved changes?"
+					destructive
+					confirmLabel="Discard changes"
+					onCancel={blocker.reset}
+					onConfirm={blocker.proceed}
+				>
+					<p>Your streaming inspection changes will be lost.</p>
+				</ConfirmDialog>
+			)}
+			<Drawer
+				title="Streaming response inspection"
+				onClose={props.onClose}
+				dirty={dirty}
+				saving={props.saving}
+				error={props.error ?? error}
+				footer={requestClose => (
+					<ConfigDiffSaveActions
+						config={props.config}
+						resourceDiff={
+							props.databaseBacked ? { original: props.policy, modified: next } : undefined
+						}
+						diffTitle="Guardrails config diff"
+						saveLabel="Save streaming inspection"
+						saving={props.saving}
+						saveDisabled={!dirty || props.stale || Boolean(error)}
+						diffDisabled={!dirty}
+						onCancel={requestClose}
+						onSave={() => {
+							if (!error) props.onSave(next);
+						}}
+						applyDiff={config => setLlmGuardrails(config, next)}
+					/>
+				)}
+			>
+				<Field
+					label="Global streaming response inspection"
+					path="llm.policies.guardrails.streaming"
+				>
+					<Select
+						aria-label="Global streaming response inspection"
+						value={mode}
+						onChange={setMode}
+						disabled={props.saving}
+						options={[
+							{ value: 'Disabled', label: 'Disabled' },
+							{ value: 'Enabled', label: 'Enabled' },
+							{ value: 'Buffered', label: 'Buffered' }
+						]}
+					/>
+				</Field>
+				<p>
+					This changes the global setting only. The strongest inherited mode wins: Buffered, then
+					Enabled, then Disabled. A model cannot weaken the global mode.
+				</p>
+				{mode === 'Buffered' ? (
+					<StatusBanner state="info" title="Buffered inspection requirements">
+						<p>
+							Guarded Chat Completions, Responses, Messages and Gemini GenerateContent replies wait
+							for the entire response and guard verdict before sending headers or content. Configure
+							an explicit finite route request timeout. Original replies, assembled content and
+							sanitized output must fit the response buffer budgets. Exceeding a limit fails the
+							request; it does not switch modes.
+						</p>
+						<p>
+							Supports local rules and Bedrock guards over message text, refusal and supported
+							reasoning. Webhooks inspect content only; they cannot inspect refusal or reasoning.
+							Google Model Armor and Azure Content Safety can reject or audit. Message guards
+							exclude tool arguments. Chat reasoning details, audio, content arrays and snapshots
+							are unsupported. Chat and Responses token log probabilities are unsupported. Signed or
+							encrypted reasoning cannot be masked. Remote replies and mutations must fit the
+							response buffer. Malformed or unrepresentable remote results fail even with FailOpen.
+						</p>
+						<p>
+							Local Chat Completions guards with toolInput scope inspect decoded JSON string values
+							in function arguments and preserve valid JSON when masking. Object keys, numbers and
+							other non-string values remain unchanged. ToolInput is configured through the guard's
+							scope setting; remote tool guards and other client APIs are unsupported in this mode.
+							Signed tool arguments can be inspected but cannot be changed. Ordinary nonstreaming
+							Chat guards keep their existing encoded-argument behavior.
+						</p>
+						<p>
+							Responses inspection covers text, refusal and reasoning parts, including supported
+							completed-part, item and final-response copies. Valid incomplete responses retain
+							their status and reason after inspection. Annotated text cannot be masked. Webhook
+							replacement requires one existing output-text part per changed message. Changed fields
+							are coalesced into an original text position and every later copy is updated
+							consistently.
+						</p>
+						<p>
+							For native Responses, local guards with YAML scope [toolInput] inspect decoded JSON
+							string values in function-call arguments and the plain input of custom tool calls.
+							Every delta and full snapshot copy is updated consistently. Keys and numeric tokens
+							are preserved; signed calls cannot be masked. Combine [messages, toolInput] or
+							separate guards in configured order. Hosted tools and remote toolInput inspection
+							remain unsupported. Incomplete function arguments must still be valid JSON.
+						</p>
+						<p>
+							Messages inspection covers text and visible thinking in independent content blocks.
+							Signed thinking and annotated text cannot be masked. Tool input and redacted thinking
+							are preserved but not inspected by message guards. Hosted-tool, fallback and resumed
+							block streams are unsupported. Webhooks may replace only existing mutable text blocks.
+						</p>
+						<p>
+							Gemini GenerateContent inspection covers visible text and thought text per candidate,
+							including Vertex Gemini, for SSE and JSON-array replies. Signed or attributed text
+							cannot be masked. Tool and media payloads are preserved without inspection; streamed
+							audio transcripts and continuation protocols are unsupported. Webhook replacement
+							requires one existing mutable visible text run per changed candidate.
+						</p>
+						<p>
+							Protected Realtime operations are rejected before provider dispatch. This includes
+							Realtime with request-only guards. Unrelated APIs, ordinary HTTP request guards and
+							nonstreaming response guards retain their existing behavior. Ordinary HTTP replies
+							without response guards do not need buffering.
+						</p>
+					</StatusBanner>
+				) : (
+					<StatusBanner state="warn" title="Streaming inspection limitations">
+						<p>
+							Enabled inspects Chat Completions, Responses, Messages and Gemini GenerateContent
+							incrementally when the effective response policy contains only messages guards using
+							compiled-in recognizer rules. Mask, Reject and Audit can be combined in configured
+							order across guards. Mask applies built-in rules in their configured order; each later
+							rule or guard inspects the preceding transformed text. Safe text is released while
+							unresolved candidates remain held. Reject and Audit without Mask also cover simple
+							reasoning fields. In Chat Completions, Mask supports content and refusal; nonempty
+							reasoning is rejected. Tools and copied Chat output fields are not covered.
+						</p>
+						<p>
+							Responses inspection covers output text, refusal and supported reasoning/summary
+							fields, including repeated snapshots. Safe sanitized text can arrive before
+							completion. Annotated or encrypted text cannot be changed; incompatible metadata
+							discovered later stops the stream with an error, without retracting earlier safe
+							output. Tool payloads are excluded. Responses retains bounded text history for
+							snapshot checks, so long replies can exceed the response buffer limit even after
+							earlier text was delivered.
+						</p>
+						<p>
+							Messages inspection covers text and visible thinking in independent content blocks.
+							Signed or cited text cannot be changed. A signature or citation arriving after changed
+							text stops the stream with an error; earlier delivered content cannot be recalled.
+							Tool inputs and redacted thinking are excluded. Pending text and retained metadata are
+							bounded; ordinary released text does not accumulate as complete history.
+						</p>
+						<p>
+							GenerateContent streaming inspection covers visible and thought text per candidate for
+							Gemini and Vertex Gemini, with SSE or JSON-array replies. Safe text can arrive before
+							completion. Signed or attributed text cannot be changed; incompatible metadata
+							arriving later stops the stream with an error. Released text is not retained as full
+							history. Tool and media payloads are preserved without inspection; streamed audio
+							transcripts and continuation protocols remain unsupported.
+						</p>
+						<p>
+							Chat built-in guards with toolInput scope inspect decoded string values in function
+							arguments after their choice finishes. Each call must fit the buffer budget; an
+							unfinished call holds later events in wire order. Safe earlier message events can pass
+							unchanged. Object keys and numeric values are preserved. Signed calls cannot be
+							masked. Set the guard's YAML scope to [toolInput] or [messages, toolInput]. Separate
+							message and tool guards retain configuration order and one outcome per guard. Custom
+							tool regex requires Buffered. Other native tool APIs require their own support.
+						</p>
+						<p>
+							Responses built-in guards with YAML scope [toolInput] inspect decoded function
+							argument strings and plain custom-tool input after the item closes. Calls without a
+							Mask finding can progress then. Any Mask finding holds that call and later ordered
+							events until the terminal response settles signature associations, even when the final
+							bytes are unchanged. Signed input is rejected instead of modified. Every repeated copy
+							is updated consistently. Combine [messages, toolInput] or separate guards in
+							configured order. Original and transformed histories are bounded; hosted tools and
+							remote toolInput guards remain unsupported.
+						</p>
+						<p>
+							Guards keep configuration-order precedence. If a later Reject matches first, output
+							stops while earlier guard outcomes remain unresolved, including earlier Mask and Audit
+							results. The selected rejection can therefore wait for completion. This does not
+							buffer the complete response or switch to Buffered.
+						</p>
+						<p>
+							Email Mask replaces a matched address with {'<EMAIL_ADDRESS>'}; it does not restore
+							the original value. Long unresolved candidates can exceed the configured response
+							buffer limit and stop inspection.
+						</p>
+						<p>
+							Phone Mask replaces detected numbers with {'<PHONE_NUMBER>'}. Phone checks wait for
+							the complete candidate because later words or digits can change the result.
+						</p>
+						<p>
+							Other Enabled policies use text windows and can miss sensitive content across
+							boundaries or outside supported fields. Other streaming masks are unsupported: a
+							remote mask verdict rejects the response instead. Disabled skips streaming response
+							inspection at this level; ordinary HTTP request and nonstreaming response guards are
+							unchanged.
+						</p>
+						<p>
+							Realtime Enabled inspection supports built-in Reject, Audit and Mask guards on
+							response text and transcripts, including repeated complete copies. Safe text can
+							arrive before response completion. Active text history and session identities are
+							bounded. Audio bytes are not inspected or masked; checking a transcript cannot protect
+							audio already delivered. Realtime tool-input guards, signed text mutations and
+							Buffered execution are unsupported.
+						</p>
+					</StatusBanner>
+				)}
+			</Drawer>
+		</>
+	);
+}
+
 function GuardDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
 	phase: GuardPhase;
 	index: number | null;
 	policy: LlmGuardrail;
@@ -411,14 +925,16 @@ function GuardDrawer(props: {
 	});
 	function validate() {
 		if (!draft) return false;
-		const message = validateGuard(draft);
+		const message =
+			validateGuard(draft, props.catalogue) ??
+			streamingPolicyError(next, props.config, props.catalogue);
 		setError(message);
 		if (message) setStep(1);
 		return !message;
 	}
 	function choose(kind: GuardKind) {
 		if (draft && draft.kind !== 'unsupported') drafts.current[draft.kind] = draft;
-		setDraft(drafts.current[kind] ?? emptyGuardDraft(kind));
+		setDraft(drafts.current[kind] ?? emptyGuardDraft(kind, props.catalogue ?? []));
 		setStep(1);
 		setError(null);
 	}
@@ -467,7 +983,7 @@ function GuardDrawer(props: {
 									const guard = parseGuard(item);
 									return {
 										value: i + 1,
-										label: `${i + 2}. After ${guardKindLabel(guard.kind)} · ${guardSummary(guard)}`
+										label: `${i + 2}. After ${guardKindLabel(guard.kind)} · ${guardSummary(guard, props.catalogue ?? [])}`
 									};
 								})
 							]}
@@ -485,7 +1001,7 @@ function GuardDrawer(props: {
 						setStep(raw ? 1 : 0);
 						setError(null);
 					},
-					empty: buildGuard(emptyGuardDraft())
+					empty: buildGuard(emptyGuardDraft('builtin', props.catalogue ?? []))
 				}}
 				footer={requestClose => (
 					<ConfigDiffSaveActions
@@ -527,6 +1043,7 @@ function GuardDrawer(props: {
 											validate,
 											content: (
 												<GuardFields
+													catalogue={props.catalogue ?? []}
 													key={draft.kind}
 													phase={phase}
 													help={help}
@@ -549,6 +1066,7 @@ function GuardDrawer(props: {
 }
 
 function GuardFields(props: {
+	catalogue: RecognizerMetadata[];
 	phase: GuardPhase;
 	help: SchemaHelp;
 	guard: SupportedGuardDraft;
@@ -569,26 +1087,30 @@ function GuardFields(props: {
 					tooltip={help.field<RegexRules>('RegexRules', 'rules')}
 				>
 					<div className="method-grid">
-						{builtinOptions.map(({ label, value }) => {
-							const selected = guard.builtins.includes(value);
-							return (
-								<Button
-									shape="round"
-									type={selected ? 'primary' : 'default'}
-									aria-pressed={selected}
-									key={value}
-									onClick={() =>
-										patch({
-											builtins: selected
-												? guard.builtins.filter(item => item !== value)
-												: [...guard.builtins, value]
-										})
-									}
-								>
-									{label}
-								</Button>
-							);
-						})}
+						{recognizerOptions(props.catalogue, guard.builtins).map(
+							({ label, value, description, available }) => {
+								const selected = guard.builtins.includes(value);
+								return (
+									<Button
+										shape="round"
+										type={selected ? 'primary' : 'default'}
+										aria-pressed={selected}
+										danger={!available}
+										title={description || undefined}
+										key={value}
+										onClick={() =>
+											patch({
+												builtins: selected
+													? guard.builtins.filter(item => item !== value)
+													: [...guard.builtins, value]
+											})
+										}
+									>
+										{label}
+									</Button>
+								);
+							}
+						)}
 					</div>
 				</FieldGroup>
 			)}
@@ -1238,12 +1760,17 @@ function withRejection(guard: GuardDraftBase, value: Record<string, unknown>): G
 	}) as GuardObject;
 }
 
-function emptyGuardDraft(kind: GuardKind = 'builtin'): SupportedGuardDraft {
+function emptyGuardDraft(kind: GuardKind, catalogue: RecognizerMetadata[]): SupportedGuardDraft {
 	const base = { kind, rejectionStatus: '', rejectionBody: '' };
 	const remote = { ...base, failureMode: 'failClosed', action: 'reject' } as const;
 	switch (kind) {
 		case 'builtin':
-			return { ...base, kind, action: 'reject', builtins: ['email'] };
+			return {
+				...base,
+				kind,
+				action: 'reject',
+				builtins: catalogue.length ? [catalogue[0].id] : []
+			};
 		case 'regex':
 			return { ...base, kind, action: 'reject', patterns: [''] };
 		case 'webhook':
@@ -1275,8 +1802,12 @@ function emptyGuardDraft(kind: GuardKind = 'builtin'): SupportedGuardDraft {
 	}
 }
 
-function validateGuard(guard: GuardDraft) {
+function validateGuard(guard: GuardDraft, catalogue: RecognizerMetadata[] | undefined) {
 	if (guard.kind === 'unsupported') return null;
+	if (guard.kind === 'builtin') {
+		const unavailable = unavailableRecognizerError(guard.builtins, catalogue);
+		if (unavailable) return unavailable;
+	}
 	if (guard.kind === 'builtin' && guard.builtins.length === 0) {
 		return 'Each built-in detector guard needs at least one detector.';
 	}
@@ -1344,13 +1875,13 @@ function guardDrawerIndex(value: string | null, phase: GuardPhase, guardCount: n
 	return Number.isInteger(index) && index >= 0 && index < guardCount ? index : null;
 }
 
-function guardSummary(guard: GuardDraft) {
+function guardSummary(guard: GuardDraft, catalogue: RecognizerMetadata[]) {
 	switch (guard.kind) {
 		case 'unsupported':
 			return 'Edit in YAML';
 		case 'builtin':
 			return guard.builtins
-				.map(value => builtinOptions.find(item => item.value === value)?.label ?? value)
+				.map(value => catalogue.find(item => item.id === value)?.name ?? `${value} (unavailable)`)
 				.join(', ');
 		case 'regex':
 			return guard.patterns.join(' · ');

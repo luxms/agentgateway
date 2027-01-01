@@ -14,10 +14,167 @@ use crate::types::agent::{
 use crate::types::local::NormalizedLocalConfig;
 use crate::*;
 
+#[tokio::test]
+async fn buffered_model_promotion_validates_all_effective_attachments() {
+	let mut config = serde_json::json!({"llm": {
+		"policies":{"guardrails":{"streaming":"Enabled","response":[{
+			"regex":{"action":"mask","rules":[{"pattern":"secret"}]}
+		}]}},
+		"models":[{"name":"protected","provider":"openAI","guardrails":{"streaming":"Buffered"}}]
+	}});
+	let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+	let guard = normalized
+		.backends
+		.iter()
+		.flat_map(|backend| &backend.inline_policies)
+		.find_map(|policy| match policy {
+			BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+			_ => None,
+		})
+		.unwrap();
+	assert_eq!(
+		guard.streaming,
+		llm::policy::PromptGuardStreamingMode::Buffered
+	);
+	assert_eq!(
+		serde_json::to_value(guard).unwrap()["response"][0]["regex"]["action"],
+		"mask"
+	);
+	config["llm"]["models"]
+		.as_array_mut()
+		.unwrap()
+		.push(serde_json::json!({"name":"unpromoted","provider":"openAI"}));
+	let error = normalize_test_config(&config.to_string())
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains("response[0].regex.action"),
+		"{error}"
+	);
+	config["llm"]["models"].as_array_mut().unwrap().pop();
+	config["llm"]["policies"]["guardrails"]["response"][0]["scope"] = serde_json::json!([]);
+	assert!(
+		normalize_test_config(&config.to_string()).await.is_err(),
+		"intrinsic scope errors still fail even with a Buffered model"
+	);
+}
+
+#[cfg(feature = "recognizer-email")]
+#[tokio::test]
+async fn buffered_chat_tools_model_promotion_preserves_scopes_and_allows_builtin_unpromoted_sibling()
+ {
+	let mut config = serde_json::json!({"llm":{
+		"policies":{"guardrails":{"streaming":"Enabled","response":[{"scope":["toolInput"],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]}},
+		"models":[{"name":"protected","provider":"openAI","guardrails":{"streaming":"Buffered"}}]
+	}});
+	let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+	let guard = normalized
+		.backends
+		.iter()
+		.flat_map(|backend| &backend.inline_policies)
+		.find_map(|policy| match policy {
+			BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+			_ => None,
+		})
+		.unwrap();
+	assert_eq!(
+		guard.streaming,
+		llm::policy::PromptGuardStreamingMode::Buffered
+	);
+	assert_eq!(
+		guard.response[0].scope,
+		vec![agent_llm::ContentScope::ToolInput]
+	);
+	config["llm"]["models"]
+		.as_array_mut()
+		.unwrap()
+		.push(serde_json::json!({"name":"unpromoted","provider":"openAI"}));
+	normalize_test_config(&config.to_string()).await.unwrap();
+	// Custom regex retains the explicit Buffered requirement even though built-ins
+	// can now run on the unpromoted Chat model in Enabled mode.
+	config["llm"]["policies"]["guardrails"]["response"][0]["regex"]["rules"] =
+		serde_json::json!([{"pattern":"secret.*END"}]);
+	assert!(normalize_test_config(&config.to_string()).await.is_err());
+}
+
+#[test]
+fn buffered_prompt_guard_merge_preserves_strongest_mode_and_guard_order() {
+	use llm::policy::{PromptGuard, PromptGuardStreamingMode as Mode};
+	for shared_mode in [Mode::Disabled, Mode::Enabled, Mode::Buffered] {
+		for model_mode in [Mode::Disabled, Mode::Enabled, Mode::Buffered] {
+			let shared: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": shared_mode, "response":[{"regex":{"action":"reject","rules":[{"pattern":"first"}]}}]
+			})).unwrap();
+			let model: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": model_mode, "response":[{"regex":{"action":"audit","rules":[{"pattern":"second"}]}}]
+			})).unwrap();
+			let result = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			let expected = if [shared_mode, model_mode].contains(&Mode::Buffered) {
+				Mode::Buffered
+			} else if [shared_mode, model_mode].contains(&Mode::Enabled) {
+				Mode::Enabled
+			} else {
+				Mode::Disabled
+			};
+			assert_eq!(result.streaming, expected);
+			let value = serde_json::to_value(result).unwrap();
+			assert_eq!(
+				value["response"][0]["regex"]["rules"][0]["pattern"],
+				"first"
+			);
+			assert_eq!(
+				value["response"][1]["regex"]["rules"][0]["pattern"],
+				"second"
+			);
+		}
+	}
+}
+
+#[test]
+fn buffered_prompt_guards_validate_combined_capabilities() {
+	let buffered: llm::policy::PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Buffered"})).unwrap();
+	let mask: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"response":[{"regex":{"action":"mask","rules":[{"builtin":"email"}]}}]
+	}))
+	.unwrap();
+	for (shared, model) in [(buffered.clone(), mask.clone()), (mask, buffered.clone())] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_ok());
+	}
+	for (response, supported) in [
+		(
+			serde_json::json!({"scope":["toolInput"],"regex":{"action":"reject","rules":[{"builtin":"email"}]}}),
+			true,
+		),
+		(
+			serde_json::json!({"scope":["toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"email"}]}}),
+			false,
+		),
+		(
+			serde_json::json!({"scope":["toolInput"],"bedrockGuardrails":{"guardrailIdentifier":"g","guardrailVersion":"1","region":"us-east-1"}}),
+			false,
+		),
+	] {
+		let scoped: llm::policy::PromptGuard =
+			serde_json::from_value(serde_json::json!({"response":[response]})).unwrap();
+		for (shared, model) in [
+			(buffered.clone(), scoped.clone()),
+			(scoped, buffered.clone()),
+		] {
+			assert_eq!(
+				super::merge_prompt_guards(Some(shared), Some(model)).is_ok(),
+				supported
+			);
+		}
+	}
+}
+
 #[test]
 fn merged_prompt_guards_validate_streaming_scopes() {
 	let streaming: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
-		"streaming": "Enabled", "response": [{"regex": {"rules": []}}]
+		"streaming": "Enabled", "response": [{"regex": {"action": "reject", "rules": []}}]
 	}))
 	.unwrap();
 	let tools: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
@@ -29,8 +186,146 @@ fn merged_prompt_guards_validate_streaming_scopes() {
 		assert!(
 			err
 				.to_string()
-				.contains("streaming response guards only support the messages scope")
+				.contains("streaming response guards support messages")
 		);
+	}
+}
+
+#[test]
+fn merged_prompt_guards_reject_streaming_masks() {
+	let streaming: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"streaming": "Enabled"
+	}))
+	.unwrap();
+	let mask: llm::policy::PromptGuard = serde_json::from_value(serde_json::json!({
+		"response": [{"regex": {"rules": [{"pattern": "secret"}]}}]
+	}))
+	.unwrap();
+	// Each fragment is valid alone; combining their inherited mode/rules is not.
+	streaming.validate().unwrap();
+	mask.validate().unwrap();
+	for (shared, model) in [(streaming.clone(), mask.clone()), (mask, streaming)] {
+		let error = super::merge_prompt_guards(Some(shared), Some(model)).unwrap_err();
+		assert!(
+			error.to_string().contains("response[0].regex.action"),
+			"{error}"
+		);
+	}
+}
+
+#[test]
+fn merged_incremental_ssn_mask_validates_effective_policy_and_buffered_promotion() {
+	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+	let mask = parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}));
+	for (shared, model) in [(mode.clone(), mask.clone()), (mask.clone(), mode)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert!(merged.streaming.is_enabled());
+		assert_eq!(merged.response.len(), 1);
+	}
+	let another = parse(
+		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]}),
+	);
+	for (shared, model) in [(mask.clone(), another.clone()), (another, mask.clone())] {
+		let mut expected = shared.response.clone();
+		expected.extend(model.response.clone());
+		let expected = llm::policy::VerifiedBuiltinSequence::from_guards(&expected).unwrap();
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert!(merged.streaming.is_enabled());
+		assert_eq!(
+			llm::policy::VerifiedBuiltinSequence::from_guards(&merged.response),
+			Some(expected)
+		);
+	}
+	let custom = parse(
+		serde_json::json!({"streaming":"Enabled","response":[{"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]}),
+	);
+	for (shared, model) in [(mask.clone(), custom.clone()), (custom, mask.clone())] {
+		assert!(super::merge_prompt_guards(Some(shared), Some(model)).is_err());
+	}
+	let buffered = parse(
+		serde_json::json!({"streaming":"Buffered","response":[{"regex":{"rules":[{"pattern":"secret"}]}}]}),
+	);
+	let mut enabled_mask = mask;
+	enabled_mask.streaming = llm::policy::PromptGuardStreamingMode::Enabled;
+	for (shared, model) in [
+		(enabled_mask.clone(), buffered.clone()),
+		(buffered, enabled_mask),
+	] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			merged.streaming,
+			llm::policy::PromptGuardStreamingMode::Buffered
+		);
+		assert_eq!(merged.response.len(), 2);
+	}
+}
+
+#[test]
+fn verified_guard_inheritance_validates_complete_policy_and_explicit_buffered_promotion() {
+	for (builtin, detector) in [
+		("caSin", llm::policy::StreamingBuiltin::CaSin),
+		("creditCard", llm::policy::StreamingBuiltin::CreditCard),
+		("email", llm::policy::StreamingBuiltin::Email),
+		("phoneNumber", llm::policy::StreamingBuiltin::Phone),
+	] {
+		let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+		let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+		let selected =
+			parse(serde_json::json!({"response":[{"regex":{"rules":[{"builtin":builtin}]}}]}));
+		for (shared, model) in [(mode.clone(), selected.clone()), (selected.clone(), mode)] {
+			let merged = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(
+				merged
+					.verified_builtin()
+					.unwrap()
+					.detectors
+					.single()
+					.unwrap(),
+				detector
+			);
+		}
+		let ssn = parse(
+			serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"builtin":"ssn"}]}}]}),
+		);
+		for (shared, model) in [
+			(selected.clone(), ssn.clone()),
+			(ssn.clone(), selected.clone()),
+		] {
+			let merged = super::merge_prompt_guards(Some(shared.clone()), Some(model.clone()))
+				.unwrap()
+				.unwrap();
+			let compiled = llm::policy::VerifiedBuiltinMaskGuards::from_guards(&merged.response).unwrap();
+			assert_eq!(compiled.guard_count, 2);
+			assert_eq!(compiled.stages.len(), 2);
+			// Custom probes alongside Mask still need explicit Buffered execution.
+			let mut mixed = model;
+			mixed.response[0] = serde_json::from_value(
+				serde_json::json!({"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}),
+			)
+			.unwrap();
+			assert!(super::merge_prompt_guards(Some(shared), Some(mixed)).is_err());
+		}
+		let mut buffered = selected;
+		buffered.streaming = llm::policy::PromptGuardStreamingMode::Buffered;
+		for (shared, model) in [(buffered.clone(), ssn.clone()), (ssn, buffered)] {
+			let merged = super::merge_prompt_guards(Some(shared), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(
+				merged.streaming,
+				llm::policy::PromptGuardStreamingMode::Buffered
+			);
+			assert_eq!(merged.response.len(), 2);
+		}
 	}
 }
 
@@ -3222,6 +3517,177 @@ frontendPolicies:
 		.unwrap();
 }
 
+#[cfg(feature = "recognizer-email")]
+#[tokio::test]
+async fn email_tokenization_uses_the_most_specific_explicit_value() {
+	use serde_json::json;
+
+	let guardrails = |email: Option<bool>| match email {
+		Some(email) => json!({"tokenization": {"email": email}}),
+		None => json!({"tokenization": {}}),
+	};
+	for global in [None, Some(false), Some(true)] {
+		for provider in [None, Some(false), Some(true)] {
+			for model in [None, Some(false), Some(true)] {
+				let config = json!({"llm": {
+					"policies": {"guardrails": guardrails(global)},
+					"providers": [{"name": "test", "provider": "openAI", "defaults": {"guardrails": guardrails(provider)}}],
+					"models": [{"name": "concrete", "provider": {"reference": "test"}, "guardrails": guardrails(model)}]
+				}});
+				let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+				let backend = normalized.backends.iter().find(|backend| {
+					matches!(&backend.backend, Backend::AI(name, _) if name.name == "llm:model:concrete:0")
+				}).unwrap();
+				let guard = backend
+					.inline_policies
+					.iter()
+					.find_map(|policy| match policy {
+						BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+						_ => None,
+					})
+					.unwrap();
+				assert_eq!(
+					guard.tokenization_enabled(),
+					model.or(provider).or(global).unwrap_or(false),
+					"global={global:?}, provider={provider:?}, model={model:?}"
+				);
+			}
+		}
+	}
+}
+
+#[cfg(feature = "recognizer-ssn")]
+#[tokio::test]
+async fn provider_tokenization_rejects_unsupported_true_before_model_override() {
+	let config = serde_json::json!({"llm": {
+		"providers": [{"name": "test", "provider": "openAI", "defaults": {
+			"guardrails": {"tokenization": {"ssn": true}}
+		}}],
+		"models": [{"name": "concrete", "provider": {"reference": "test"},
+			"guardrails": {"tokenization": {"ssn": false}}
+		}]
+	}});
+	let error = normalize_test_config(&config.to_string())
+		.await
+		.unwrap_err();
+	let message = format!("{error:#}");
+	assert!(
+		message.contains("llm.providers.test.defaults.guardrails"),
+		"{message}"
+	);
+	assert!(
+		message.contains("recognizer 'ssn' does not support tokenization"),
+		"{message}"
+	);
+}
+
+#[tokio::test]
+async fn provider_tokenization_rejects_unknown_keys_on_unused_providers() {
+	for enabled in [false, true] {
+		let config = serde_json::json!({"llm": {
+			"providers": [{"name": "unused", "provider": "openAI", "defaults": {
+				"guardrails": {"tokenization": {"unknown": enabled}}
+			}}],
+			"models": [{"name": "concrete", "provider": "openAI"}]
+		}});
+		let error = normalize_test_config(&config.to_string())
+			.await
+			.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(
+			message.contains("llm.providers.unused.defaults.guardrails"),
+			"{message}"
+		);
+		assert!(
+			message.contains("tokenization recognizer 'unknown' is not compiled"),
+			"{message}"
+		);
+	}
+}
+
+#[cfg(all(feature = "recognizer-email", feature = "recognizer-ssn"))]
+#[tokio::test]
+async fn tokenization_inheritance_preserves_other_keys_across_all_scopes() {
+	use serde_json::json;
+
+	// SSN has no tokenization capability yet, but an explicit false is valid. Its
+	// key must survive independent email overrides, and vice versa.
+	for (global, provider, model, expected) in [
+		(
+			json!({"email": true}),
+			json!({"ssn": false}),
+			json!({}),
+			json!({"email": true, "ssn": false}),
+		),
+		(
+			json!({"ssn": false}),
+			json!({"email": true}),
+			json!({"email": false}),
+			json!({"email": false, "ssn": false}),
+		),
+		(
+			json!({"email": false}),
+			json!({"email": true}),
+			json!({"ssn": false}),
+			json!({"email": true, "ssn": false}),
+		),
+	] {
+		let config = json!({"llm": {
+			"policies": {"guardrails": {"tokenization": global}},
+			"providers": [{"name": "test", "provider": "openAI", "defaults": {
+				"guardrails": {"tokenization": provider}
+			}}],
+			"models": [{"name": "concrete", "provider": {"reference": "test"},
+				"guardrails": {"tokenization": model}
+			}]
+		}});
+		let normalized = normalize_test_config(&config.to_string()).await.unwrap();
+		let backend = normalized.backends.iter().find(|backend| {
+			matches!(&backend.backend, Backend::AI(name, _) if name.name == "llm:model:concrete:0")
+		}).unwrap();
+		let guard = backend
+			.inline_policies
+			.iter()
+			.find_map(|policy| match policy {
+				BackendTrafficPolicy::AI(policy) => policy.prompt_guard.as_ref(),
+				_ => None,
+			})
+			.unwrap();
+		assert_eq!(
+			serde_json::to_value(&guard.tokenization).unwrap(),
+			expected,
+			"{config}"
+		);
+	}
+}
+
+#[test]
+fn tokenization_yaml_round_trips_and_rejects_the_removed_key() {
+	for input in [
+		"tokenization: {email: true}",
+		"tokenization: {email: false}",
+		"tokenization: {}",
+		"{}",
+	] {
+		let guard: llm::policy::PromptGuard = serde_norway::from_str(input).unwrap();
+		let serialized = serde_norway::to_string(&guard).unwrap();
+		let value: serde_json::Value = serde_norway::from_str(&serialized).unwrap();
+		assert_eq!(
+			value,
+			serde_norway::from_str::<serde_json::Value>(input).unwrap()
+		);
+	}
+	for invalid in ["null", "'true'", "1", "{}", "[]"] {
+		let guard = format!("tokenization: {{email: {invalid}}}");
+		assert!(serde_norway::from_str::<llm::policy::PromptGuard>(&guard).is_err());
+		assert!(serde_norway::from_str::<super::LocalLLMProviderGuardrails>(&guard).is_err());
+	}
+	let error =
+		serde_norway::from_str::<llm::policy::PromptGuard>("pseudonymization:\n  email: true\n")
+			.unwrap_err();
+	assert!(error.to_string().contains("unknown field"));
+}
+
 /// The `llm` and `mcp` sections attach to a named listener of a bind, as they
 /// attach to a gateway.
 #[tokio::test]
@@ -3305,4 +3771,215 @@ binds:
 	.await
 	.expect_err("a listener named like a gateway should be rejected");
 	assert!(err.to_string().contains("listener name shared"), "{err}");
+}
+
+#[test]
+fn verified_reject_set_inherits_mode_without_combining_distinct_guards() {
+	let parse = |v| serde_json::from_value::<llm::policy::PromptGuard>(v).unwrap();
+	let mode = parse(serde_json::json!({"streaming":"Enabled"}));
+	let selected = parse(
+		serde_json::json!({"response":[{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"caSin"},{"builtin":"creditCard"},{"builtin":"email"},{"builtin":"phoneNumber"}]}}]}),
+	);
+	let expected = selected.verified_builtin().unwrap();
+	for (shared, model) in [(mode.clone(), selected.clone()), (selected.clone(), mode)] {
+		let merged = super::merge_prompt_guards(Some(shared), Some(model))
+			.unwrap()
+			.unwrap();
+		assert_eq!(merged.verified_builtin().as_ref(), Some(&expected));
+		assert_eq!(
+			merged.streaming,
+			llm::policy::PromptGuardStreamingMode::Enabled
+		);
+	}
+	let mut enabled = selected.clone();
+	enabled.streaming = llm::policy::PromptGuardStreamingMode::Enabled;
+	let merged = super::merge_prompt_guards(Some(enabled), Some(selected))
+		.unwrap()
+		.unwrap();
+	assert_eq!(merged.response.len(), 2);
+	assert_eq!(
+		merged.verified_builtin(),
+		None,
+		"different guards keep ordered outcomes"
+	);
+}
+
+#[test]
+fn multi_reject_inherited_guards_keep_configured_rejection_precedence() {
+	use llm::policy::{PromptGuard, VerifiedBuiltinRejectGuards};
+	let parse = |builtin, body| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":[{
+			"regex":{"action":"reject","rules":[{"builtin":builtin}]},
+			"rejection":{"body":body}
+		}]}))
+		.unwrap()
+	};
+	let merged = super::merge_prompt_guards(
+		Some(parse("email", "global rejection")),
+		Some(parse("ssn", "model rejection")),
+	)
+	.unwrap()
+	.unwrap();
+	let compiled = VerifiedBuiltinRejectGuards::from_guards(&merged.response).unwrap();
+	assert_eq!(compiled.guards.len(), 2);
+	assert_eq!(
+		compiled.guards[0],
+		llm::policy::StreamingBuiltin::Email.into()
+	);
+	assert_eq!(
+		compiled.guards[1],
+		llm::policy::StreamingBuiltin::Ssn.into()
+	);
+	assert_eq!(
+		merged.response[0].rejection.body.as_ref(),
+		b"global rejection"
+	);
+	assert_eq!(
+		merged.response[1].rejection.body.as_ref(),
+		b"model rejection"
+	);
+}
+
+#[test]
+fn mask_guard_inherited_guards_preserve_order_and_separate_outcomes() {
+	use llm::policy::{PromptGuard, StreamingBuiltin, VerifiedBuiltinMaskGuards, VerifiedMaskStage};
+	let parse = |rules| -> PromptGuard {
+		serde_json::from_value(
+			serde_json::json!({"streaming":"Enabled", "response":[{"regex":{"rules":rules}}]}),
+		)
+		.unwrap()
+	};
+	let merged = super::merge_prompt_guards(
+		Some(parse(
+			serde_json::json!([{"builtin":"email"},{"builtin":"ssn"}]),
+		)),
+		Some(parse(serde_json::json!([{"builtin":"email"}]))),
+	)
+	.unwrap()
+	.unwrap();
+	merged.validate().unwrap();
+	let compiled = VerifiedBuiltinMaskGuards::from_guards(&merged.response).unwrap();
+	assert_eq!(compiled.guard_count, 2);
+	assert_eq!(
+		compiled.stages.as_ref(),
+		&[
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 1
+			},
+		]
+	);
+}
+
+#[test]
+fn mixed_guard_inheritance_keeps_actions_and_transformed_view_order() {
+	use llm::policy::{BuiltinGuardAction, PromptGuard, StreamingBuiltin, VerifiedBuiltinSequence};
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response})).unwrap()
+	};
+	let global =
+		parse(serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]));
+	let model = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"ssn"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}
+	]));
+	let merged = super::merge_prompt_guards(Some(global), Some(model))
+		.unwrap()
+		.unwrap();
+	merged.validate().unwrap();
+	let compiled = VerifiedBuiltinSequence::from_guards(&merged.response).unwrap();
+	assert_eq!(
+		compiled.actions.as_ref(),
+		&[
+			BuiltinGuardAction::Audit,
+			BuiltinGuardAction::Mask,
+			BuiltinGuardAction::Reject
+		]
+	);
+	assert_eq!(
+		compiled
+			.stages
+			.iter()
+			.map(|s| (s.guard, s.detector))
+			.collect::<Vec<_>>(),
+		vec![
+			(0, StreamingBuiltin::Email),
+			(1, StreamingBuiltin::Ssn),
+			(2, StreamingBuiltin::Email)
+		]
+	);
+}
+
+#[test]
+fn buffered_remote_guard_inheritance_admits_each_remote_kind_and_keeps_scope_limits() {
+	use llm::policy::{PromptGuard, PromptGuardStreamingMode};
+	let parse = |value| serde_json::from_value::<PromptGuard>(value).unwrap();
+	let buffered = parse(
+		serde_json::json!({"streaming":"Buffered","response":[{"regex":{"rules":[{"builtin":"email"}]}}]}),
+	);
+	for remote in [
+		serde_json::json!({"webhook":{"target":{"host":"guard.example:80"}}}),
+		serde_json::json!({"bedrockGuardrails":{"guardrailIdentifier":"test","guardrailVersion":"1","region":"us-east-1"}}),
+		serde_json::json!({"googleModelArmor":{"templateId":"test","projectId":"project","location":"us-central1"}}),
+		serde_json::json!({"azureContentSafety":{"endpoint":"https://example.test","analyzeText":{}}}),
+	] {
+		let remote_policy = parse(serde_json::json!({"response":[remote]}));
+		for (global, model) in [
+			(buffered.clone(), remote_policy.clone()),
+			(remote_policy, buffered.clone()),
+		] {
+			let mut expected = global.response.clone();
+			expected.extend(model.response.clone());
+			let merged = super::merge_prompt_guards(Some(global), Some(model))
+				.unwrap()
+				.unwrap();
+			assert_eq!(merged.streaming, PromptGuardStreamingMode::Buffered);
+			assert_eq!(
+				serde_json::to_value(&merged.response).unwrap(),
+				serde_json::to_value(expected).unwrap()
+			);
+		}
+		let mut unsupported = remote;
+		unsupported["scope"] = serde_json::json!(["toolInput"]);
+		let policy = parse(serde_json::json!({"streaming":"Buffered","response":[unsupported]}));
+		assert!(
+			policy.validate().is_err(),
+			"remote admission must not admit new response scopes"
+		);
+	}
+}
+
+#[test]
+fn buffered_remote_azure_preserves_existing_request_response_validation() {
+	use llm::policy::PromptGuard;
+	let parse = |value| serde_json::from_value::<PromptGuard>(value).unwrap();
+	let guard = serde_json::json!({"azureContentSafety":{"endpoint":"https://example.test","detectJailbreak":{}}});
+	for mode in ["Disabled", "Enabled", "Buffered"] {
+		let response = parse(serde_json::json!({"streaming":mode,"response":[guard]}));
+		assert!(
+			response
+				.validate_fragment()
+				.unwrap_err()
+				.contains("request guards")
+		);
+		assert!(response.validate().is_err());
+		let request = parse(serde_json::json!({"streaming":mode,"request":[guard]}));
+		request.validate().unwrap();
+	}
+	let mode = parse(serde_json::json!({"streaming":"Buffered"}));
+	let empty = parse(
+		serde_json::json!({"response":[{"azureContentSafety":{"endpoint":"https://example.test"}}]}),
+	);
+	for (global, model) in [(mode.clone(), empty.clone()), (empty, mode)] {
+		let error = super::merge_prompt_guards(Some(global), Some(model)).unwrap_err();
+		assert!(error.to_string().contains("analyzeText"), "{error}");
+	}
 }

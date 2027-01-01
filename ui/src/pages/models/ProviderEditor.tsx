@@ -8,6 +8,8 @@ import { ProviderIcon } from '@/components/ProviderIcon';
 import { SetupStep } from '@/components/SetupStep';
 import { makeEmptyLlmProvider, providerDisplayName, providerLabel } from '@/config';
 import { connectionErrors, ProviderConfigEditor } from '@/pages/models/ProviderConfigEditor';
+import { RecognizerTokenizationEditor } from '@/pages/models/RecognizerTokenizationEditor';
+import { setRecognizerTokenization } from '@/pages/models/recognizerTokenization';
 import { cleanEmpty } from '@/policies/policyUtils';
 import type { SchemaHelp } from '@/schemaHelp';
 import type { LlmProvider, ProviderName } from '@/types';
@@ -166,6 +168,22 @@ export function ProviderEditor(props: {
 
 				{providerEditor('credentials')}
 			</SetupStep>
+			{provider.provider ? (
+				<RecognizerTokenizationEditor
+					value={provider.defaults?.guardrails?.tokenization}
+					scope="provider"
+					disabled={props.saving}
+					onChange={(id, value) =>
+						setProvider(current => {
+							const defaults = { ...current.defaults };
+							const guardrails = setRecognizerTokenization(defaults.guardrails, id, value);
+							if (guardrails) defaults.guardrails = guardrails;
+							else delete defaults.guardrails;
+							return { ...current, defaults: Object.keys(defaults).length ? defaults : undefined };
+						})
+					}
+				/>
+			) : null}
 		</Drawer>
 	);
 }

@@ -81,17 +81,59 @@ fn reject_or_audit<M>(audit: bool, rejection: &RequestRejection) -> GuardrailOut
 	}
 }
 
+mod remote_guard;
 pub mod webhook;
 
 mod azure_content_safety;
 mod bedrock_guardrails;
+pub(crate) mod buffered_chat;
+pub(crate) mod buffered_generate_content;
+pub(crate) mod buffered_messages;
+pub(crate) mod buffered_responses;
+mod buffered_sse;
+pub(crate) mod buffered_stream;
+mod chat_events;
+mod chat_tool_events;
+mod generate_content_events;
 mod google_model_armor;
+mod messages_events;
 mod moderation;
+#[cfg(test)]
+mod multiguard_reference_tests;
 mod pii;
+pub(crate) mod realtime_request;
+pub(crate) mod realtime_sequence;
+pub(crate) mod recognizers;
+mod responses_events;
+mod streaming_channel;
+mod streaming_chat;
+mod streaming_chat_tools;
+mod streaming_committed_chat;
+#[cfg(feature = "recognizer-email")]
+#[path = "recognizers/email/stream.rs"]
+mod streaming_email;
+#[path = "recognizers/common/finite.rs"]
+mod streaming_finite;
+mod streaming_generate_content;
 pub mod streaming_guardrails;
+mod streaming_json;
+mod streaming_mask_pipeline;
+mod streaming_messages;
+#[cfg(feature = "recognizer-phone")]
+#[path = "recognizers/phone/stream.rs"]
+mod streaming_phone;
+mod streaming_projection;
+mod streaming_replay;
+mod streaming_responses;
+mod streaming_responses_tools;
+mod streaming_sequence_evidence;
+mod tool_arguments;
+pub(crate) use streaming_channel::{StreamingBuiltin, StreamingBuiltins};
+pub(crate) use streaming_committed_chat::VerifiedAction;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+pub mod tokenization;
 
 /// Routes stored in a deterministic order: **longest key to shortest key**, with `"*"` always last.
 ///
@@ -313,7 +355,11 @@ pub struct PromptEnrichment {
 }
 
 #[apply(schema!)]
+#[derive(Default)]
 pub struct PromptGuard {
+	/// Reversible replacement of sensitive text before provider calls.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tokenization: Option<tokenization::Tokenization>,
 	/// Apply prompt guards to streaming responses and realtime websocket messages.
 	#[serde(default, skip_serializing_if = "PromptGuardStreamingMode::is_disabled")]
 	pub streaming: PromptGuardStreamingMode,
@@ -326,7 +372,24 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
-	pub(crate) fn validate(&self) -> Result<(), String> {
+	pub fn tokenization_enabled(&self) -> bool {
+		self
+			.tokenization
+			.as_ref()
+			.is_some_and(tokenization::Tokenization::any_enabled)
+	}
+
+	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
+		match self.response.as_slice() {
+			[guard] => guard.verified_builtin(),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn validate_fragment(&self) -> Result<(), String> {
+		if let Some(tokenization) = &self.tokenization {
+			tokenization.validate()?;
+		}
 		for guard in &self.request {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
@@ -336,13 +399,34 @@ impl PromptGuard {
 			guard.validate_scope()?;
 			guard.kind.validate()?;
 			guard.rejection.validate()?;
+		}
+		Ok(())
+	}
+
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		self.validate_fragment()?;
+		let verified_tools = self.streaming.is_enabled()
+			&& VerifiedBuiltinSequence::from_tool_guards(&self.response).is_some();
+		let verified_mask = self.streaming.is_enabled()
+			&& (verified_tools || VerifiedBuiltinSequence::from_guards(&self.response).is_some());
+		for (index, guard) in self.response.iter().enumerate() {
+			if !self.streaming.is_disabled() {
+				let buffered_tools = self.streaming == PromptGuardStreamingMode::Buffered
+					&& matches!(guard.kind, ResponseGuardKind::Regex(_));
+				if guard.scope.iter().any(|scope| {
+					*scope != ContentScope::Messages
+						&& !((buffered_tools || verified_tools) && *scope == ContentScope::ToolInput)
+				}) {
+					return Err("streaming response guards support messages; Chat supports messages/toolInput built-in sequences in Enabled, or local toolInput rules in Buffered".into());
+				}
+			}
 			if self.streaming.is_enabled()
-				&& guard
-					.scope
-					.iter()
-					.any(|scope| *scope != ContentScope::Messages)
+				&& matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Mask))
+				&& !verified_mask
 			{
-				return Err("streaming response guards only support the messages scope".into());
+				return Err(format!(
+					"response[{index}].regex.action: Enabled response guards do not support masking with this policy; use messages guards containing built-in SSN, Canadian SIN, credit-card, email or phone rules for Chat content and refusal, or explicitly select Buffered; setting streaming to Disabled turns off streamed-response inspection"
+				));
 			}
 		}
 		Ok(())
@@ -359,6 +443,11 @@ pub enum PromptGuardStreamingMode {
 	/// Apply prompt guards to streaming responses and realtime websocket messages.
 	#[serde(rename = "Enabled")]
 	Enabled,
+	/// Inspect complete supported streamed responses before sending headers or content.
+	/// Requires an explicit request timeout. Chat local toolInput guards inspect decoded
+	/// function-argument string values; supported remote guards inspect messages only.
+	#[serde(rename = "Buffered")]
+	Buffered,
 }
 
 impl PromptGuardStreamingMode {
@@ -369,7 +458,238 @@ impl PromptGuardStreamingMode {
 	pub(crate) fn is_enabled(&self) -> bool {
 		*self == Self::Enabled
 	}
+
+	/// Guard lists are additive, so a narrower policy must not weaken the execution mode.
+	pub(crate) fn merge(self, other: Self) -> Self {
+		match (self, other) {
+			(Self::Buffered, _) | (_, Self::Buffered) => Self::Buffered,
+			(Self::Enabled, _) | (_, Self::Enabled) => Self::Enabled,
+			_ => Self::Disabled,
+		}
+	}
 }
+
+/// An admitted reviewed built-in capability. Construction stays inside policy validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinGuard {
+	/// Raw Mask order, including duplicates; None keeps the singleton fast path.
+	pub(crate) ordered_mask: Option<Arc<[StreamingBuiltin]>>,
+	pub(crate) detectors: StreamingBuiltins,
+	pub(crate) action: VerifiedAction,
+}
+
+/// Ordered messages Reject guards sharing the same reviewed built-in scanners.
+/// Membership remains per configured guard, even when detectors or guards repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinRejectGuards {
+	pub(crate) guards: Arc<[StreamingBuiltins]>,
+	pub(crate) detectors: StreamingBuiltins,
+}
+
+impl VerifiedBuiltinRejectGuards {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		if guards.len() < 2 {
+			return None;
+		}
+		let mut detectors = StreamingBuiltins::empty();
+		let mut members = Vec::with_capacity(guards.len());
+		for guard in guards {
+			if !matches!(&guard.kind, ResponseGuardKind::Regex(rules) if matches!(rules.action, Action::Reject))
+			{
+				return None;
+			}
+			let capability = guard.verified_builtin()?;
+			for detector in capability.detectors.iter() {
+				detectors.insert(detector);
+			}
+			members.push(capability.detectors);
+		}
+		Some(Self {
+			guards: members.into(),
+			detectors,
+		})
+	}
+}
+
+/// A raw Mask rule and the configured guard whose outcome it contributes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedMaskStage {
+	pub(crate) detector: StreamingBuiltin,
+	pub(crate) guard: usize,
+}
+
+/// Multiple pure Mask guards compiled into one ordered pipeline. Guard boundaries
+/// and duplicate rules remain significant for mutation and per-guard outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinMaskGuards {
+	pub(crate) stages: Arc<[VerifiedMaskStage]>,
+	pub(crate) guard_count: usize,
+}
+
+impl VerifiedBuiltinMaskGuards {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		if guards.len() < 2 {
+			return None;
+		}
+		let mut stages = Vec::new();
+		for (guard, configured) in guards.iter().enumerate() {
+			let capability = configured.verified_builtin()?;
+			if capability.action != VerifiedAction::Mask {
+				return None;
+			}
+			if let Some(order) = capability.ordered_mask {
+				stages.extend(
+					order
+						.iter()
+						.map(|&detector| VerifiedMaskStage { detector, guard }),
+				);
+			} else {
+				stages.extend(
+					capability
+						.detectors
+						.iter()
+						.map(|detector| VerifiedMaskStage { detector, guard }),
+				);
+			}
+		}
+		Some(Self {
+			stages: stages.into(),
+			guard_count: guards.len(),
+		})
+	}
+}
+
+/// The action of a reviewed stage, separate from singleton execution modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinGuardAction {
+	Mask,
+	Reject,
+	Audit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedGuardStage {
+	pub(crate) detector: StreamingBuiltin,
+	pub(crate) guard: usize,
+	pub(crate) action: BuiltinGuardAction,
+}
+
+/// Scope membership for one original guard, without duplicating its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedGuardScope {
+	pub(crate) messages: bool,
+	pub(crate) tool_input: bool,
+}
+
+/// A raw ordered built-in sequence. Specialized pure Mask/Reject capabilities
+/// retain precedence at admission; this also covers singleton and pure Audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuiltinSequence {
+	pub(crate) stages: Arc<[VerifiedGuardStage]>,
+	pub(crate) actions: Arc<[BuiltinGuardAction]>,
+	pub(crate) has_mask: bool,
+	// None retains the messages-only paths. Scoped sequences require a tool attachment.
+	pub(crate) scopes: Option<Arc<[VerifiedGuardScope]>>,
+}
+
+impl VerifiedBuiltinSequence {
+	pub(crate) fn from_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		Self::from_scopes(guards, false)
+	}
+	pub(crate) fn from_tool_guards(guards: &[ResponseGuard]) -> Option<Self> {
+		Self::from_scopes(guards, true)
+	}
+	fn from_scopes(guards: &[ResponseGuard], tools: bool) -> Option<Self> {
+		if guards.is_empty() {
+			return None;
+		}
+		let mut stages = Vec::new();
+		let mut actions = Vec::with_capacity(guards.len());
+		let mut scopes = tools.then(|| Vec::with_capacity(guards.len()));
+		let mut has_mask = false;
+		let mut has_tools = false;
+		for (guard, configured) in guards.iter().enumerate() {
+			if configured.scope.is_empty()
+				|| configured.scope.iter().any(|scope| {
+					*scope != ContentScope::Messages && !(tools && *scope == ContentScope::ToolInput)
+				}) {
+				return None;
+			}
+			let ResponseGuardKind::Regex(rules) = &configured.kind else {
+				return None;
+			};
+			if rules.rules.is_empty() {
+				return None;
+			}
+			if let Some(scopes) = &mut scopes {
+				let scope = VerifiedGuardScope {
+					messages: configured.scope.contains(&ContentScope::Messages),
+					tool_input: configured.scope.contains(&ContentScope::ToolInput),
+				};
+				has_tools |= scope.tool_input;
+				scopes.push(scope);
+			}
+			let action = match rules.action {
+				Action::Mask => {
+					has_mask = true;
+					BuiltinGuardAction::Mask
+				},
+				Action::Reject => BuiltinGuardAction::Reject,
+				Action::Audit => BuiltinGuardAction::Audit,
+			};
+			actions.push(action);
+			for rule in rules.rules.iter() {
+				stages.push(VerifiedGuardStage {
+					detector: rule.streaming_builtin()?,
+					guard,
+					action,
+				});
+			}
+		}
+		if tools && !has_tools {
+			return None;
+		}
+		Some(Self {
+			stages: stages.into(),
+			actions: actions.into(),
+			has_mask,
+			scopes: scopes.map(Into::into),
+		})
+	}
+}
+
+/// A request-specific plan, admitted before the provider is called.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum StreamingResponseGuardPlan {
+	#[default]
+	Disabled,
+	Windowed,
+	/// One messages guard: built-in Reject rules, or ordered built-in Mask rules.
+	VerifiedChatBuiltin(VerifiedBuiltinGuard),
+	/// Multiple built-in Reject guards with configuration-order verdict precedence.
+	VerifiedChatBuiltinRejects(VerifiedBuiltinRejectGuards),
+	/// Multiple built-in Mask guards in configuration order, with per-guard outcomes.
+	VerifiedChatBuiltinMasks(VerifiedBuiltinMaskGuards),
+	/// Ordered mixed built-in guards, including Audit, on streamed Chat Completions.
+	VerifiedChatBuiltinSequence(VerifiedBuiltinSequence),
+	/// Local built-in scoped Chat guards over messages and sealed function arguments.
+	VerifiedChatToolSequence(VerifiedBuiltinSequence),
+	/// Native Responses message fields, using the same ordered built-in engine.
+	VerifiedResponsesBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native Messages text and visible thinking, using the ordered built-in engine.
+	VerifiedMessagesBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native GenerateContent visible and thought runs, using the ordered built-in engine.
+	VerifiedGenerateContentBuiltinSequence(VerifiedBuiltinSequence),
+	/// Native Realtime text/transcript fields using the ordered built-in engine.
+	VerifiedRealtimeBuiltinSequence(VerifiedBuiltinSequence),
+	Buffered {
+		deadline: tokio::time::Instant,
+	},
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("buffered response guard deadline exceeded")]
+pub(crate) struct BufferedGuardDeadlineExceeded;
 
 enum GuardrailOutcome<Mask> {
 	None,
@@ -457,6 +777,10 @@ enum RequestGuardMutation {
 	Texts(TextReplacements),
 	Messages(Vec<crate::llm::SimpleChatCompletionMessage>),
 }
+
+type RequestMutationValidator = fn(&dyn RequestType, usize) -> anyhow::Result<()>;
+
+type ResponseMutationValidator = fn(&dyn ResponseType) -> anyhow::Result<()>;
 
 enum ResponseGuardMutation {
 	Texts(TextReplacements),
@@ -554,146 +878,7 @@ impl crate::llm::ResponseType for TextResponse {
 	}
 }
 
-/// Adapter that wraps plain text extracted from a realtime WebSocket event as a `RequestType`.
-///
-/// The OpenAI Realtime API uses structured events (`conversation.item.create`, etc.) with typed
-/// content. The proxy extracts text from those events before calling request guards, so by the
-/// time guards run there is a plain `&str` rather than a full request object. This adapter wraps
-/// that string to satisfy the `&mut dyn RequestType` interface that all guard implementations
-/// expect.
-struct TextRequest {
-	content: String,
-}
-
-impl crate::llm::RequestType for TextRequest {
-	fn input_format() -> crate::llm::InputFormat {
-		crate::llm::InputFormat::Realtime
-	}
-
-	// No request body is ever rendered from this.
-	fn body_is_json(&self) -> bool {
-		false
-	}
-
-	fn supports_model(&self) -> bool {
-		false
-	}
-
-	fn to_value(&self) -> serde_json::Result<serde_json::Value> {
-		Ok(serde_json::json!({
-			"messages": self.get_messages(),
-		}))
-	}
-
-	fn model(&mut self) -> &mut Option<String> {
-		unimplemented!("TextRequest does not support model")
-	}
-
-	fn prepend_prompts(&mut self, _: Vec<crate::llm::SimpleChatCompletionMessage>) {}
-	fn append_prompts(&mut self, _: Vec<crate::llm::SimpleChatCompletionMessage>) {}
-
-	fn to_llm_request(
-		&self,
-		_: agent_core::prelude::Strng,
-		_: bool,
-	) -> Result<crate::llm::LLMRequest, crate::llm::AIError> {
-		unimplemented!("TextRequest does not support to_llm_request")
-	}
-
-	fn get_messages(&self) -> Vec<crate::llm::SimpleChatCompletionMessage> {
-		vec![crate::llm::SimpleChatCompletionMessage {
-			role: "user".into(),
-			content: self.content.clone().into(),
-		}]
-	}
-
-	fn set_messages(&mut self, msgs: Vec<crate::llm::SimpleChatCompletionMessage>) {
-		if let Some(m) = msgs.into_iter().next() {
-			self.content = m.content.to_string();
-		}
-	}
-
-	fn visit_text_mut(&mut self, f: &mut dyn FnMut(crate::llm::RequestText, &mut String)) {
-		f(
-			crate::llm::RequestText {
-				scope: ContentScope::Messages,
-				get_messages_idx: Some(0),
-			},
-			&mut self.content,
-		);
-	}
-}
-
 impl PromptGuard {
-	/// Apply request guards to a plain-text string extracted from a realtime WebSocket frame.
-	///
-	/// Returns the rejection if the content should be blocked. Masking outcomes are
-	/// treated as pass because the realtime path cannot rewrite WebSocket frames in place.
-	pub async fn apply_realtime_request_guards(
-		&self,
-		text: &str,
-		client: &crate::proxy::httpproxy::PolicyClient,
-		original: Option<&cel::RequestSnapshot>,
-		guardrail_log: Option<&GuardrailLog>,
-	) -> Option<StreamingGuardrailOutcome> {
-		let headers = ::http::HeaderMap::new();
-		let claims = original.and_then(|s| s.jwt.clone());
-		let mut req = TextRequest {
-			content: text.to_string(),
-		};
-		// The connection log outlives every event; record this event separately and merge it in.
-		let event_log = GuardrailLog::default();
-		let mut blocked = None;
-		for g in &self.request {
-			match Policy::apply_single_request_guard(
-				g,
-				&mut req,
-				&headers,
-				client,
-				claims.clone(),
-				original,
-				guardrail_log.map(|_| &event_log),
-			)
-			.await
-			{
-				Ok((action, rejection)) => {
-					Policy::record_guardrail_trip(client, GuardrailPhase::Request, action);
-					if let Some(rejected) = rejection {
-						let body = rejected
-							.into_body()
-							.collect()
-							.await
-							.map(|b| b.to_bytes())
-							.unwrap_or_else(|_| g.rejection.body.clone());
-						blocked = Some(StreamingGuardrailOutcome::Blocked(body));
-						break;
-					}
-					// The realtime path cannot rewrite the original WebSocket frame.
-				},
-				Err(e) => match g.failure_mode() {
-					FailureMode::FailClosed => {
-						tracing::warn!("request guard error in realtime path, failing closed: {e}");
-						Policy::record_guardrail_trip(client, GuardrailPhase::Request, GuardrailAction::Reject);
-						blocked = Some(StreamingGuardrailOutcome::Blocked(g.rejection.body.clone()));
-						break;
-					},
-					FailureMode::FailOpen => {
-						tracing::warn!("request guard error in realtime path, failing open: {e}");
-						Policy::record_guardrail_trip(
-							client,
-							GuardrailPhase::Request,
-							GuardrailAction::FailOpen,
-						);
-					},
-				},
-			}
-		}
-		if let Some(log) = guardrail_log {
-			merge_most_severe_guardrails(log, event_log);
-		}
-		blocked
-	}
-
 	/// Returns `true` if there is at least one response guard configured.
 	pub fn has_response_guards(&self) -> bool {
 		!self.response.is_empty()
@@ -750,6 +935,8 @@ impl PromptGuard {
 			webhook::EvaluationContext::response(original, llm),
 			guardrail_log,
 			true,
+			None,
+			None,
 		)
 		.await?;
 		let streaming = match rejection {
@@ -769,7 +956,7 @@ impl Policy {
 		self
 			.prompt_guard
 			.as_ref()
-			.map(|g| g.streaming.is_enabled() && g.has_response_guards())
+			.map(|g| !g.streaming.is_disabled() && g.has_response_guards())
 			.unwrap_or(false)
 	}
 }
@@ -1025,6 +1212,45 @@ impl Policy {
 		})
 	}
 
+	fn validate_response_mutation(
+		resp: &mut dyn ResponseType,
+		mutation: &ResponseGuardMutation,
+		limit: usize,
+	) -> anyhow::Result<()> {
+		let mut total = Some(0usize);
+		match mutation {
+			ResponseGuardMutation::Texts(replacements) => {
+				let mut index = 0;
+				resp.visit_text_mut(&mut |_, text| {
+					let len = replacements
+						.0
+						.get(index)
+						.and_then(Option::as_ref)
+						.map_or(text.len(), String::len);
+					total = total.and_then(|n| n.checked_add(len));
+					index += 1;
+				});
+				anyhow::ensure!(
+					index == replacements.0.len(),
+					"buffered guard replacement count mismatch"
+				);
+			},
+			ResponseGuardMutation::Choices(choices) => {
+				// Bound the returned content here. Protocol adapters check prospective
+				// aggregate text before assigning: webhook views can join native parts
+				// with separators that do not belong to the semantic text budget.
+				for choice in choices {
+					total = total.and_then(|n| n.checked_add(choice.message.content.len()));
+				}
+			},
+		}
+		anyhow::ensure!(
+			total.is_some_and(|n| n <= limit),
+			"buffered guard text limit exceeded"
+		);
+		Ok(())
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	pub async fn apply_prompt_guard(
 		&self,
@@ -1052,6 +1278,7 @@ impl Policy {
 				claims.clone(),
 				original,
 				guardrail_log,
+				None,
 			)
 			.await?;
 			Self::record_guardrail_trip(client, GuardrailPhase::Request, action);
@@ -1064,6 +1291,7 @@ impl Policy {
 
 	/// Evaluate and enforce one request guard. Provider-specific code only
 	/// produces an evaluation; common code below applies its decision.
+	#[allow(clippy::too_many_arguments)]
 	async fn apply_single_request_guard(
 		guard: &RequestGuard,
 		req: &mut dyn RequestType,
@@ -1072,18 +1300,53 @@ impl Policy {
 		claims: Option<Claims>,
 		original: Option<&cel::RequestSnapshot>,
 		guardrail_log: Option<&GuardrailLog>,
+		validate_mutation: Option<(RequestMutationValidator, usize)>,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
-		let (outcome, detail) =
-			match Self::evaluate_single_request_guard(guard, req, http_headers, client, claims, original)
-				.await
+		let (outcome, detail) = match Self::evaluate_single_request_guard(
+			guard,
+			req,
+			http_headers,
+			client,
+			claims,
+			original,
+			validate_mutation.map(|(_, limit)| limit),
+		)
+		.await
+		{
+			Err(e)
+				if guard.failure_mode() == FailureMode::FailOpen
+					&& (validate_mutation.is_none() || e.is::<remote_guard::ServiceFailure>()) =>
 			{
-				Err(e) if guard.failure_mode() == FailureMode::FailOpen => {
-					tracing::warn!("request guard error, failing open: {e}");
-					(GuardrailOutcome::FailOpen, None)
-				},
-				result => result?,
+				tracing::warn!("request guard error, failing open: {e}");
+				(GuardrailOutcome::FailOpen, None)
+			},
+			result => result?,
+		};
+		if let (Some((_, limit)), GuardrailOutcome::Masked(mutation)) = (validate_mutation, &outcome) {
+			let total = match mutation {
+				RequestGuardMutation::Texts(texts) => texts
+					.0
+					.iter()
+					.flatten()
+					.map(String::len)
+					.try_fold(0usize, usize::checked_add),
+				RequestGuardMutation::Messages(messages) => messages
+					.iter()
+					.map(|m| m.content.len())
+					.try_fold(0usize, usize::checked_add),
 			};
+			anyhow::ensure!(
+				total.is_some_and(|n| n <= limit),
+				"Realtime request mutation text limit exceeded"
+			);
+		}
 		let (action, rejected) = Self::apply_request_guard_outcome(outcome, req)?;
+		if action == GuardrailAction::Mask
+			&& rejected.is_none()
+			&& let Some((validate, limit)) = validate_mutation
+		{
+			validate(req, limit)?;
+		}
 		let rejection = rejected.map(|rejected| {
 			let llm_request = guard
 				.rejection
@@ -1109,6 +1372,7 @@ impl Policy {
 		Ok((action, rejection))
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn evaluate_single_request_guard(
 		guard: &RequestGuard,
 		req: &mut dyn RequestType,
@@ -1116,17 +1380,27 @@ impl Policy {
 		client: &PolicyClient,
 		claims: Option<Claims>,
 		original: Option<&cel::RequestSnapshot>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		match &guard.kind {
 			RequestGuardKind::Regex(rg) => Ok((
-				Self::evaluate_regex_request(req, rg, &guard.rejection, &guard.scope),
+				Self::evaluate_regex_request(req, rg, &guard.rejection, &guard.scope, text_limit)?,
 				None,
 			)),
 			RequestGuardKind::Webhook(wh) => {
-				Self::evaluate_webhook_request(req, http_headers, client, wh, original).await
+				Self::evaluate_webhook_request(req, http_headers, client, wh, original, text_limit).await
 			},
 			RequestGuardKind::OpenAIModeration(m) => {
-				Self::evaluate_moderation(req, claims, client, m, &guard.rejection, &guard.scope).await
+				Self::evaluate_moderation(
+					req,
+					claims,
+					client,
+					m,
+					&guard.rejection,
+					&guard.scope,
+					text_limit,
+				)
+				.await
 			},
 			RequestGuardKind::BedrockGuardrails(bg) => {
 				Self::evaluate_bedrock_guardrails_request(
@@ -1136,6 +1410,7 @@ impl Policy {
 					bg,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -1147,6 +1422,7 @@ impl Policy {
 					gma,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -1158,12 +1434,14 @@ impl Policy {
 					acs,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn evaluate_moderation(
 		req: &mut dyn RequestType,
 		claims: Option<Claims>,
@@ -1171,12 +1449,13 @@ impl Policy {
 		moderation: &Moderation,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
-		let resp = moderation::send_request(content, claims, client, moderation).await?;
+		let resp = moderation::send_request(content, claims, client, moderation, text_limit).await?;
 		Ok(Self::moderation_outcome(
 			resp,
 			rejection,
@@ -1231,18 +1510,20 @@ impl Policy {
 		guardrails: &BedrockGuardrails,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, in_scope) = Self::scoped_request_texts(req, guard_scope);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
 		let sent_count = content.len();
-		let resp = bedrock_guardrails::send(
+		let resp = bedrock_guardrails::send_with_limit(
 			bedrock_guardrails::GuardrailSource::Input,
 			content,
 			claims,
 			client,
 			guardrails,
+			text_limit,
 		)
 		.await?;
 		if guardrails.action == RejectAuditAction::Audit {
@@ -1263,6 +1544,7 @@ impl Policy {
 		guardrails: &BedrockGuardrails,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, in_scope) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1271,12 +1553,13 @@ impl Policy {
 		}
 		let sent_count = content.len();
 
-		let guardrail_resp = bedrock_guardrails::send(
+		let guardrail_resp = bedrock_guardrails::send_with_limit(
 			bedrock_guardrails::GuardrailSource::Output,
 			content,
 			claims,
 			client,
 			guardrails,
+			text_limit,
 		)
 		.await?;
 		if guardrails.action == RejectAuditAction::Audit {
@@ -1340,6 +1623,7 @@ impl Policy {
 		response
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn evaluate_google_model_armor_request(
 		req: &mut dyn RequestType,
 		claims: Option<Claims>,
@@ -1347,12 +1631,14 @@ impl Policy {
 		model_armor: &GoogleModelArmor,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
 		if Self::is_blank(&content) {
 			return Ok((GuardrailOutcome::None, None));
 		}
-		let resp = google_model_armor::send_request(content, claims, client, model_armor).await?;
+		let resp =
+			google_model_armor::send_request(content, claims, client, model_armor, text_limit).await?;
 		Ok(Self::model_armor_outcome(resp, model_armor, rejection))
 	}
 
@@ -1375,6 +1661,7 @@ impl Policy {
 		)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn evaluate_azure_content_safety_request(
 		req: &mut dyn RequestType,
 		claims: Option<Claims>,
@@ -1382,6 +1669,7 @@ impl Policy {
 		config: &AzureContentSafety,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_request_texts(req, guard_scope);
 		if Self::is_blank(&content) {
@@ -1390,12 +1678,13 @@ impl Policy {
 		let content = content.join("\n");
 		let audit = config.action == RejectAuditAction::Audit;
 		if let Some(ref analyze_text) = config.analyze_text {
-			let resp = azure_content_safety::send_analyze_text(
+			let resp = azure_content_safety::send_analyze_text_with_limit(
 				client,
 				claims.clone(),
 				config,
 				analyze_text,
 				&content,
+				text_limit,
 			)
 			.await?;
 			if resp.is_blocked(analyze_text) {
@@ -1406,12 +1695,13 @@ impl Policy {
 			}
 		}
 		if let Some(ref detect_jailbreak) = config.detect_jailbreak {
-			let resp = azure_content_safety::send_detect_jailbreak(
+			let resp = azure_content_safety::send_detect_jailbreak_with_limit(
 				client,
 				claims.clone(),
 				config,
 				detect_jailbreak,
 				&content,
+				text_limit,
 			)
 			.await?;
 			if resp.jailbreak_detected() {
@@ -1464,6 +1754,7 @@ impl Policy {
 		model_armor: &GoogleModelArmor,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1471,8 +1762,19 @@ impl Policy {
 			return Ok((GuardrailOutcome::None, None));
 		}
 
-		let guardrail_resp =
-			google_model_armor::send_response(content, claims, client, model_armor).await?;
+		let guardrail_resp = match text_limit {
+			Some(limit) => {
+				google_model_armor::send_response_with_limit(
+					content,
+					claims,
+					client,
+					model_armor,
+					Some(limit),
+				)
+				.await?
+			},
+			None => google_model_armor::send_response(content, claims, client, model_armor).await?,
+		};
 		Ok(Self::model_armor_outcome(
 			guardrail_resp,
 			model_armor,
@@ -1487,6 +1789,7 @@ impl Policy {
 		config: &AzureContentSafety,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let (content, _) = Self::scoped_response_texts(resp, guard_scope);
 
@@ -1495,12 +1798,13 @@ impl Policy {
 		}
 
 		if let Some(ref analyze_text) = config.analyze_text {
-			let guardrail_resp = azure_content_safety::send_analyze_text(
+			let guardrail_resp = azure_content_safety::send_analyze_text_with_limit(
 				client,
 				claims,
 				config,
 				analyze_text,
 				&content.join("\n"),
+				text_limit,
 			)
 			.await?;
 			if guardrail_resp.is_blocked(analyze_text) {
@@ -1580,7 +1884,7 @@ impl Policy {
 		rej: &RequestRejection,
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<GuardrailAction> {
-		let outcome = Self::evaluate_regex_request(req, rgx, rej, guard_scope);
+		let outcome = Self::evaluate_regex_request(req, rgx, rej, guard_scope, None)?;
 		let (action, _) = Self::apply_request_guard_outcome(outcome, req)?;
 		Ok(action)
 	}
@@ -1590,43 +1894,17 @@ impl Policy {
 		rgx: &RegexRules,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
-	) -> GuardrailOutcome<RequestGuardMutation> {
-		let mut replacements = Vec::new();
-		let mut rejected = false;
-		let mut audited = false;
-		req.visit_text_mut(&mut |content, text| {
-			if rejected || audited {
-				return;
-			}
-			// out-of-scope texts still occupy a slot so the mask replay stays aligned
-			if !guard_scope.contains(&content.scope) {
-				replacements.push(None);
-				return;
-			}
-			match Self::apply_prompt_guard_regex(text, rgx, GuardrailPhase::Request) {
-				Some(RegexResult::Audit) => {
-					audited = true;
-				},
-				Some(RegexResult::Reject) => {
-					rejected = true;
-				},
-				Some(RegexResult::Mask(masked)) => {
-					replacements.push(Some(masked));
-				},
-				None => replacements.push(None),
-			}
-		});
-		if audited {
-			return GuardrailOutcome::Audit;
-		}
-		if rejected {
-			return GuardrailOutcome::Rejected(rejection.as_response());
-		}
-		if replacements.iter().all(Option::is_none) {
-			GuardrailOutcome::None
-		} else {
-			GuardrailOutcome::Masked(RequestGuardMutation::Texts(TextReplacements(replacements)))
-		}
+		text_limit: Option<usize>,
+	) -> anyhow::Result<GuardrailOutcome<RequestGuardMutation>> {
+		Self::evaluate_regex_texts(
+			|visitor| req.visit_text_mut(&mut |kind, text| visitor(kind.scope, text)),
+			rgx,
+			rejection,
+			guard_scope,
+			GuardrailPhase::Request,
+			text_limit,
+		)
+		.map(|outcome| outcome.map_mask(RequestGuardMutation::Texts))
 	}
 
 	#[cfg(test)]
@@ -1636,7 +1914,7 @@ impl Policy {
 		rej: &RequestRejection,
 		guard_scope: &[ContentScope],
 	) -> anyhow::Result<GuardrailAction> {
-		let outcome = Self::evaluate_regex_response(resp, rgx, rej, guard_scope);
+		let outcome = Self::evaluate_regex_response(resp, rgx, rej, guard_scope, None)?;
 		let (action, _) = Self::apply_response_guard_outcome(outcome, rej, resp)?;
 		Ok(action)
 	}
@@ -1646,51 +1924,92 @@ impl Policy {
 		rgx: &RegexRules,
 		rejection: &RequestRejection,
 		guard_scope: &[ContentScope],
-	) -> GuardrailOutcome<ResponseGuardMutation> {
+		text_limit: Option<usize>,
+	) -> anyhow::Result<GuardrailOutcome<ResponseGuardMutation>> {
+		Self::evaluate_regex_texts(
+			|visitor| resp.visit_text_mut(&mut |kind, text| visitor(kind.scope, text)),
+			rgx,
+			rejection,
+			guard_scope,
+			GuardrailPhase::Response,
+			text_limit,
+		)
+		.map(|outcome| outcome.map_mask(ResponseGuardMutation::Texts))
+	}
+	fn evaluate_regex_texts(
+		mut visit: impl FnMut(&mut dyn FnMut(ContentScope, &mut String)),
+		rgx: &RegexRules,
+		rejection: &RequestRejection,
+		guard_scope: &[ContentScope],
+		phase: GuardrailPhase,
+		text_limit: Option<usize>,
+	) -> anyhow::Result<GuardrailOutcome<TextReplacements>> {
+		let mut total = Some(0usize);
+		if let Some(limit) = text_limit {
+			visit(&mut |_, text| {
+				total = total.and_then(|size| size.checked_add(text.len()));
+			});
+			anyhow::ensure!(
+				total.is_some_and(|size| size <= limit),
+				"buffered guard text limit exceeded"
+			);
+		}
+		let mut total = total.unwrap_or_default();
+		let mut error = None;
 		let mut replacements = Vec::new();
 		let mut rejected = false;
 		let mut audited = false;
-		resp.visit_text_mut(&mut |content, text| {
-			if rejected || audited {
+		visit(&mut |content, text| {
+			if rejected || audited || error.is_some() {
 				return;
 			}
 			// out-of-scope texts still occupy a slot so the mask replay stays aligned
-			if !guard_scope.contains(&content.scope) {
+			if !guard_scope.contains(&content) {
 				replacements.push(None);
 				return;
 			}
-			match Self::apply_prompt_guard_regex(text, rgx, GuardrailPhase::Response) {
-				Some(RegexResult::Audit) => {
+			let allowance = text_limit.map(|limit| limit - total + text.len());
+			match Self::apply_prompt_guard_regex_with_limit(text, rgx, phase, allowance) {
+				Ok(Some(RegexResult::Audit)) => {
 					audited = true;
 				},
-				Some(RegexResult::Reject) => {
+				Ok(Some(RegexResult::Reject)) => {
 					rejected = true;
 				},
-				Some(RegexResult::Mask(masked)) => {
+				Ok(Some(RegexResult::Mask(masked))) => {
+					if text_limit.is_some() {
+						total = total - text.len() + masked.len();
+					}
 					replacements.push(Some(masked));
 				},
-				None => replacements.push(None),
+				Ok(None) => replacements.push(None),
+				Err(e) => error = Some(e),
 			}
 		});
+		if let Some(error) = error {
+			return Err(error);
+		}
 		if audited {
-			return GuardrailOutcome::Audit;
+			return Ok(GuardrailOutcome::Audit);
 		}
 		if rejected {
-			return GuardrailOutcome::Rejected(rejection.as_response());
+			return Ok(GuardrailOutcome::Rejected(rejection.as_response()));
 		}
 		if replacements.iter().all(Option::is_none) {
-			GuardrailOutcome::None
+			Ok(GuardrailOutcome::None)
 		} else {
-			GuardrailOutcome::Masked(ResponseGuardMutation::Texts(TextReplacements(replacements)))
+			Ok(GuardrailOutcome::Masked(TextReplacements(replacements)))
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn evaluate_webhook_request(
 		req: &mut dyn RequestType,
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		webhook: &Webhook,
 		original: Option<&cel::RequestSnapshot>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<RequestGuardMutation>, Option<GuardDetail>)> {
 		let llm_request = webhook
 			.headers
@@ -1701,7 +2020,15 @@ impl Policy {
 		let context = webhook::EvaluationContext::new(original, llm_request.as_ref());
 		let sent = req.get_messages();
 		let headers = Self::get_webhook_forward_headers(http_headers, &webhook.forward_header_matches);
-		let whr = webhook::send_request(client, webhook, context, &headers, sent.clone()).await?;
+		let whr = webhook::send_request_with_limit(
+			client,
+			webhook,
+			context,
+			&headers,
+			sent.clone(),
+			text_limit,
+		)
+		.await?;
 		if webhook.action == RejectAuditAction::Audit {
 			let (would_action, reason) = match whr.action {
 				RequestAction::Mask(m) => ("mask", m.reason),
@@ -1828,10 +2155,13 @@ impl Policy {
 		client: &PolicyClient,
 		webhook: &Webhook,
 		context: webhook::EvaluationContext<'_>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		let messages = resp.to_webhook_choices();
 		let headers = Self::get_webhook_forward_headers(http_headers, &webhook.forward_header_matches);
-		let whr = webhook::send_response(client, webhook, context, &headers, messages).await?;
+		let whr =
+			webhook::send_response_with_limit(client, webhook, context, &headers, messages, text_limit)
+				.await?;
 		if webhook.action == RejectAuditAction::Audit {
 			let (would_action, reason) = match whr.action {
 				ResponseAction::Mask(m) => ("mask", m.reason),
@@ -1953,11 +2283,28 @@ impl Policy {
 	// 	}
 	// }
 
+	#[cfg(test)]
 	fn apply_prompt_guard_regex(
 		original_content: &str,
 		rgx: &RegexRules,
 		phase: GuardrailPhase,
 	) -> Option<RegexResult> {
+		Self::apply_prompt_guard_regex_with_limit(original_content, rgx, phase, None)
+			.expect("regex masking without a size limit cannot exceed that limit")
+	}
+
+	fn apply_prompt_guard_regex_with_limit(
+		original_content: &str,
+		rgx: &RegexRules,
+		phase: GuardrailPhase,
+		limit: Option<usize>,
+	) -> anyhow::Result<Option<RegexResult>> {
+		if let Some(limit) = limit {
+			anyhow::ensure!(
+				original_content.len() <= limit,
+				"buffered guard text limit exceeded"
+			);
+		}
 		let mut working: Option<String> = None;
 		let direction = match phase {
 			GuardrailPhase::Request => "request",
@@ -1967,13 +2314,12 @@ impl Policy {
 		for r in rgx.rules.iter() {
 			match r {
 				RegexRule::Builtin { builtin } => {
-					let rec = match builtin {
-						Builtin::Ssn => &*pii::SSN,
-						Builtin::CreditCard => &*pii::CC,
-						Builtin::PhoneNumber => &*pii::PHONE,
-						Builtin::Email => &*pii::EMAIL,
-						Builtin::CaSin => &*pii::CA_SIN,
-					};
+					let rec = recognizers::get(builtin).ok_or_else(|| {
+						anyhow::anyhow!(
+							"recognizer '{}' is not compiled into this gateway",
+							builtin.id()
+						)
+					})?;
 					let results = pii::recognizer(rec, working.as_deref().unwrap_or(original_content));
 					if results.is_empty() {
 						continue;
@@ -1985,25 +2331,29 @@ impl Policy {
 						"prompt guard pattern matched"
 					);
 					match &rgx.action {
-						Action::Audit => return Some(RegexResult::Audit),
-						Action::Reject => return Some(RegexResult::Reject),
+						Action::Audit => return Ok(Some(RegexResult::Audit)),
+						Action::Reject => return Ok(Some(RegexResult::Reject)),
 						Action::Mask => {
 							let replacement = format!("<{}>", results[0].entity_type);
-							let buf = working.get_or_insert_with(|| original_content.to_string());
-							// Replace in reverse order to avoid index shifting, coalescing overlaps
-							for range in results
+							// Coalesce overlaps before accounting for replacement growth.
+							let ranges = results
 								.into_iter()
 								.map(|r| r.start..r.end)
-								.sorted_unstable_by(|a, b| b.start.cmp(&a.start).then_with(|| a.end.cmp(&b.end)))
+								.sorted_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)))
 								.coalesce(|a, b| {
-									if b.end > a.start {
-										Ok(b.start..std::cmp::max(a.end, b.end))
+									if b.start < a.end {
+										Ok(a.start..std::cmp::max(a.end, b.end))
 									} else {
 										Err((a, b))
 									}
-								}) {
-								buf.replace_range(range, &replacement);
-							}
+								})
+								.collect::<Vec<_>>();
+							working = Some(Self::replace_regex_ranges(
+								working.as_deref().unwrap_or(original_content),
+								&ranges,
+								&replacement,
+								limit,
+							)?);
 						},
 					}
 				},
@@ -2017,11 +2367,11 @@ impl Policy {
 								direction,
 								"prompt guard pattern matched"
 							);
-							return Some(if matches!(rgx.action, Action::Audit) {
+							return Ok(Some(if matches!(rgx.action, Action::Audit) {
 								RegexResult::Audit
 							} else {
 								RegexResult::Reject
-							});
+							}));
 						}
 						continue;
 					}
@@ -2040,17 +2390,46 @@ impl Policy {
 						direction,
 						"prompt guard pattern matched"
 					);
-					let buf = working.get_or_insert_with(|| original_content.to_string());
-					// Reverse order to avoid index shifting
-					for range in ranges.into_iter().rev() {
-						buf.replace_range(range, "<masked>");
-					}
+					working = Some(Self::replace_regex_ranges(
+						content, &ranges, "<masked>", limit,
+					)?);
 				},
 			}
 		}
-		working.map(RegexResult::Mask)
+		Ok(working.map(RegexResult::Mask))
 	}
 
+	/// Ranges are sorted and disjoint. Account for the complete result before
+	/// allocating it; reverse in-place replacement can temporarily exceed that size.
+	fn replace_regex_ranges(
+		content: &str,
+		ranges: &[std::ops::Range<usize>],
+		replacement: &str,
+		limit: Option<usize>,
+	) -> anyhow::Result<String> {
+		let size = ranges
+			.iter()
+			.try_fold(content.len(), |size, range| {
+				size
+					.checked_sub(range.len())
+					.and_then(|size| size.checked_add(replacement.len()))
+			})
+			.ok_or_else(|| anyhow::anyhow!("buffered guard text size overflow"))?;
+		if let Some(limit) = limit {
+			anyhow::ensure!(size <= limit, "buffered guard text limit exceeded");
+		}
+		let mut result = String::with_capacity(size);
+		let mut end = 0;
+		for range in ranges {
+			result.push_str(&content[end..range.start]);
+			result.push_str(replacement);
+			end = range.end;
+		}
+		result.push_str(&content[end..]);
+		Ok(result)
+	}
+
+	#[allow(clippy::too_many_arguments)]
 	pub async fn apply_response_prompt_guard(
 		client: &PolicyClient,
 		resp: &mut dyn ResponseType,
@@ -2059,6 +2438,8 @@ impl Policy {
 		original: Option<&cel::RequestSnapshot>,
 		llm: &cel::LLMContext,
 		guardrail_log: Option<&GuardrailLog>,
+		text_limit: Option<usize>,
+		validate_mutation: Option<ResponseMutationValidator>,
 	) -> anyhow::Result<Option<Response>> {
 		let context = webhook::EvaluationContext::response(original, Some(llm));
 		// Provider arguments can include values this guard masks or calls the client never sees.
@@ -2077,6 +2458,8 @@ impl Policy {
 				context,
 				guardrail_log,
 				false,
+				text_limit,
+				validate_mutation,
 			)
 			.await?;
 			Self::record_guardrail_trip(client, GuardrailPhase::Response, action);
@@ -2096,29 +2479,58 @@ impl Policy {
 		context: webhook::EvaluationContext<'_>,
 		guardrail_log: Option<&GuardrailLog>,
 		streaming: bool,
+		text_limit: Option<usize>,
+		validate_mutation: Option<ResponseMutationValidator>,
 	) -> anyhow::Result<(GuardrailAction, Option<Response>)> {
-		let (outcome, detail) = match Self::evaluate_single_response_guard(
+		let (outcome, mut detail) = match Self::evaluate_single_response_guard(
 			guard,
 			resp,
 			http_headers,
 			client,
 			context,
+			text_limit,
 		)
 		.await
 		{
-			Err(e) if !streaming && guard.failure_mode() == FailureMode::FailOpen => {
+			Err(e)
+				if !streaming
+					&& guard.failure_mode() == FailureMode::FailOpen
+					&& (text_limit.is_none() || e.is::<remote_guard::ServiceFailure>()) =>
+			{
 				tracing::warn!("response guard error, failing open: {e}");
 				(GuardrailOutcome::FailOpen, None)
 			},
 			result => result?,
 		};
 
-		if streaming && matches!(outcome, GuardrailOutcome::Masked(_)) {
-			// Streaming cannot apply masking; do not report this as a passed check.
-			return Ok((GuardrailAction::Allow, None));
+		// A successful mask verdict requires rewriting the wire content. Until streamed
+		// mutations are supported, reject instead of releasing the original content.
+		let outcome = if streaming && matches!(outcome, GuardrailOutcome::Masked(_)) {
+			let reason = "streaming_mask_unsupported: cannot apply the guard's mask to streamed content";
+			detail
+				.get_or_insert_with(GuardDetail::default)
+				.action_reason = Some(reason.into());
+			tracing::warn!(
+				guard = guard.kind.name(),
+				reason,
+				"rejecting unsupported streaming mask"
+			);
+			GuardrailOutcome::Rejected(guard.rejection.as_response())
+		} else {
+			outcome
+		};
+
+		if let (Some(limit), GuardrailOutcome::Masked(mutation)) = (text_limit, &outcome) {
+			Self::validate_response_mutation(resp, mutation, limit)?;
+		}
+		let (action, rejected) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
+		if action == GuardrailAction::Mask
+			&& rejected.is_none()
+			&& let Some(validate) = validate_mutation
+		{
+			validate(resp)?;
 		}
 
-		let (action, rejected) = Self::apply_response_guard_outcome(outcome, &guard.rejection, resp)?;
 		let rejection = rejected.map(|rejected| {
 			guard.rejection.render(
 				rejected,
@@ -2144,14 +2556,15 @@ impl Policy {
 		http_headers: &HeaderMap,
 		client: &PolicyClient,
 		context: webhook::EvaluationContext<'_>,
+		text_limit: Option<usize>,
 	) -> anyhow::Result<(GuardrailOutcome<ResponseGuardMutation>, Option<GuardDetail>)> {
 		match &guard.kind {
 			ResponseGuardKind::Regex(rg) => Ok((
-				Self::evaluate_regex_response(resp, rg, &guard.rejection, &guard.scope),
+				Self::evaluate_regex_response(resp, rg, &guard.rejection, &guard.scope, text_limit)?,
 				None,
 			)),
 			ResponseGuardKind::Webhook(wh) => {
-				Self::evaluate_webhook_response(resp, http_headers, client, wh, context).await
+				Self::evaluate_webhook_response(resp, http_headers, client, wh, context, text_limit).await
 			},
 			ResponseGuardKind::BedrockGuardrails(bg) => {
 				Self::evaluate_bedrock_guardrails_response(
@@ -2161,6 +2574,7 @@ impl Policy {
 					bg,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -2172,6 +2586,7 @@ impl Policy {
 					gma,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -2183,6 +2598,7 @@ impl Policy {
 					acs,
 					&guard.rejection,
 					&guard.scope,
+					text_limit,
 				)
 				.await
 			},
@@ -2295,6 +2711,9 @@ impl RequestGuardKind {
 	}
 
 	fn validate(&self) -> Result<(), String> {
+		if let Self::Regex(rules) = self {
+			rules.validate()?;
+		}
 		if let RequestGuardKind::AzureContentSafety(acs) = self {
 			if acs.analyze_text.is_none() && acs.detect_jailbreak.is_none() {
 				return Err(
@@ -2318,6 +2737,23 @@ pub struct RegexRules {
 	pub rules: Arc<Vec<RegexRule>>,
 }
 
+impl RegexRules {
+	fn validate(&self) -> Result<(), String> {
+		recognizers::validate_registry()?;
+		for rule in self.rules.iter() {
+			if let RegexRule::Builtin { builtin } = rule
+				&& recognizers::get(builtin).is_none()
+			{
+				return Err(format!(
+					"recognizer '{}' is not compiled into this gateway",
+					builtin.id()
+				));
+			}
+		}
+		Ok(())
+	}
+}
+
 #[apply(schema!)]
 #[serde(untagged)]
 pub enum RegexRule {
@@ -2333,6 +2769,22 @@ pub enum RegexRule {
 		#[cfg_attr(feature = "schema", schemars(with = "String"))]
 		pattern: regex::Regex,
 	},
+}
+
+impl RegexRule {
+	fn streaming_builtin(&self) -> Option<StreamingBuiltin> {
+		let Self::Builtin { builtin } = self else {
+			return None;
+		};
+		recognizers::get(builtin)?;
+		Some(match builtin {
+			Builtin::Ssn => StreamingBuiltin::Ssn,
+			Builtin::CaSin => StreamingBuiltin::CaSin,
+			Builtin::CreditCard => StreamingBuiltin::CreditCard,
+			Builtin::Email => StreamingBuiltin::Email,
+			Builtin::PhoneNumber => StreamingBuiltin::Phone,
+		})
+	}
 }
 
 impl RequestRejection {
@@ -2351,9 +2803,24 @@ impl RequestRejection {
 		detail: Option<&GuardDetail>,
 		context: webhook::EvaluationContext<'_>,
 	) -> Response {
-		let Some(expr) = &self.body_expression else {
+		let Some(body) = self.render_body(phase, guard, detail, context) else {
 			return rejected;
 		};
+		let mut response = self.as_response();
+		*response.status_mut() = rejected.status();
+		*response.body_mut() = http::Body::from(body);
+		response
+	}
+
+	/// Share rejection rendering with synchronous incremental guards after a final finding.
+	fn render_body(
+		&self,
+		phase: GuardrailPhase,
+		guard: &'static str,
+		detail: Option<&GuardDetail>,
+		context: webhook::EvaluationContext<'_>,
+	) -> Option<Bytes> {
+		let expr = self.body_expression.as_ref()?;
 		let guardrails = vec![cel::GuardrailInfo {
 			phase: guardrail_phase(phase),
 			guard: strng::new(guard),
@@ -2367,15 +2834,10 @@ impl RequestRejection {
 			.map_err(anyhow::Error::from)
 			.and_then(cel::value_as_byte_or_json);
 		match body {
-			Ok(body) => {
-				let mut response = self.as_response();
-				*response.status_mut() = rejected.status();
-				*response.body_mut() = http::Body::from(body);
-				response
-			},
+			Ok(body) => Some(body),
 			Err(e) => {
 				warn!("guardrail rejection bodyExpression failed, using the original rejection: {e}");
-				rejected
+				None
 			},
 		}
 	}
@@ -2410,6 +2872,18 @@ pub enum Builtin {
 	Email,
 	/// Canadian Social Insurance Number pattern.
 	CaSin,
+}
+
+impl Builtin {
+	pub(crate) const fn id(&self) -> &'static str {
+		match self {
+			Self::Email => "email",
+			Self::PhoneNumber => "phoneNumber",
+			Self::CreditCard => "creditCard",
+			Self::Ssn => "ssn",
+			Self::CaSin => "caSin",
+		}
+	}
 }
 
 #[apply(schema!)]
@@ -2794,6 +3268,45 @@ fn de_response_scope<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResponseGuard {
+	fn messages_regex(&self) -> Option<&RegexRules> {
+		self.scoped_regex(ContentScope::Messages)
+	}
+	fn scoped_regex(&self, selected: ContentScope) -> Option<&RegexRules> {
+		if self.scope.is_empty() || self.scope.iter().any(|scope| *scope != selected) {
+			return None;
+		}
+		let ResponseGuardKind::Regex(rules) = &self.kind else {
+			return None;
+		};
+		(!rules.rules.is_empty()).then_some(rules)
+	}
+
+	/// Specialized singleton capability: Reject deduplicates; Mask keeps raw order.
+	/// Audit uses the ordered sequence capability instead.
+	pub(crate) fn verified_builtin(&self) -> Option<VerifiedBuiltinGuard> {
+		let RegexRules { action, rules } = self.messages_regex()?;
+		let action = match action {
+			Action::Reject => VerifiedAction::Reject,
+			Action::Mask => VerifiedAction::Mask,
+			Action::Audit => return None,
+		};
+		let mut detectors = StreamingBuiltins::empty();
+		let mut ordered_mask =
+			(action == VerifiedAction::Mask && rules.len() > 1).then(|| Vec::with_capacity(rules.len()));
+		for rule in rules.iter() {
+			let detector = rule.streaming_builtin()?;
+			detectors.insert(detector);
+			if let Some(order) = &mut ordered_mask {
+				order.push(detector);
+			}
+		}
+		Some(VerifiedBuiltinGuard {
+			detectors,
+			action,
+			ordered_mask: ordered_mask.map(Arc::from),
+		})
+	}
+
 	/// Webhooks always inspect messages; other guards walk scoped response text.
 	pub(crate) fn validate_scope(&self) -> Result<(), String> {
 		if !matches!(self.kind, ResponseGuardKind::Webhook(_)) || self.scope == default_response_scope()
@@ -2843,6 +3356,9 @@ impl ResponseGuardKind {
 	}
 
 	fn validate(&self) -> Result<(), String> {
+		if let Self::Regex(rules) = self {
+			rules.validate()?;
+		}
 		if let ResponseGuardKind::AzureContentSafety(acs) = self {
 			// detectJailbreak is request-only, so a response guard needs analyzeText.
 			if acs.detect_jailbreak.is_some() {
@@ -3133,3 +3649,6 @@ fn test_apply_prompt_guard_regex_reject(#[case] rules: Vec<RegexRule>, #[case] i
 	);
 	assert!(matches!(result, Some(RegexResult::Reject)));
 }
+
+#[cfg(test)]
+mod mixed_guard_policy_tests;

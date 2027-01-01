@@ -719,6 +719,12 @@ fn split_tool_call_id(raw: &str) -> (&str, Option<&str>) {
 	}
 }
 
+/// Whether a converted Chat tool ID carries opaque Gemini signature metadata.
+/// Callers must preserve signed arguments and the original ID when forwarding it.
+pub fn has_tool_call_signature(raw: &str) -> bool {
+	split_tool_call_id(raw).1.is_some()
+}
+
 pub(crate) fn join_tool_call_id(base: String, signature: Option<&str>) -> String {
 	match signature {
 		Some(sig) if !sig.is_empty() => format!("{base}{THOUGHT_SIGNATURE_SEPARATOR}{sig}"),

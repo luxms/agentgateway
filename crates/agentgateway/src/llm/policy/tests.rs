@@ -11,6 +11,7 @@ async fn webhook_fail_open_emits_single_metric() {
 	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies};
 
 	let guard = PromptGuard {
+		tokenization: None,
 		streaming: Default::default(),
 		request: vec![RequestGuard {
 			rejection: Default::default(),
@@ -32,9 +33,26 @@ async fn webhook_fail_open_emits_single_metric() {
 
 	let client = crate::test_helpers::policy_client();
 	let log = GuardrailLog::default();
-	let blocked = guard
-		.apply_realtime_request_guards("hello world", &client, None, Some(&log))
-		.await;
+	let policy = Policy {
+		prompt_guard: Some(guard),
+		..Default::default()
+	};
+	let mut request: crate::llm::types::completions::Request =
+		serde_json::from_value(serde_json::json!({
+			"model": "test", "messages": [{"role": "user", "content": "hello world"}]
+		}))
+		.unwrap();
+	let blocked = policy
+		.apply_prompt_guard(
+			&client,
+			&mut request,
+			&HeaderMap::new(),
+			None,
+			None,
+			Some(&log),
+		)
+		.await
+		.unwrap();
 	assert!(blocked.is_none(), "FailOpen must not block the request");
 	let entry = &log.take().unwrap()[0];
 	assert_eq!(entry.guard, "webhook");
@@ -105,6 +123,8 @@ async fn audit_mode_records_allow_when_nothing_matches() {
 		webhook::EvaluationContext::response(None, None),
 		None,
 		true,
+		None,
+		None,
 	)
 	.await
 	.unwrap();
@@ -150,6 +170,8 @@ async fn audit_mode_records_audit_and_passes_through_on_match() {
 		webhook::EvaluationContext::response(None, None),
 		None,
 		true,
+		None,
+		None,
 	)
 	.await
 	.unwrap();
@@ -319,6 +341,7 @@ fn azure_guard_with_analyze(at: AnalyzeTextConfig) -> AzureContentSafety {
 #[cfg(test)]
 fn prompt_guard_with_azure_request(at: AnalyzeTextConfig) -> PromptGuard {
 	PromptGuard {
+		tokenization: None,
 		streaming: Default::default(),
 		request: vec![RequestGuard {
 			rejection: Default::default(),
@@ -355,6 +378,7 @@ fn azure_category_thresholds_mutually_exclusive_on_response_guard() {
 		halt_on_blocklist_hit: None,
 	};
 	let pg = PromptGuard {
+		tokenization: None,
 		streaming: Default::default(),
 		request: vec![],
 		response: vec![ResponseGuard {
@@ -413,6 +437,7 @@ fn azure_guard_without_a_check_is_rejected() {
 #[test]
 fn azure_response_guard_requires_analyze_text_only() {
 	let response_guard = |acs| PromptGuard {
+		tokenization: None,
 		streaming: Default::default(),
 		request: vec![],
 		response: vec![ResponseGuard {
@@ -660,6 +685,7 @@ async fn model_armor_response_skips_tool_call_with_empty_reasoning() {
 		&config,
 		&RequestRejection::default(),
 		&default_response_scope(),
+		None,
 	)
 	.await
 	.unwrap();
@@ -713,9 +739,8 @@ fn moderation_flagged_records_guardrail_info() {
 fn webhook_reject_records_guardrail_info() {
 	use crate::llm::policy::webhook::{RejectAction, RequestAction};
 
-	let mut req = TextRequest {
-		content: String::new(),
-	};
+	let mut req: crate::llm::types::completions::Request =
+		serde_json::from_value(serde_json::json!({"model":"test", "messages":[]})).unwrap();
 	let (outcome, detail) = Policy::webhook_request_outcome(
 		RequestAction::Reject(RejectAction {
 			body: "blocked".to_string(),
@@ -3044,6 +3069,7 @@ async fn regex_reject_records_guardrail_info() {
 		None,
 		None,
 		Some(&log),
+		None,
 	)
 	.await
 	.unwrap();
@@ -3070,7 +3096,8 @@ fn regex_evaluation_does_not_mutate_until_enforced() {
 
 	let rejection = RequestRejection::default();
 	let result =
-		Policy::evaluate_regex_request(&mut req, &rules, &rejection, &default_content_scope());
+		Policy::evaluate_regex_request(&mut req, &rules, &rejection, &default_content_scope(), None)
+			.unwrap();
 	assert!(matches!(&result, GuardrailOutcome::Masked(_)));
 	assert_eq!(serde_json::to_value(&req).unwrap(), before);
 
@@ -4019,7 +4046,7 @@ fn streaming_response_scope_validation() {
 		let config = serde_json::json!({
 			"streaming": "Enabled",
 			"request": [{"regex": {"rules": []}, "scope": ["toolInput", "toolOutput"]}],
-			"response": [{"regex": {"rules": []}, "scope": ["messages", scope]}]
+			"response": [{"regex": {"action": "reject", "rules": []}, "scope": ["messages", scope]}]
 		});
 		let result = serde_json::from_value::<PromptGuard>(config.clone())
 			.unwrap()
@@ -4031,7 +4058,7 @@ fn streaming_response_scope_validation() {
 				result
 					.unwrap_err()
 					.to_string()
-					.contains("streaming response guards only support the messages scope")
+					.contains("streaming response guards support messages")
 			);
 		}
 		let mut config = config;
@@ -4300,6 +4327,8 @@ async fn test_translated_tool_calls_logged_after_response_guard(
 			agent_llm::LLMInfo::new(Default::default(), Default::default()),
 			None,
 		),
+		None,
+		None,
 		None,
 	)
 	.await
@@ -4902,7 +4931,7 @@ mod webhook_mask {
 			action: RejectAuditAction::Reject,
 		};
 		let (outcome, _) =
-			Policy::evaluate_webhook_request(req, &HeaderMap::new(), client, &webhook, None)
+			Policy::evaluate_webhook_request(req, &HeaderMap::new(), client, &webhook, None, None)
 				.await
 				.unwrap();
 		let (_, rejection) = Policy::apply_request_guard_outcome(outcome, req).unwrap();
@@ -5149,9 +5178,8 @@ mod webhook_mask {
 			vec![msg("user", "a"), msg("user", "b"), msg("user", "c")],
 			vec![msg("user", "a"), msg("assistant", "b")],
 		] {
-			let mut req = TextRequest {
-				content: String::new(),
-			};
+			let mut req: crate::llm::types::completions::Request =
+				serde_json::from_value(serde_json::json!({"model":"test", "messages":[]})).unwrap();
 			let mutation = Policy::webhook_mask_mutation(&sent, reply.clone(), &mut req);
 			assert!(matches!(mutation, RequestGuardMutation::Messages(m) if m == reply));
 		}
@@ -5191,6 +5219,7 @@ mod rejection_body_expression {
 			&mut req,
 			&HeaderMap::new(),
 			&crate::test_helpers::policy_client(),
+			None,
 			None,
 			None,
 			None,
@@ -5280,4 +5309,657 @@ mod rejection_body_expression {
 		assert_eq!(status, StatusCode::FORBIDDEN);
 		assert_eq!(body, default_body());
 	}
+}
+
+#[test]
+fn streaming_response_mask_validation() {
+	for streaming in ["Enabled", "Disabled"] {
+		for action in [None, Some("mask"), Some("reject"), Some("audit")] {
+			let mut regex = serde_json::json!({"rules": [{"pattern": "secret"}]});
+			if let Some(action) = action {
+				regex["action"] = action.into();
+			}
+			let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+				"streaming": streaming,
+				"request": [{"regex": {"action": "mask", "rules": [{"builtin": "email"}]}}],
+				"response": [{"regex": regex}],
+			}))
+			.unwrap();
+			let result = guard.validate();
+			if streaming == "Enabled" && matches!(action, None | Some("mask")) {
+				let error = result.unwrap_err();
+				assert!(error.contains("response[0].regex.action"), "{error}");
+				assert!(error.contains("do not support masking"), "{error}");
+			} else {
+				result.unwrap();
+			}
+		}
+	}
+}
+
+#[test]
+fn incremental_mask_requires_complete_builtin_sequence_policy() {
+	let ssn = serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}});
+	for action in [None, Some("mask")] {
+		let mut rule = ssn.clone();
+		if let Some(action) = action {
+			rule["regex"]["action"] = action.into();
+		}
+		let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+			"streaming":"Enabled", "response":[rule],
+			"request":[{"regex":{"rules":[{"builtin":"email"}]}}]
+		}))
+		.unwrap();
+		guard.validate().unwrap();
+	}
+	for response in [
+		serde_json::json!([ssn.clone(), {"regex":{"action":"audit","rules":[{"pattern":"secret"}]}}]),
+		serde_json::json!([ssn, {"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}]),
+		serde_json::json!([{"regex":{"rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
+		serde_json::json!([{"scope":["toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		guard.validate_fragment().unwrap();
+		assert!(guard.validate().is_err());
+	}
+}
+
+#[test]
+fn verified_singleton_capabilities_keep_mask_and_scope_restrictions() {
+	for (builtin, detector) in [
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
+	] {
+		for action in [None, Some("reject"), Some("mask"), Some("audit")] {
+			let mut regex = serde_json::json!({"rules":[{"builtin":builtin}]});
+			if let Some(action) = action {
+				regex["action"] = action.into();
+			}
+			let guard: PromptGuard = serde_json::from_value(
+				serde_json::json!({"streaming":"Enabled","response":[{"regex":regex}]}),
+			)
+			.unwrap();
+			guard.validate().unwrap();
+			let expected = match action {
+				Some("audit") => None,
+				Some("reject") => Some(VerifiedBuiltinGuard {
+					ordered_mask: None,
+					detectors: detector.into(),
+					action: VerifiedAction::Reject,
+				}),
+				_ => Some(VerifiedBuiltinGuard {
+					ordered_mask: None,
+					detectors: detector.into(),
+					action: VerifiedAction::Mask,
+				}),
+			};
+			assert_eq!(guard.verified_builtin(), expected);
+		}
+		for (index,response) in [
+			serde_json::json!([{"regex":{"rules":[{"builtin":builtin}]}},{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}]),
+			serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":builtin}]}}]),
+		].into_iter().enumerate() {
+			let guard: PromptGuard =
+				serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+					.unwrap();
+			assert_eq!(guard.verified_builtin(), None);
+			if index == 0 { guard.validate().unwrap(); } else { assert!(guard.validate().is_err()); }
+		}
+	}
+	let guard: PromptGuard = serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":[{"pattern":"secret"}]}}]})).unwrap();
+	assert_eq!(guard.verified_builtin(), None);
+	assert!(guard.validate().is_err());
+}
+
+#[tokio::test]
+async fn streaming_mask_verdict_rejects_and_records_rejection() {
+	use crate::llm::policy::streaming_guardrails::make_evaluator;
+
+	// Exercise the runtime fallback directly, including callers which did not run
+	// configuration validation. Remote guards can also return a mask dynamically.
+	let guard: ResponseGuard = serde_json::from_value(serde_json::json!({
+		"regex": {"action": "mask", "rules": [{"pattern": "SECRET"}]},
+	}))
+	.unwrap();
+	let client = crate::test_helpers::policy_client();
+	let log = GuardrailLog::default();
+	let mut evaluator = make_evaluator(
+		&guard,
+		client.clone(),
+		HeaderMap::new(),
+		None,
+		None,
+		log.clone(),
+	);
+	assert!(evaluator.evaluate("clean content").await.unwrap().is_none());
+	assert!(matches!(
+		evaluator.evaluate("contains SECRET").await.unwrap(),
+		Some(StreamingGuardrailOutcome::Blocked(_))
+	));
+	drop(evaluator);
+	let entries = log.take().unwrap();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].action, GuardrailAction::Reject);
+	assert!(
+		entries[0]
+			.detail
+			.action_reason
+			.as_deref()
+			.unwrap()
+			.starts_with("streaming_mask_unsupported:")
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Reject),
+		1
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Allow),
+		0
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Mask),
+		0
+	);
+}
+
+#[tokio::test]
+async fn streaming_webhook_mask_does_not_fail_open() {
+	use wiremock::matchers::{method, path};
+	use wiremock::{Mock, MockServer, ResponseTemplate};
+
+	use crate::llm::policy::streaming_guardrails::make_evaluator;
+	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies, Target};
+
+	let server = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/response"))
+		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+			"action": {"body": {"choices": [{"message": {"role": "assistant", "content": "<masked>"}}]}, "reason": "mask requested"}
+		})))
+		.expect(1)
+		.mount(&server)
+		.await;
+	let guard = ResponseGuard {
+		rejection: Default::default(),
+		scope: default_response_scope(),
+		kind: ResponseGuardKind::Webhook(Webhook {
+			target: SimpleBackendReferenceWithPolicies {
+				target: Arc::new(SimpleBackendReference::InlineBackend(Target::Address(
+					*server.address(),
+				))),
+				policies: vec![],
+			}
+			.into(),
+			headers: Default::default(),
+			forward_header_matches: vec![],
+			failure_mode: FailureMode::FailOpen,
+			action: RejectAuditAction::Reject,
+		}),
+	};
+	let client = crate::test_helpers::policy_client();
+	let log = GuardrailLog::default();
+	let mut evaluator = make_evaluator(
+		&guard,
+		client.clone(),
+		HeaderMap::new(),
+		None,
+		None,
+		log.clone(),
+	);
+	assert!(matches!(
+		evaluator.evaluate("SECRET").await.unwrap(),
+		Some(StreamingGuardrailOutcome::Blocked(_))
+	));
+	drop(evaluator);
+	let entries = log.take().unwrap();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].action, GuardrailAction::Reject);
+	assert!(
+		entries[0]
+			.detail
+			.action_reason
+			.as_deref()
+			.unwrap()
+			.starts_with("streaming_mask_unsupported:")
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Reject),
+		1
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::FailOpen),
+		0
+	);
+	assert_eq!(
+		guardrail_metric(&client, GuardrailPhase::Response, GuardrailAction::Allow),
+		0
+	);
+}
+
+#[tokio::test]
+async fn buffered_ordered_guards_inspect_preceding_mask_output() {
+	for (second_pattern, rejected) in [("<masked>", true), ("secret", false)] {
+		let guards: Vec<ResponseGuard> = serde_json::from_value(serde_json::json!([
+			{"regex":{"action":"mask","rules":[{"pattern":"secret"}]}},
+			{"regex":{"action":"reject","rules":[{"pattern":second_pattern}]}}
+		]))
+		.unwrap();
+		let mut response = TextResponse {
+			content: "secret".into(),
+		};
+		let context = crate::cel::LLMContext::from_llm_info(
+			agent_llm::LLMInfo::new(Default::default(), Default::default()),
+			None,
+		);
+		let log = GuardrailLog::default();
+		let result = Policy::apply_response_prompt_guard(
+			&crate::test_helpers::policy_client(),
+			&mut response,
+			&HeaderMap::new(),
+			&guards,
+			None,
+			&context,
+			Some(&log),
+			Some(8),
+			None,
+		)
+		.await
+		.unwrap();
+		assert_eq!(result.is_some(), rejected);
+		assert_eq!(response.content, "<masked>");
+		assert_eq!(log.take().unwrap().len(), 2);
+	}
+}
+
+#[test]
+fn verified_reject_set_admission_canonicalizes_only_builtin_rules_in_one_guard() {
+	let builtins = [
+		("ssn", StreamingBuiltin::Ssn),
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
+	];
+	for bits in 1usize..32 {
+		let mut rules = Vec::new();
+		let mut expected = StreamingBuiltins::empty();
+		for (i, (name, detector)) in builtins.iter().enumerate() {
+			if bits & (1 << i) != 0 {
+				rules.push(serde_json::json!({"builtin": name}));
+				expected.insert(*detector);
+			}
+		}
+		for reordered in [false, true] {
+			let mut selected = rules.clone();
+			if reordered {
+				selected.reverse();
+				selected.extend(rules.clone());
+			}
+			let guard: PromptGuard = serde_json::from_value(serde_json::json!({
+					"streaming":"Enabled", "response":[{"regex":{"action":"reject","rules":selected}}]
+			}))
+			.unwrap();
+			guard.validate().unwrap();
+			let capability = guard.verified_builtin().unwrap();
+			assert_eq!(capability.detectors, expected);
+			assert_eq!(capability.action, VerifiedAction::Reject);
+		}
+	}
+	for response in [
+		serde_json::json!([{"regex":{"action":"reject","rules":[]}}]),
+		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"pattern":"secret"}]}}]),
+		serde_json::json!([{"regex":{"action":"audit","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
+		serde_json::json!([{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}},{"regex":{"action":"reject","rules":[{"builtin":"email"}]}}]),
+		serde_json::json!([{"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"},{"builtin":"email"}]}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		assert_eq!(guard.verified_builtin(), None);
+	}
+}
+
+#[test]
+fn ordered_mask_admission_preserves_sequence_duplicates_and_default_action() {
+	let builtins = [
+		("ssn", StreamingBuiltin::Ssn),
+		("caSin", StreamingBuiltin::CaSin),
+		("creditCard", StreamingBuiltin::CreditCard),
+		("email", StreamingBuiltin::Email),
+		("phoneNumber", StreamingBuiltin::Phone),
+	];
+	for (first_name, first) in builtins {
+		for (second_name, second) in builtins {
+			for action in [None, Some("mask")] {
+				let mut regex = serde_json::json!({"rules":[{"builtin":first_name},{"builtin":second_name},{"builtin":first_name}]});
+				if let Some(action) = action {
+					regex["action"] = action.into();
+				}
+				let guard: PromptGuard = serde_json::from_value(
+					serde_json::json!({"streaming":"Enabled","response":[{"regex":regex}]}),
+				)
+				.unwrap();
+				guard.validate().unwrap();
+				let capability = guard.verified_builtin().unwrap();
+				assert_eq!(capability.action, VerifiedAction::Mask);
+				assert_eq!(
+					capability.ordered_mask.as_deref(),
+					Some([first, second, first].as_slice())
+				);
+			}
+		}
+	}
+	let guard = |rules| -> PromptGuard {
+		serde_json::from_value(
+			serde_json::json!({"streaming":"Enabled","response":[{"regex":{"rules":rules}}]}),
+		)
+		.unwrap()
+	};
+	let forward = guard(serde_json::json!([{"builtin":"ssn"},{"builtin":"email"}]));
+	let reverse = guard(serde_json::json!([{"builtin":"email"},{"builtin":"ssn"}]));
+	assert_ne!(
+		forward.verified_builtin(),
+		reverse.verified_builtin(),
+		"runtime consistency must notice changed order even with identical detector sets"
+	);
+	let singleton = guard(serde_json::json!([{"builtin":"ssn"}]));
+	assert!(singleton.verified_builtin().unwrap().ordered_mask.is_none());
+	for rules in [
+		serde_json::json!([]),
+		serde_json::json!([{"builtin":"ssn"},{"pattern":"secret"}]),
+	] {
+		let guard = guard(rules);
+		assert!(guard.verified_builtin().is_none());
+		assert!(guard.validate().is_err());
+	}
+}
+
+#[test]
+fn multi_reject_capability_preserves_guard_order_and_membership() {
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":response})).unwrap()
+	};
+	let guard = parse(serde_json::json!([
+		{"regex":{"action":"reject","rules":[{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}},
+		{"regex":{"action":"reject","rules":[{"builtin":"email"},{"builtin":"ssn"}]}}
+	]));
+	guard.validate().unwrap();
+	let compiled = VerifiedBuiltinRejectGuards::from_guards(&guard.response).unwrap();
+	assert_eq!(compiled.detectors.len(), 2);
+	assert_eq!(
+		compiled.guards.len(),
+		3,
+		"duplicates still have separate configured outcomes"
+	);
+	assert_eq!(compiled.guards[0], compiled.guards[2]);
+	assert_eq!(compiled.guards[1], StreamingBuiltin::Ssn.into());
+	let mut reversed = guard.response.clone();
+	reversed.swap(0, 1);
+	assert_ne!(
+		Some(compiled),
+		VerifiedBuiltinRejectGuards::from_guards(&reversed),
+		"runtime consistency must preserve rejection precedence"
+	);
+	assert!(VerifiedBuiltinRejectGuards::from_guards(&guard.response[..1]).is_none());
+	assert!(VerifiedBuiltinRejectGuards::from_guards(&[]).is_none());
+}
+
+#[test]
+fn multi_reject_capability_never_promotes_other_policies() {
+	let first = serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"email"}]}});
+	for second in [
+		serde_json::json!({"regex":{"rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"mask","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"reject","rules":[{"pattern":"secret"}]}}),
+		serde_json::json!({"regex":{"action":"reject","rules":[]}}),
+		serde_json::json!({"scope":["toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"scope":["messages","toolOutput"],"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+	] {
+		let guards: Vec<ResponseGuard> =
+			serde_json::from_value(serde_json::json!([first, second])).unwrap();
+		assert!(VerifiedBuiltinRejectGuards::from_guards(&guards).is_none());
+	}
+}
+
+#[test]
+fn mask_guard_capability_preserves_raw_order_duplicates_and_boundaries() {
+	let parse = |response| -> PromptGuard {
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled", "response":response})).unwrap()
+	};
+	let guard = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}]}},
+		{"regex":{"action":"mask","rules":[{"builtin":"ssn"}]}}
+	]));
+	guard.validate().unwrap();
+	let compiled = VerifiedBuiltinMaskGuards::from_guards(&guard.response).unwrap();
+	assert_eq!(compiled.guard_count, 2);
+	assert_eq!(
+		compiled.stages.as_ref(),
+		&[
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Email,
+				guard: 0
+			},
+			VerifiedMaskStage {
+				detector: StreamingBuiltin::Ssn,
+				guard: 1
+			},
+		]
+	);
+	let moved_boundary = parse(serde_json::json!([
+		{"regex":{"rules":[{"builtin":"email"}]}},
+		{"regex":{"rules":[{"builtin":"ssn"},{"builtin":"email"},{"builtin":"ssn"}]}}
+	]));
+	assert_ne!(
+		Some(compiled.clone()),
+		VerifiedBuiltinMaskGuards::from_guards(&moved_boundary.response)
+	);
+	let mut reversed = guard.response.clone();
+	reversed.reverse();
+	assert_ne!(
+		Some(compiled),
+		VerifiedBuiltinMaskGuards::from_guards(&reversed)
+	);
+	assert!(VerifiedBuiltinMaskGuards::from_guards(&guard.response[..1]).is_none());
+	assert!(VerifiedBuiltinMaskGuards::from_guards(&[]).is_none());
+	assert!(
+		guard.response[0].verified_builtin().is_some(),
+		"singleton retains its existing path"
+	);
+}
+
+#[test]
+fn mask_guard_capability_never_promotes_mixed_custom_empty_or_other_scopes() {
+	let first = serde_json::json!({"regex":{"rules":[{"builtin":"email"}]}});
+	for (index, second) in [
+		serde_json::json!({"regex":{"action":"reject","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"action":"audit","rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"regex":{"rules":[{"pattern":"secret"}]}}),
+		serde_json::json!({"regex":{"rules":[]}}),
+		serde_json::json!({"scope":["toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
+		serde_json::json!({"scope":["messages","toolOutput"],"regex":{"rules":[{"builtin":"ssn"}]}}),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":[first,second]}))
+				.unwrap();
+		assert!(VerifiedBuiltinMaskGuards::from_guards(&guard.response).is_none());
+		if index < 2 {
+			guard.validate().unwrap();
+			assert!(VerifiedBuiltinSequence::from_guards(&guard.response).is_some());
+		} else {
+			assert!(
+				guard.validate().is_err(),
+				"unsupported masks must not fall back to windows"
+			);
+		}
+	}
+}
+
+#[test]
+fn buffered_chat_tools_scope_admission_preserves_modes_and_remote_restrictions() {
+	for action in ["mask", "reject", "audit"] {
+		for scopes in [
+			serde_json::json!(["toolInput"]),
+			serde_json::json!(["messages", "toolInput"]),
+		] {
+			let response = serde_json::json!([{"scope":scopes,"regex":{"action":action,"rules":[{"builtin":"email"},{"pattern":"secret.*END"}]}}]);
+			let mut guard: PromptGuard =
+				serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":response}))
+					.unwrap();
+			guard.validate().unwrap();
+			guard.streaming = PromptGuardStreamingMode::Enabled;
+			assert!(guard.validate().is_err());
+			guard.streaming = PromptGuardStreamingMode::Disabled;
+			guard.validate().unwrap();
+		}
+	}
+	for scope in ["toolOutput", "systemPrompt"] {
+		let guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[{"scope":["messages",scope],"regex":{"action":"audit","rules":[{"builtin":"email"}]}}]})).unwrap();
+		assert!(guard.validate().is_err());
+	}
+	let mut remote = serde_json::json!({"bedrockGuardrails":{"guardrailIdentifier":"g","guardrailVersion":"1","region":"us-east-1"},"scope":["toolInput"]});
+	let guard: PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[remote.clone()]}))
+			.unwrap();
+	guard.validate_fragment().unwrap();
+	assert!(guard.validate().is_err());
+	remote["scope"] = serde_json::json!(["messages"]);
+	let guard:PromptGuard=serde_json::from_value(serde_json::json!({"streaming":"Buffered","response":[remote,{"scope":["toolInput"],"regex":{"rules":[{"builtin":"email"}]}}]})).unwrap();
+	guard.validate().unwrap();
+}
+
+#[test]
+fn incremental_chat_tool_sequence_retains_rule_order_and_scope_membership() {
+	let local = |scope, action, rules| serde_json::json!({"scope":scope,"regex":{"action":action,"rules":rules}});
+	let guards: Vec<ResponseGuard> = serde_json::from_value(serde_json::json!([
+		local(
+			serde_json::json!(["toolInput"]),
+			"mask",
+			serde_json::json!([{"builtin":"email"},{"builtin":"ssn"},{"builtin":"email"}])
+		),
+		local(
+			serde_json::json!(["toolInput"]),
+			"audit",
+			serde_json::json!([{"builtin":"phoneNumber"}])
+		),
+		local(
+			serde_json::json!(["toolInput"]),
+			"reject",
+			serde_json::json!([{"builtin":"caSin"},{"builtin":"creditCard"}])
+		)
+	]))
+	.unwrap();
+	let capability = VerifiedBuiltinSequence::from_tool_guards(&guards).unwrap();
+	assert_eq!(
+		&*capability.actions,
+		&[
+			BuiltinGuardAction::Mask,
+			BuiltinGuardAction::Audit,
+			BuiltinGuardAction::Reject
+		]
+	);
+	assert_eq!(
+		capability
+			.stages
+			.iter()
+			.map(|stage| stage.guard)
+			.collect::<Vec<_>>(),
+		[0, 0, 0, 1, 2, 2]
+	);
+	assert_eq!(capability.stages[0].detector, capability.stages[2].detector);
+	for response in [
+		serde_json::json!([local(
+			serde_json::json!(["toolInput", "messages"]),
+			"audit",
+			serde_json::json!([{"builtin":"email"}])
+		)]),
+		serde_json::json!([
+			guards[0],
+			local(
+				serde_json::json!(["messages"]),
+				"reject",
+				serde_json::json!([{"builtin":"email"}])
+			)
+		]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		guard.validate().unwrap();
+		let scoped = VerifiedBuiltinSequence::from_tool_guards(&guard.response).unwrap();
+		let scopes = scoped.scopes.as_ref().unwrap();
+		assert_eq!(scopes.len(), guard.response.len());
+		for (scope, configured) in scopes.iter().zip(&guard.response) {
+			assert_eq!(
+				scope.messages,
+				configured
+					.scope
+					.contains(&agent_llm::ContentScope::Messages)
+			);
+			assert_eq!(
+				scope.tool_input,
+				configured
+					.scope
+					.contains(&agent_llm::ContentScope::ToolInput)
+			);
+		}
+	}
+	let mut mixed = guards.clone();
+	mixed[1].scope = vec![
+		agent_llm::ContentScope::Messages,
+		agent_llm::ContentScope::ToolInput,
+	];
+	let scoped = VerifiedBuiltinSequence::from_tool_guards(&mixed).unwrap();
+	// Stage/action equality alone must not authorize a different scope policy.
+	assert_eq!(scoped.stages, capability.stages);
+	assert_ne!(scoped, capability);
+	mixed[1].scope.push(agent_llm::ContentScope::Messages);
+	assert_eq!(
+		VerifiedBuiltinSequence::from_tool_guards(&mixed).unwrap(),
+		scoped
+	);
+	mixed
+		.iter_mut()
+		.for_each(|guard| guard.scope = vec![agent_llm::ContentScope::Messages]);
+	assert!(VerifiedBuiltinSequence::from_tool_guards(&mixed).is_none());
+	assert!(VerifiedBuiltinSequence::from_guards(&mixed).is_some());
+	for response in [
+		serde_json::json!([local(
+			serde_json::json!(["toolInput"]),
+			"reject",
+			serde_json::json!([{"pattern":"secret.*END"}])
+		)]),
+		serde_json::json!([local(
+			serde_json::json!(["toolOutput"]),
+			"audit",
+			serde_json::json!([{"builtin":"email"}])
+		)]),
+		serde_json::json!([{"scope":["toolInput"],"bedrockGuardrails":{"guardrailIdentifier":"g","guardrailVersion":"1","region":"us-east-1"}}]),
+	] {
+		let guard: PromptGuard =
+			serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":response}))
+				.unwrap();
+		assert!(VerifiedBuiltinSequence::from_tool_guards(&guard.response).is_none());
+		assert!(guard.validate().is_err());
+	}
+	let valid: PromptGuard =
+		serde_json::from_value(serde_json::json!({"streaming":"Enabled","response":guards})).unwrap();
+	valid.validate().unwrap();
 }

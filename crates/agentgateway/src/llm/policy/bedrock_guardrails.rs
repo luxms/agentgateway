@@ -1,8 +1,8 @@
 use agent_core::strng;
-use bytes::Bytes;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
+use super::remote_guard;
 use crate::cel::GuardDetail;
 use crate::http::auth::{AwsAuth, BackendAuthKind};
 use crate::http::jwt::Claims;
@@ -224,12 +224,13 @@ impl BedrockGuardrails {
 }
 
 /// Send content to the Bedrock Guardrails ApplyGuardrail API
-pub async fn send(
+pub(super) async fn send_with_limit(
 	source: GuardrailSource,
 	content: Vec<String>,
 	claims: Option<Claims>,
 	client: &PolicyClient,
 	guardrails: &BedrockGuardrails,
+	limit: Option<usize>,
 ) -> anyhow::Result<ApplyGuardrailResponse> {
 	let content = content
 		.into_iter()
@@ -269,7 +270,7 @@ pub async fn send(
 		rb = rb.extension(claims);
 	}
 
-	let req = rb.body(Bytes::from(serde_json::to_vec(&request_body)?))?;
+	let req = rb.body(remote_guard::serialize(&request_body, limit)?)?;
 
 	let mock_be = Backend::Dynamic(
 		ResourceName::new(strng::literal!("_bedrock-guardrails"), strng::literal!("")),
@@ -282,7 +283,12 @@ pub async fn send(
 			mock_be,
 			prepare_guardrail_request(client, req),
 		)
-		.await?;
+		.await
+		.map_err(|error| remote_guard::call_error(error, limit))?;
+
+	if let Some(limit) = limit {
+		return remote_guard::decode(remote_guard::read_json(resp, limit).await?);
+	}
 
 	let status = resp.status();
 	let lim = crate::http::response_buffer_limit(&resp);

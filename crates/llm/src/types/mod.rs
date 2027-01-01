@@ -126,8 +126,14 @@ pub enum ContentScope {
 	ToolOutput,
 	/// Tool call arguments.
 	///
-	/// In APIs that send tool arguments as opaque JSON, such as Completions, the arguments are masked as a single string,
-	/// meaning a prompt guard has the potential to rewrite the arguments into invalid JSON.
+	/// Ordinary Completions guards inspect opaque encoded arguments as one string,
+	/// so a mask may produce invalid JSON. Supported streaming Chat tool guards instead inspect decoded JSON string values
+	/// and re-encode changed arguments: local rules in Buffered, or scoped built-in
+	/// sequences in Enabled. Native Responses inspects decoded function arguments
+	/// and plain custom-tool input: local rules in Buffered, scoped built-ins in Enabled.
+	/// Enabled calls with a Mask finding wait for terminal signature association.
+	/// Messages and ToolInput can share ordered guards.
+	/// Object keys and non-string values are not inspected.
 	ToolInput,
 }
 

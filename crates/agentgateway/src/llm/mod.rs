@@ -43,7 +43,7 @@ pub mod catalog;
 pub mod discovery;
 pub mod policy;
 
-use policy::streaming_guardrails::GuardedSseBody;
+use policy::streaming_guardrails::{GuardedSseBody, NativeStreamFormat};
 pub use types::{OutputMessage, OutputMessagePart, ToolCall};
 
 use crate::cel::{Executor, LLMContext, RequestSnapshot};
@@ -2692,6 +2692,21 @@ impl AIProvider {
 			}
 		}
 
+		if guardrail_rejection.is_none()
+			&& original_format == InputFormat::Completions
+			&& let Some(configuration) = policies
+				.and_then(|p| p.prompt_guard.as_ref())
+				.and_then(|g| g.tokenization.as_ref())
+				.filter(|configuration| configuration.any_enabled())
+		{
+			parts
+				.extensions
+				.insert(policy::tokenization::TokenStore::tokenize(
+					req,
+					configuration,
+				)?);
+		}
+
 		let mut llm_info =
 			req.to_llm_request(self.provider(), tokenize && guardrail_rejection.is_none())?;
 		llm_info.original_model = parts
@@ -2951,7 +2966,7 @@ impl AIProvider {
 		// Only enter the streaming path for successful responses; errors
 		// fall through to the buffered path where process_error translates them.
 		if req.streaming && resp.status().is_success() {
-			return self.process_streaming(
+			return Box::pin(self.process_streaming(
 				client,
 				req,
 				rate_limit,
@@ -2959,7 +2974,8 @@ impl AIProvider {
 				logging,
 				model_catalog.cloned(),
 				resp,
-			);
+			))
+			.await;
 		}
 		let model_catalog = model_catalog.map(Arc::as_ref);
 
@@ -3087,6 +3103,8 @@ impl AIProvider {
 					req_snapshot.as_deref(),
 					&llm,
 					Some(&guardrail_log),
+					None,
+					None,
 				)
 				.await
 				.map_err(|e| {
@@ -3116,6 +3134,9 @@ impl AIProvider {
 					.and_then(|value| value.to_str().ok())
 			{
 				llm_resp.served_model = Some(strng::new(model));
+			}
+			if let Some(tokens) = &rate_limit.tokenization {
+				tokens.restore_response(resp.as_mut());
 			}
 			let body = resp.serialize().map_err(AIError::ResponseParsing)?;
 			(llm_resp, Bytes::copy_from_slice(&body))
@@ -3496,7 +3517,7 @@ impl AIProvider {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	pub fn process_streaming(
+	pub async fn process_streaming(
 		&self,
 		client: PolicyClient,
 		req: LLMRequest,
@@ -3511,6 +3532,21 @@ impl AIProvider {
 			guardrails: guardrail_log,
 			content: log_content,
 		} = logging;
+		let buffered = match &response_policies.streaming_prompt_guard {
+			policy::StreamingResponseGuardPlan::Buffered { deadline } => Some((
+				resp
+					.body()
+					.deadline()
+					.map_or(*deadline, |body_deadline| (*deadline).min(body_deadline)),
+				response_policies.prompt_guard.clone(),
+				req.clone(),
+				req_snapshot.clone(),
+				model_catalog.clone(),
+				guardrail_log.clone(),
+			)),
+			_ => None,
+		};
+
 		let model = req.request_model.clone();
 		let input_format = req.input_format;
 		let gemini_json_stream = req.gemini_json_stream;
@@ -3556,6 +3592,7 @@ impl AIProvider {
 		parts
 			.extensions
 			.insert(crate::cel::LLMContext::from_llm_info(llmresp.clone(), None));
+		let buffered_provider_response = buffered.as_ref().map(|_| llmresp.response.clone());
 		log.store(Some(llmresp));
 		let body = dtrace::TracingBody::maybe_wrap("llm raw response", body, buffer);
 		let ce = parts.headers.typed_get::<ContentEncoding>();
@@ -3586,12 +3623,104 @@ impl AIProvider {
 		// SSE output, not raw upstream bytes. Applying them before translation silently
 		// breaks Bedrock (AWS Event Stream is binary, not SSE) and any provider whose
 		// wire format differs from SSE. Detect paths are raw pass-throughs; skip them.
-		let evaluators = if response_policies.streaming_prompt_guard_enabled
+		let inspect_windows = match &response_policies.streaming_prompt_guard {
+			policy::StreamingResponseGuardPlan::Disabled
+			| policy::StreamingResponseGuardPlan::Buffered { .. }
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_) => false,
+			policy::StreamingResponseGuardPlan::Windowed => true,
+			policy::StreamingResponseGuardPlan::VerifiedRealtimeBuiltinSequence(_) => {
+				return Err(AIError::UnsupportedConversion(strng::literal!(
+					"Realtime guards require the WebSocket response path"
+				)));
+			},
+		};
+		let verified_builtin = match &response_policies.streaming_prompt_guard {
+			plan @ (policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
+			| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_)) => {
+				let matches_policy = match plan {
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(capability) => {
+						policy::VerifiedBuiltinSequence::from_tool_guards(&response_policies.prompt_guard)
+							.as_ref()
+							== Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
+						matches!(response_policies.prompt_guard.as_slice(), [guard] if guard.verified_builtin().as_ref() == Some(capability))
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
+						policy::VerifiedBuiltinRejectGuards::from_guards(&response_policies.prompt_guard)
+							.as_ref()
+							== Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
+						policy::VerifiedBuiltinMaskGuards::from_guards(&response_policies.prompt_guard).as_ref()
+							== Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability) => {
+						let selected = if capability.scopes.is_some() {
+							policy::VerifiedBuiltinSequence::from_tool_guards(&response_policies.prompt_guard)
+						} else {
+							policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard)
+						};
+						selected.as_ref() == Some(capability)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(
+						capability,
+					) => {
+						policy::VerifiedBuiltinSequence::from_guards(&response_policies.prompt_guard).as_ref()
+							== Some(capability)
+					},
+					_ => unreachable!(),
+				};
+				let format_matches = match plan {
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_) => {
+						input_format == InputFormat::Responses
+					},
+					policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_) => {
+						input_format == InputFormat::Messages
+					},
+					policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_) => {
+						input_format == InputFormat::GenerateContent
+					},
+					_ => input_format == InputFormat::Completions,
+				};
+				if !format_matches || !streaming || !matches_policy {
+					return Err(AIError::UnsupportedConversion(strng::literal!(
+						"invalid admitted incremental built-in guard policy"
+					)));
+				}
+				Some((
+					plan.clone(),
+					response_policies.prompt_guard.clone(),
+					guardrail_log.clone(),
+					req_snapshot.clone(),
+					resp.extensions().get::<LLMContext>().cloned().map(Arc::new),
+				))
+			},
+			_ => None,
+		};
+
+		let evaluators = if inspect_windows
 			&& !response_policies.prompt_guard.is_empty()
 			&& !matches!(input_format, InputFormat::Detect(_))
 		{
 			use policy::PromptGuard;
 			let temp_guard = PromptGuard {
+				tokenization: None,
 				streaming: policy::PromptGuardStreamingMode::Enabled,
 				request: vec![],
 				response: response_policies.prompt_guard.clone(),
@@ -3607,6 +3736,7 @@ impl AIProvider {
 			vec![]
 		};
 
+		let mut tokenization = response_policies.tokenization.clone();
 		let logger = AmendOnDrop::new(log, response_policies, req_snapshot, model_catalog).into_llm();
 		let stream_format = match self {
 			AIProvider::Bedrock(_) => "awsEventStream",
@@ -3653,12 +3783,226 @@ impl AIProvider {
 			}
 		};
 
-		let mut resp = if evaluators.is_empty() {
+		let mut resp = if let Some((plan, guards, guard_log, original, context)) = verified_builtin {
+			translated.map(|mut body| {
+				let error_reporter = matches!(
+					&plan,
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(_)
+						| policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(_)
+						| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(_)
+						| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(_)
+				)
+				.then(|| body.semantic_error_reporter());
+				body.transform_stream(|body| match plan {
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltin(capability) => {
+						GuardedSseBody::verified_builtin(
+							body,
+							guards
+								.into_iter()
+								.next()
+								.expect("validated singleton guard"),
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinRejects(capability) => {
+						GuardedSseBody::verified_builtin_rejects(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinMasks(capability) => {
+						GuardedSseBody::verified_builtin_masks(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatBuiltinSequence(capability) => {
+						GuardedSseBody::verified_builtin_sequence(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedChatToolSequence(capability) => {
+						GuardedSseBody::verified_native_sequence(
+							body,
+							guards,
+							capability,
+							client.clone(),
+							guard_log,
+							original,
+							context,
+							buffer,
+							None,
+							error_reporter.expect("Chat tool error reporter installed"),
+							NativeStreamFormat::ChatTools,
+						)
+					},
+					policy::StreamingResponseGuardPlan::VerifiedResponsesBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedMessagesBuiltinSequence(capability)
+					| policy::StreamingResponseGuardPlan::VerifiedGenerateContentBuiltinSequence(
+						capability,
+					) => GuardedSseBody::verified_native_sequence(
+						body,
+						guards,
+						capability,
+						client.clone(),
+						guard_log,
+						original,
+						context,
+						buffer,
+						None,
+						error_reporter.expect("native response error reporter installed"),
+						match input_format {
+							InputFormat::Messages => NativeStreamFormat::Messages,
+							InputFormat::GenerateContent => NativeStreamFormat::GenerateContent,
+							_ => NativeStreamFormat::Responses,
+						},
+					),
+					_ => unreachable!(),
+				})
+			})
+		} else if evaluators.is_empty() {
 			translated
 		} else {
 			// `logger` is owned by the translated body; pass None to avoid double-logging.
-			translated.map(|b| b.transform_stream(|b| GuardedSseBody::new(b, evaluators, buffer, None)))
+			translated.map(|b| {
+				b.transform_stream(|b| {
+					if input_format == InputFormat::Completions {
+						GuardedSseBody::chat_completions(b, evaluators, buffer, None)
+					} else {
+						GuardedSseBody::new(b, evaluators, buffer, None)
+					}
+				})
+			})
 		};
+		if let Some((deadline, guards, request, snapshot, catalog, guard_log)) = buffered {
+			let deadline = resp
+				.body()
+				.deadline()
+				.map_or(deadline, |body_deadline| deadline.min(body_deadline));
+			let check_deadline = || {
+				if tokio::time::Instant::now() >= deadline {
+					Err(AIError::ResponseDecoding(http::Error::new(
+						policy::BufferedGuardDeadlineExceeded,
+					)))
+				} else {
+					Ok(())
+				}
+			};
+			check_deadline()?;
+			let verdict = tokio::time::timeout_at(deadline, async {
+				let inspect_tools = guards
+					.iter()
+					.any(|guard| guard.scope.contains(&agent_llm::ContentScope::ToolInput));
+				let mut collected =
+					policy::buffered_stream::collect(resp.body_mut(), buffer, input_format, inspect_tools)
+						.await
+						.map_err(AIError::ResponseDecoding)?;
+				check_deadline()?;
+				let mut guarded = collected.guard_response();
+				let mut completed = guarded.to_llm_response(LogContentFields::default());
+				if let Some(provider_response) = buffered_provider_response {
+					completed.service_tier = completed.service_tier.or(provider_response.service_tier);
+					completed.served_model = completed.served_model.or(provider_response.served_model);
+				}
+				let context =
+					LLMContext::from_llm_info(LLMInfo::new(request, completed), catalog.as_deref());
+
+				let rejection = Policy::apply_response_prompt_guard(
+					&client,
+					guarded.as_mut(),
+					&prompt_guard_headers,
+					&guards,
+					snapshot.as_deref(),
+					&context,
+					Some(&guard_log),
+					Some(buffer),
+					Some(policy::buffered_stream::validate_guard_mutation),
+				)
+				.await
+				.map_err(|error| {
+					warn!(reason = %error, "buffered response guard inspection failed");
+					AIError::InvalidResponse(strng::literal!("buffered response guard inspection failed"))
+				})?;
+				check_deadline()?;
+				if let Some(rejection) = rejection {
+					return Ok::<_, AIError>(Err(rejection));
+				}
+				drop(guarded);
+				let mut replay = collected.replay().map_err(AIError::ResponseDecoding)?;
+				if let Some(tokens) = &tokenization {
+					// Restore the guarded wire, including tool fields outside a messages-only
+					// adapter. Keep restoration within the Buffered deadline/output budget;
+					// trailers remain attached to replay rather than entering the text restorer.
+					replay.bytes = agent_http::Body::from(replay.bytes)
+						.transform_stream(|body| tokens.clone().restore_stream(body, buffer))
+						.into_bytes(buffer)
+						.await
+						.map_err(AIError::ResponseDecoding)?;
+				}
+				// Synchronous parsing, matching, and serialization cannot be preempted by
+				// timeout_at. Refuse to release their result if they exhausted the deadline.
+				check_deadline()?;
+				Ok(Ok((replay, context)))
+			})
+			.await
+			.map_err(|_| {
+				AIError::ResponseDecoding(http::Error::new(policy::BufferedGuardDeadlineExceeded))
+			})??;
+			match verdict {
+				Err(rejection) => {
+					let (parts, body) = rejection.into_parts();
+					resp.body_mut().replace_content(body.into_boxed().into());
+					return Ok(Response::from_parts(parts, resp.into_body()));
+				},
+				Ok((replay, context)) => {
+					// The guarded replay was already restored within the Buffered operation.
+					tokenization = None;
+					resp.extensions_mut().insert(context);
+					let frames = std::iter::once(Ok::<_, http::Error>(http_body::Frame::data(replay.bytes)))
+						.chain(
+							replay
+								.trailers
+								.map(|trailers| Ok(http_body::Frame::trailers(trailers))),
+						);
+					let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+					resp
+						.body_mut()
+						.replace_content(agent_http::RawBody::new(body).into());
+				},
+			}
+		}
+
+		if let Some(tokens) = tokenization {
+			resp = resp.map(|b| b.transform_stream(|b| tokens.restore_stream(b, buffer)));
+		}
 		if gemini_json_stream {
 			resp.headers_mut().insert(
 				header::CONTENT_TYPE,

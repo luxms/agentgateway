@@ -4,6 +4,7 @@ pub use agent_llm::webhook::{Message, ResponseChoice};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use super::remote_guard;
 use crate::cel::RequestSnapshot;
 use crate::http::{HeaderOrPseudoValue, RequestOrResponse};
 use crate::llm::policy::{Webhook, prepare_guardrail_request};
@@ -175,7 +176,7 @@ fn build_request_for_request(
 	let body = GuardrailsPromptRequest {
 		body: PromptMessages { messages },
 	};
-	build_request(&body, REQUEST_PATH, webhook, context, http_headers)
+	build_request(&body, REQUEST_PATH, webhook, context, http_headers, None)
 }
 
 fn build_request_for_response(
@@ -187,7 +188,7 @@ fn build_request_for_response(
 	let body = GuardrailsResponseRequest {
 		body: ResponseChoices { choices },
 	};
-	build_request(&body, RESPONSE_PATH, webhook, context, http_headers)
+	build_request(&body, RESPONSE_PATH, webhook, context, http_headers, None)
 }
 
 fn build_request<T: serde::Serialize>(
@@ -196,8 +197,9 @@ fn build_request<T: serde::Serialize>(
 	webhook: &Webhook,
 	context: EvaluationContext<'_>,
 	http_headers: &HeaderMap,
+	limit: Option<usize>,
 ) -> anyhow::Result<::http::Request<Bytes>> {
-	let body_bytes = serde_json::to_vec(body)?;
+	let body_bytes = remote_guard::serialize(body, limit)?;
 	let mut rb = ::http::Request::builder()
 		.uri(format!("/{path}"))
 		.method(http::Method::POST);
@@ -213,7 +215,7 @@ fn build_request<T: serde::Serialize>(
 		.header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
 		.body(crate::http::Body::empty())?;
 	apply_header_expressions(&mut req, webhook, context);
-	Ok(req.map(|_| Bytes::from(body_bytes)))
+	Ok(req.map(|_| body_bytes))
 }
 
 /// Apply the configured CEL header expressions to the outgoing webhook request.
@@ -296,6 +298,102 @@ pub(super) async fn send_response(
 	}
 	let parsed = json::from_response_body(res).await?;
 	Ok(parsed)
+}
+
+pub(super) async fn send_request_with_limit(
+	client: &PolicyClient,
+	webhook: &Webhook,
+	context: EvaluationContext<'_>,
+	http_headers: &HeaderMap,
+	messages: Vec<Message>,
+	limit: Option<usize>,
+) -> anyhow::Result<GuardrailsPromptResponse> {
+	let Some(limit) = limit else {
+		return send_request(client, webhook, context, http_headers, messages).await;
+	};
+	let body = GuardrailsPromptRequest {
+		body: PromptMessages { messages },
+	};
+	let request = build_request(
+		&body,
+		REQUEST_PATH,
+		webhook,
+		context,
+		http_headers,
+		Some(limit),
+	)?;
+	let client = client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail);
+	let response = webhook
+		.target
+		.call(&client, prepare_guardrail_request(&client, request))
+		.await
+		.map_err(|error| remote_guard::call_error(error, Some(limit)))?;
+	let value = remote_guard::read_json(response, limit).await?;
+	validate_bounded_action(&value, "messages")?;
+	remote_guard::decode(value)
+}
+
+pub(super) async fn send_response_with_limit(
+	client: &PolicyClient,
+	webhook: &Webhook,
+	context: EvaluationContext<'_>,
+	http_headers: &HeaderMap,
+	choices: Vec<ResponseChoice>,
+	limit: Option<usize>,
+) -> anyhow::Result<GuardrailsResponseResponse> {
+	let Some(limit) = limit else {
+		return send_response(client, webhook, context, http_headers, choices).await;
+	};
+	let body = GuardrailsResponseRequest {
+		body: ResponseChoices { choices },
+	};
+	let request = build_request(
+		&body,
+		RESPONSE_PATH,
+		webhook,
+		context,
+		http_headers,
+		Some(limit),
+	)?;
+	let request = prepare_guardrail_request(client, request);
+	let client = client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Guardrail);
+	let response = webhook
+		.target
+		.call(&client, request)
+		.await
+		.map_err(|error| remote_guard::call_error(error, Some(limit)))?;
+	let value = remote_guard::read_json(response, limit).await?;
+	validate_bounded_action(&value, "choices")?;
+	remote_guard::decode(value)
+}
+
+fn validate_bounded_action(value: &serde_json::Value, field: &str) -> anyhow::Result<()> {
+	let action = value
+		.get("action")
+		.and_then(serde_json::Value::as_object)
+		.ok_or_else(|| anyhow::anyhow!("invalid buffered webhook action"))?;
+	// Untagged legacy actions must not resolve an ambiguous mask/reject reply by enum order.
+	let mask = action.contains_key("body") && !action.contains_key("status_code");
+	let reject = action.contains_key("status_code");
+	anyhow::ensure!(
+		!mask
+			|| action
+				.get("body")
+				.and_then(|body| body.get(field))
+				.is_some_and(serde_json::Value::is_array),
+		"invalid buffered webhook mask shape"
+	);
+	anyhow::ensure!(
+		!reject || action.get("body").is_some_and(serde_json::Value::is_string),
+		"invalid buffered webhook rejection shape"
+	);
+	anyhow::ensure!(
+		action.keys().all(|key| key == "reason"
+			|| ((mask || reject) && key == "body")
+			|| (reject && key == "status_code")),
+		"invalid buffered webhook action shape"
+	);
+	Ok(())
 }
 
 #[cfg(test)]

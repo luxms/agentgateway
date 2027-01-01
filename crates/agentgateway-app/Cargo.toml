@@ -16,7 +16,7 @@ test = false
 [features]
 # Jemalloc has been found to have the highest throughput and best ability to return memory to the system
 # This comes at the small cost of a few mb memory overhead relative to others (most notable in an empty setup).
-default = ["jemalloc", "mimalloc", "crypto-aws-lc"]
+default = ["jemalloc", "mimalloc", "crypto-aws-lc", "recognizers-all"]
 jemalloc = ["dep:tikv-jemallocator", "agentgateway/jemalloc"]
 mimalloc = ["agentgateway/mimalloc"]
 # Crypto provider passthroughs. A provider must be selected; `crypto-aws-lc` is the default.
@@ -29,6 +29,14 @@ crypto-symcrypt = ["agentgateway/crypto-symcrypt"]
 schema = ["agentgateway/schema"]
 # Require the UI assets in ui/dist. Without this, they are embedded only if present.
 ui = []
+
+# Recognizers are linked into the final executable; no dynamic libraries.
+recognizers-all = ["agentgateway/recognizers-all", "recognizer-email", "recognizer-phone", "recognizer-credit-card", "recognizer-ssn", "recognizer-ca-sin"]
+recognizer-email = ["agentgateway/recognizer-email"]
+recognizer-phone = ["agentgateway/recognizer-phone"]
+recognizer-credit-card = ["agentgateway/recognizer-credit-card"]
+recognizer-ssn = ["agentgateway/recognizer-ssn"]
+recognizer-ca-sin = ["agentgateway/recognizer-ca-sin"]
 
 [dependencies]
 pprof-alloc.workspace = true

@@ -1,4 +1,5 @@
 import { requestJson } from '@/api/base';
+import type { RecognizerMetadata } from '@/recognizers';
 
 export interface RuntimeUser {
 	/** Identity resolved by config.standardAttributes.user, including its default mapping. */
@@ -21,6 +22,8 @@ export interface ClientOAuthDefaults {
 export interface RuntimeInfo {
 	user?: RuntimeUser | null;
 	modelHints?: ModelHints;
+	/** Actual compile-enabled inventory, supplied by the executing gateway binary. */
+	recognizers: RecognizerMetadata[];
 	build: {
 		version: string;
 		gitRevision: string;
