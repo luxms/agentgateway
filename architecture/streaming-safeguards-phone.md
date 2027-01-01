@@ -5,7 +5,7 @@
 
 ## Actual source semantics
 
-`policy/pii/phone_recognizer.rs::recognize` uses:
+`policy/recognizers/phone/mod.rs::recognize` uses:
 
 ```text
 (?i)(^|[^0-9])([+()]?[0-9][0-9\t\p{Zs}().\-+]{6,255})
@@ -32,7 +32,7 @@ The implementation uses the conservative 1026-byte bound and retains the actual 
 
 ## Preserve one raw cursor and share the candidate evaluator
 
-Unlike email, phone has a finite raw candidate bound and one pattern. `streaming_phone.rs::PhoneCommitState` stores one original-byte raw cursor and one pending whole-candidate evaluation. It uses the existing regex rather than duplicating its consumed-prefix grammar.
+Unlike email, phone has a finite raw candidate bound and one pattern. `recognizers/phone/stream.rs::PhoneCommitState` stores one original-byte raw cursor and one pending whole-candidate evaluation. It uses the existing regex rather than duplicating its consumed-prefix grammar.
 
 Shared recognition and source coordinates:
 

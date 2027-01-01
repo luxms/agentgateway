@@ -5,7 +5,7 @@
 
 ## Source contract
 
-`policy/pii/email_recognizer.rs` installs one pattern:
+`policy/recognizers/email/mod.rs` installs one pattern:
 
 ```text
 [a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+
@@ -96,7 +96,7 @@ Process bounded scalar/byte quanta and yield through the existing scheduler. Avo
 
 ## Smallest integration surface
 
-1. Add `policy/streaming_email.rs` with the concrete state machine and source-progress result. Test it against the unchanged complete recognizer before admission.
+1. Add `policy/recognizers/email/stream.rs` with the concrete state machine and source-progress result. Test it against the unchanged complete recognizer before admission.
 2. Add a closed channel-state wrapper for finite detectors versus email, exposing the existing observed/commit/append/finish interface. Keep email out of `reviewed_max_bytes`; do not invent an infinite/sentinel width or silently select a default engine.
 3. Extend channel source components with explicit open/closed lifecycle for email. Preserve card/SSN/SIN behavior and reuse the same projector/replay helper. An open component may need to survive release through its current end.
 4. The capability selector admits exactly one `email` built-in with Reject/Mask and messages scope. Reuse the existing one capability-bearing runtime plan and body constructor. Initial field/protocol contract stays unchanged: Chat four simple fields for Reject, content/refusal only for Mask, nonempty reasoning rejected for Mask.
