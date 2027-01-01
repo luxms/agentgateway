@@ -1,13 +1,14 @@
 import type { LlmGuardrail } from '@/types';
 
-export function setEmailTokenization(
+export function setRecognizerTokenization(
 	guardrails: LlmGuardrail | null | undefined,
-	email: boolean | undefined
+	id: string,
+	value: boolean | undefined
 ): LlmGuardrail | undefined {
 	const next = { ...guardrails };
 	const tokenization = { ...next.tokenization };
-	if (email === undefined) delete tokenization.email;
-	else tokenization.email = email;
+	if (value === undefined) delete tokenization[id];
+	else tokenization[id] = value;
 	if (Object.keys(tokenization).length) next.tokenization = tokenization;
 	else delete next.tokenization;
 	return Object.keys(next).length ? next : undefined;

@@ -86,8 +86,6 @@ import {
 } from '@/modelResolution';
 import { outgoingModel } from '@/outgoingModel';
 import { DumpModelsView } from '@/pages/models/DumpModelsView';
-import { EmailTokenizationEditor } from '@/pages/models/EmailTokenizationEditor';
-import { setEmailTokenization } from '@/pages/models/emailTokenization';
 import { useModelActivity } from '@/pages/models/ModelActivity';
 import { ModelInventory } from '@/pages/models/ModelInventory';
 import { ModelMatchesEditor, normalizeMatches } from '@/pages/models/ModelMatchesEditor';
@@ -119,6 +117,8 @@ import {
 	ProviderConfigEditor
 } from '@/pages/models/ProviderConfigEditor';
 import { ProviderEditor } from '@/pages/models/ProviderEditor';
+import { RecognizerTokenizationEditor } from '@/pages/models/RecognizerTokenizationEditor';
+import { setRecognizerTokenization } from '@/pages/models/recognizerTokenization';
 import {
 	defaultVirtualTargetModel,
 	failoverTargetGroups,
@@ -1326,15 +1326,18 @@ function ModelEditor(props: {
 			{providerSelected && reached > 2 ? (
 				<AdvancedStep>
 					<div className="model-advanced-sections">
-						<EmailTokenizationEditor
-							value={model.guardrails?.tokenization?.email}
+						<RecognizerTokenizationEditor
+							value={model.guardrails?.tokenization}
 							scope="model"
 							providerName={reference ?? undefined}
 							provider={sharedProvider}
 							disabled={props.saving || fixedAndTransformed}
-							onChange={email =>
+							onChange={(id, value) =>
 								update({
-									model: { ...model, guardrails: setEmailTokenization(model.guardrails, email) }
+									model: {
+										...model,
+										guardrails: setRecognizerTokenization(model.guardrails, id, value)
+									}
 								})
 							}
 						/>

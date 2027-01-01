@@ -2515,17 +2515,13 @@ test('email tokenization saves and reloads without changing existing guards', as
 	await expect(
 		page.getByRole('heading', { name: 'Data tokenization (Beta)', exact: true })
 	).toBeVisible();
-	await expect(
-		page.getByText('Global default for email addresses: Disabled', { exact: true })
-	).toBeVisible();
+	await expect(page.getByText('Email: Disabled', { exact: true })).toBeVisible();
 	await expect(
 		page.getByText('Provider and model settings can override this default.', { exact: true })
 	).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
-	await expect(
-		page.getByText(/Other APIs continue normally without email tokenization/)
-	).toBeVisible();
-	await page.getByRole('checkbox', { name: 'Email addresses' }).check();
+	await expect(page.getByText(/Other APIs continue normally without tokenization/)).toBeVisible();
+	await page.getByRole('checkbox', { name: 'Email' }).check();
 	await page.getByRole('button', { name: 'Save tokenization', exact: true }).click();
 	await expect(page.getByRole('dialog')).toHaveCount(0);
 	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
@@ -2533,12 +2529,10 @@ test('email tokenization saves and reloads without changing existing guards', as
 		llm: { policies: { guardrails: { ...original, tokenization: { email: true } } } }
 	});
 	await page.reload();
-	await expect(
-		page.getByText('Global default for email addresses: Enabled', { exact: true })
-	).toBeVisible();
+	await expect(page.getByText('Email: Enabled', { exact: true })).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
-	await expect(page.getByRole('checkbox', { name: 'Email addresses' })).toBeChecked();
-	await page.getByRole('checkbox', { name: 'Email addresses' }).uncheck();
+	await expect(page.getByRole('checkbox', { name: 'Email' })).toBeChecked();
+	await page.getByRole('checkbox', { name: 'Email' }).uncheck();
 	await page.getByRole('button', { name: 'Save tokenization', exact: true }).click();
 	await expect(page.getByRole('dialog')).toHaveCount(0);
 	await expect.poll(() => gateway.postedConfigs.length).toBe(2);
@@ -2549,14 +2543,12 @@ test('email tokenization saves and reloads without changing existing guards', as
 		expect(llm.models).toEqual(models);
 	}
 	await page.reload();
-	await expect(
-		page.getByText('Global default for email addresses: Disabled', { exact: true })
-	).toBeVisible();
+	await expect(page.getByText('Email: Disabled', { exact: true })).toBeVisible();
 	await expect(
 		page.getByText('Provider and model settings can override this default.', { exact: true })
 	).toBeVisible();
 	await page.getByRole('button', { name: 'Edit tokenization', exact: true }).click();
-	await expect(page.getByRole('checkbox', { name: 'Email addresses' })).not.toBeChecked();
+	await expect(page.getByRole('checkbox', { name: 'Email' })).not.toBeChecked();
 });
 
 test('email tokenization respects file-owned guardrails in hybrid storage', async ({ page }) => {
@@ -2567,9 +2559,7 @@ test('email tokenization respects file-owned guardrails in hybrid storage', asyn
 	const gateway = await mockGateway(page, config);
 	gateway.useHybridStore();
 	await page.goto('/llm/guardrails');
-	await expect(
-		page.getByText('Global default for email addresses: Enabled', { exact: true })
-	).toBeVisible();
+	await expect(page.getByText('Email: Enabled', { exact: true })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Edit tokenization', exact: true })).toBeDisabled();
 	expect(gateway.postedConfigs).toHaveLength(0);
 });
@@ -2765,7 +2755,7 @@ test('streaming guardrail settings preserve database policy and revisions', asyn
 		await page.getByRole('combobox', { name: 'Global streaming response inspection' }).click();
 		await page.getByRole('option', { name: mode, exact: true }).click();
 		if (mode === 'Enabled') {
-			await expect(page.getByText(/contains only messages guards using built-in/)).toBeVisible();
+			await expect(page.getByText(/contains only messages guards using compiled-in/)).toBeVisible();
 			await expect(page.getByText(/Other Enabled policies use text windows/)).toBeVisible();
 		}
 		await page.getByRole('button', { name: 'Save streaming inspection' }).click();

@@ -57,10 +57,18 @@ import { InlineRows } from '@/policies/InlineRows';
 import { FailureModeField } from '@/policies/PolicyFormControls';
 import { PolicySteps } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
+import type { RecognizerMetadata } from '@/recognizers';
+import {
+	recognizerOptions,
+	tokenizationConfigError,
+	tokenizationOptions,
+	tokenizingRecognizers,
+	unavailableRecognizerError
+} from '@/recognizers';
 import { type SchemaHelp, useSchemaHelp } from '@/schemaHelp';
 import type { GatewayConfig, LlmGuardrail } from '@/types';
 
-type BuiltinRule = 'ssn' | 'creditCard' | 'phoneNumber' | 'email' | 'caSin';
+type BuiltinRule = string;
 type GuardPhase = 'request' | 'response';
 type GuardObject = NonNullable<LlmGuardrail['request']>[number];
 type GuardKind =
@@ -143,13 +151,6 @@ type RegexRulesShape = {
 	action?: RegexAction;
 	rules?: Array<{ builtin?: BuiltinRule; pattern?: string }>;
 };
-const builtinOptions: Array<{ value: BuiltinRule; label: string }> = [
-	{ value: 'email', label: 'Email' },
-	{ value: 'phoneNumber', label: 'Phone' },
-	{ value: 'creditCard', label: 'Credit card' },
-	{ value: 'ssn', label: 'SSN' },
-	{ value: 'caSin', label: 'CA SIN' }
-];
 
 const requestGuardKinds: Array<{ value: GuardKind; label: string; icon: ReactNode }> = [
 	{
@@ -193,6 +194,8 @@ const responseGuardKinds = requestGuardKinds.filter(kind => kind.value !== 'open
 
 export function GuardrailsPage() {
 	const runtime = useRuntimeInfo();
+	const catalogue = runtime.data?.recognizers;
+	const tokenizers = tokenizingRecognizers(catalogue ?? []);
 	const hybrid = runtime.data?.ui.configStoreMode === 'hybrid';
 	const query = useConfigResourcesByKind('llm.policy');
 	const current = query.data?.resources.find(item => item.id === 'guardrails');
@@ -205,6 +208,7 @@ export function GuardrailsPage() {
 	const resource = action && snapshot.action === action ? snapshot.resource : current;
 	const stale = !deepEqual(resource, current);
 	const policy = (resource?.value ?? {}) as LlmGuardrail;
+	const tokenizationError = tokenizationConfigError(policy.tokenization ?? {}, catalogue);
 	const fileOwned = hybrid && resource?.source === 'file';
 	const loading = runtime.isLoading || query.isLoading;
 	const error = runtime.error ?? query.error;
@@ -327,7 +331,7 @@ export function GuardrailsPage() {
 													{guardKindIcon(guard.kind)}
 													<span>
 														<strong>{label}</strong>
-														<small>{guardSummary(guard)}</small>
+														<small>{guardSummary(guard, catalogue ?? [])}</small>
 													</span>
 													{guard.kind !== 'unsupported' && (
 														<span className="guard-action">{capitalize(guard.action)}</span>
@@ -370,14 +374,28 @@ export function GuardrailsPage() {
 								</Button>
 							</header>
 							<p>
-								Global default for email addresses:{' '}
-								{policy.tokenization?.email ? 'Enabled' : 'Disabled'}
+								{!catalogue
+									? 'Recognizer catalogue unavailable.'
+									: tokenizers.length === 0
+										? 'No recognizers in this build support tokenization.'
+										: tokenizers
+												.map(
+													item =>
+														`${item.name}: ${policy.tokenization?.[item.id] ? 'Enabled' : 'Disabled'}`
+												)
+												.join(' · ')}
 							</p>
 							<p className="muted-copy">Provider and model settings can override this default.</p>
+							{tokenizationError && (
+								<StatusBanner state="warn" title="Tokenization unavailable">
+									{tokenizationError}
+								</StatusBanner>
+							)}
 						</section>
 					</Panel>
 					{drawer === 'tokenization' && !fileOwned && (
 						<TokenizationDrawer
+							catalogue={catalogue}
 							policy={policy}
 							config={config.data}
 							databaseBacked={hybrid}
@@ -390,6 +408,7 @@ export function GuardrailsPage() {
 					)}
 					{drawer === 'streaming' && !fileOwned && (
 						<StreamingGuardDrawer
+							catalogue={catalogue}
 							policy={policy}
 							config={config.data}
 							databaseBacked={hybrid}
@@ -402,6 +421,7 @@ export function GuardrailsPage() {
 					)}
 					{editing && !fileOwned && (
 						<GuardDrawer
+							catalogue={catalogue}
 							key={drawer}
 							phase={phase}
 							index={index}
@@ -441,6 +461,7 @@ export function GuardrailsPage() {
 }
 
 function TokenizationDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
 	policy: LlmGuardrail;
 	config?: GatewayConfig | null;
 	databaseBacked: boolean;
@@ -450,12 +471,22 @@ function TokenizationDrawer(props: {
 	onSave: (next: LlmGuardrail) => void;
 	onClose: () => void;
 }) {
-	const [email, setEmail] = useState(props.policy.tokenization?.email ?? false);
-	const dirty = email !== (props.policy.tokenization?.email ?? false);
+	const [values, setValues] = useState<Record<string, boolean>>({ ...props.policy.tokenization });
+	const options = tokenizationOptions(props.catalogue ?? [], values);
+	const validationError = tokenizationConfigError(values, props.catalogue);
+	const dirty = !deepEqual(values, props.policy.tokenization ?? {});
 	const next = cleanEmpty({
 		...props.policy,
-		tokenization: email ? { email: true } : undefined
+		tokenization: Object.keys(values).length ? values : undefined
 	}) as LlmGuardrail;
+	function setValue(id: string, enabled: boolean) {
+		setValues(previous => {
+			const next = { ...previous };
+			if (enabled) next[id] = true;
+			else delete next[id];
+			return next;
+		});
+	}
 	const blocker = useBlocker({
 		shouldBlockFn: ({ current, next }) =>
 			dirty && !props.saving && current.pathname !== next.pathname,
@@ -480,7 +511,7 @@ function TokenizationDrawer(props: {
 				onClose={props.onClose}
 				dirty={dirty}
 				saving={props.saving}
-				error={props.error}
+				error={props.error ?? validationError ?? undefined}
 				footer={requestClose => (
 					<ConfigDiffSaveActions
 						config={props.config}
@@ -490,33 +521,70 @@ function TokenizationDrawer(props: {
 						diffTitle="Guardrails config diff"
 						saveLabel="Save tokenization"
 						saving={props.saving}
-						saveDisabled={!dirty || props.stale}
+						saveDisabled={!dirty || props.stale || Boolean(validationError)}
 						diffDisabled={!dirty}
 						onCancel={requestClose}
-						onSave={() => props.onSave(next)}
+						onSave={() => {
+							if (!validationError) props.onSave(next);
+						}}
 						applyDiff={config => setLlmGuardrails(config, next)}
 					/>
 				)}
 			>
-				<Checkbox checked={email} onChange={event => setEmail(event.target.checked)}>
-					Email addresses
-				</Checkbox>
+				{options.map(item => (
+					<div key={item.value}>
+						{item.available ? (
+							<Checkbox
+								checked={values[item.value] ?? false}
+								onChange={event => setValue(item.value, event.target.checked)}
+							>
+								{item.label}
+							</Checkbox>
+						) : (
+							<Button danger onClick={() => setValue(item.value, false)}>
+								Remove {item.compiled ? 'disabled' : 'unavailable'} tokenization {item.value}
+							</Button>
+						)}
+						{item.description && <p className="muted-copy">{item.description}</p>}
+					</div>
+				))}
+				{options.length === 0 && (
+					<p className="muted-copy">
+						This gateway build has no recognizers with tokenization support.
+					</p>
+				)}
 				<p className="muted-copy">
-					Detects standard ASCII email addresses in message text and tool arguments. Repeated
-					addresses reuse the same token within a request. Tokens are private to each request.
+					Repeated recognized values reuse the same token within a request and recognizer. Tokens
+					are private to each request.
 				</p>
 				<p className="muted-copy">
 					This early feature applies only to Chat Completions, including streaming replies. Other
-					APIs continue normally without email tokenization and can send email addresses to the
-					provider unchanged. Images, attachments, metadata and tool definitions are not inspected.
-					Request guards run before tokenization. Response guards run before restoration.
+					APIs continue normally without tokenization and can send sensitive values to the provider
+					unchanged. Images, attachments, metadata and tool definitions are not inspected. Request
+					guards run before tokenization. Response guards run before restoration.
 				</p>
 			</Drawer>
 		</>
 	);
 }
 
-function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | null) {
+function streamingPolicyError(
+	policy: LlmGuardrail,
+	config: GatewayConfig | null | undefined,
+	catalogue: RecognizerMetadata[] | undefined
+) {
+	const configured = [...(policy.request ?? []), ...(policy.response ?? [])].flatMap(guard => {
+		const rules = valueRecord(valueRecord(guard).regex).rules;
+		return Array.isArray(rules)
+			? rules.flatMap(rule =>
+					typeof valueRecord(rule).builtin === 'string' ? [String(valueRecord(rule).builtin)] : []
+				)
+			: [];
+	});
+	if (configured.length > 0) {
+		const unavailable = unavailableRecognizerError(configured, catalogue);
+		if (unavailable) return unavailable;
+	}
 	if (policy.streaming === 'Buffered') {
 		const index = (policy.response ?? []).findIndex(guard => {
 			const scope = valueRecord(guard).scope;
@@ -544,7 +612,7 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	if (!config) return null;
 	const models = config.llm?.models ?? [];
 	if (models.length > 0 && models.every(model => model.guardrails?.streaming === 'Buffered')) {
-		return streamingPolicyError({ ...policy, streaming: 'Buffered' }, config);
+		return streamingPolicyError({ ...policy, streaming: 'Buffered' }, config, catalogue);
 	}
 
 	const responses = policy.response ?? [];
@@ -557,8 +625,8 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 				Array.isArray(rules) &&
 				rules.length > 0 &&
 				rules.every(rule =>
-					['ssn', 'caSin', 'creditCard', 'email', 'phoneNumber'].includes(
-						String(valueRecord(rule).builtin)
+					catalogue?.some(
+						item => item.id === valueRecord(rule).builtin && item.streaming.profile !== 'none'
 					)
 				) &&
 				(scope === undefined ||
@@ -581,10 +649,11 @@ function streamingPolicyError(policy: LlmGuardrail, config?: GatewayConfig | nul
 	);
 	return index < 0
 		? null
-		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered SSN, Canadian SIN, credit-card, email or phone rules across messages guards, including mixed Mask, Reject and Audit. Policies containing Mask support Chat content/refusal, supported Responses fields, Messages text/thinking and GenerateContent visible/thought text. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
+		: `Response guard ${index + 1} uses Mask with an unsupported streaming policy. Enabled supports ordered compiled-in recognizer rules across messages guards, including mixed Mask, Reject and Audit. Policies containing Mask support Chat content/refusal, supported Responses fields, Messages text/thinking and GenerateContent visible/thought text. Use Buffered for other local masks, or change the action to Reject or Audit. Disabling streaming inspection leaves streamed replies unchecked by this global setting.`;
 }
 
 function StreamingGuardDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
 	policy: LlmGuardrail;
 	config?: GatewayConfig | null;
 	databaseBacked: boolean;
@@ -597,7 +666,7 @@ function StreamingGuardDrawer(props: {
 	const [mode, setMode] = useState(props.policy.streaming ?? 'Disabled');
 	const next: LlmGuardrail = { ...props.policy, streaming: mode };
 	const dirty = mode !== (props.policy.streaming ?? 'Disabled');
-	const error = streamingPolicyError(next, props.config);
+	const error = streamingPolicyError(next, props.config, props.catalogue);
 	const blocker = useBlocker({
 		shouldBlockFn: ({ current, next }) =>
 			dirty && !props.saving && current.pathname !== next.pathname,
@@ -729,13 +798,12 @@ function StreamingGuardDrawer(props: {
 						<p>
 							Enabled inspects Chat Completions, Responses, Messages and Gemini GenerateContent
 							incrementally when the effective response policy contains only messages guards using
-							built-in SSN, Canadian SIN, credit-card, email or phone rules. Mask, Reject and Audit
-							can be combined in configured order across guards. Mask applies built-in rules in
-							their configured order; each later rule or guard inspects the preceding transformed
-							text. Safe text is released while unresolved candidates remain held. Reject and Audit
-							without Mask also cover simple reasoning fields. In Chat Completions, Mask supports
-							content and refusal; nonempty reasoning is rejected. Tools and copied Chat output
-							fields are not covered.
+							compiled-in recognizer rules. Mask, Reject and Audit can be combined in configured
+							order across guards. Mask applies built-in rules in their configured order; each later
+							rule or guard inspects the preceding transformed text. Safe text is released while
+							unresolved candidates remain held. Reject and Audit without Mask also cover simple
+							reasoning fields. In Chat Completions, Mask supports content and refusal; nonempty
+							reasoning is rejected. Tools and copied Chat output fields are not covered.
 						</p>
 						<p>
 							Responses inspection covers output text, refusal and supported reasoning/summary
@@ -818,6 +886,7 @@ function StreamingGuardDrawer(props: {
 }
 
 function GuardDrawer(props: {
+	catalogue: RecognizerMetadata[] | undefined;
 	phase: GuardPhase;
 	index: number | null;
 	policy: LlmGuardrail;
@@ -856,14 +925,16 @@ function GuardDrawer(props: {
 	});
 	function validate() {
 		if (!draft) return false;
-		const message = validateGuard(draft) ?? streamingPolicyError(next, props.config);
+		const message =
+			validateGuard(draft, props.catalogue) ??
+			streamingPolicyError(next, props.config, props.catalogue);
 		setError(message);
 		if (message) setStep(1);
 		return !message;
 	}
 	function choose(kind: GuardKind) {
 		if (draft && draft.kind !== 'unsupported') drafts.current[draft.kind] = draft;
-		setDraft(drafts.current[kind] ?? emptyGuardDraft(kind));
+		setDraft(drafts.current[kind] ?? emptyGuardDraft(kind, props.catalogue ?? []));
 		setStep(1);
 		setError(null);
 	}
@@ -912,7 +983,7 @@ function GuardDrawer(props: {
 									const guard = parseGuard(item);
 									return {
 										value: i + 1,
-										label: `${i + 2}. After ${guardKindLabel(guard.kind)} · ${guardSummary(guard)}`
+										label: `${i + 2}. After ${guardKindLabel(guard.kind)} · ${guardSummary(guard, props.catalogue ?? [])}`
 									};
 								})
 							]}
@@ -930,7 +1001,7 @@ function GuardDrawer(props: {
 						setStep(raw ? 1 : 0);
 						setError(null);
 					},
-					empty: buildGuard(emptyGuardDraft())
+					empty: buildGuard(emptyGuardDraft('builtin', props.catalogue ?? []))
 				}}
 				footer={requestClose => (
 					<ConfigDiffSaveActions
@@ -972,6 +1043,7 @@ function GuardDrawer(props: {
 											validate,
 											content: (
 												<GuardFields
+													catalogue={props.catalogue ?? []}
 													key={draft.kind}
 													phase={phase}
 													help={help}
@@ -994,6 +1066,7 @@ function GuardDrawer(props: {
 }
 
 function GuardFields(props: {
+	catalogue: RecognizerMetadata[];
 	phase: GuardPhase;
 	help: SchemaHelp;
 	guard: SupportedGuardDraft;
@@ -1014,26 +1087,30 @@ function GuardFields(props: {
 					tooltip={help.field<RegexRules>('RegexRules', 'rules')}
 				>
 					<div className="method-grid">
-						{builtinOptions.map(({ label, value }) => {
-							const selected = guard.builtins.includes(value);
-							return (
-								<Button
-									shape="round"
-									type={selected ? 'primary' : 'default'}
-									aria-pressed={selected}
-									key={value}
-									onClick={() =>
-										patch({
-											builtins: selected
-												? guard.builtins.filter(item => item !== value)
-												: [...guard.builtins, value]
-										})
-									}
-								>
-									{label}
-								</Button>
-							);
-						})}
+						{recognizerOptions(props.catalogue, guard.builtins).map(
+							({ label, value, description, available }) => {
+								const selected = guard.builtins.includes(value);
+								return (
+									<Button
+										shape="round"
+										type={selected ? 'primary' : 'default'}
+										aria-pressed={selected}
+										danger={!available}
+										title={description || undefined}
+										key={value}
+										onClick={() =>
+											patch({
+												builtins: selected
+													? guard.builtins.filter(item => item !== value)
+													: [...guard.builtins, value]
+											})
+										}
+									>
+										{label}
+									</Button>
+								);
+							}
+						)}
 					</div>
 				</FieldGroup>
 			)}
@@ -1683,12 +1760,17 @@ function withRejection(guard: GuardDraftBase, value: Record<string, unknown>): G
 	}) as GuardObject;
 }
 
-function emptyGuardDraft(kind: GuardKind = 'builtin'): SupportedGuardDraft {
+function emptyGuardDraft(kind: GuardKind, catalogue: RecognizerMetadata[]): SupportedGuardDraft {
 	const base = { kind, rejectionStatus: '', rejectionBody: '' };
 	const remote = { ...base, failureMode: 'failClosed', action: 'reject' } as const;
 	switch (kind) {
 		case 'builtin':
-			return { ...base, kind, action: 'reject', builtins: ['email'] };
+			return {
+				...base,
+				kind,
+				action: 'reject',
+				builtins: catalogue.length ? [catalogue[0].id] : []
+			};
 		case 'regex':
 			return { ...base, kind, action: 'reject', patterns: [''] };
 		case 'webhook':
@@ -1720,8 +1802,12 @@ function emptyGuardDraft(kind: GuardKind = 'builtin'): SupportedGuardDraft {
 	}
 }
 
-function validateGuard(guard: GuardDraft) {
+function validateGuard(guard: GuardDraft, catalogue: RecognizerMetadata[] | undefined) {
 	if (guard.kind === 'unsupported') return null;
+	if (guard.kind === 'builtin') {
+		const unavailable = unavailableRecognizerError(guard.builtins, catalogue);
+		if (unavailable) return unavailable;
+	}
 	if (guard.kind === 'builtin' && guard.builtins.length === 0) {
 		return 'Each built-in detector guard needs at least one detector.';
 	}
@@ -1789,13 +1875,13 @@ function guardDrawerIndex(value: string | null, phase: GuardPhase, guardCount: n
 	return Number.isInteger(index) && index >= 0 && index < guardCount ? index : null;
 }
 
-function guardSummary(guard: GuardDraft) {
+function guardSummary(guard: GuardDraft, catalogue: RecognizerMetadata[]) {
 	switch (guard.kind) {
 		case 'unsupported':
 			return 'Edit in YAML';
 		case 'builtin':
 			return guard.builtins
-				.map(value => builtinOptions.find(item => item.value === value)?.label ?? value)
+				.map(value => catalogue.find(item => item.id === value)?.name ?? `${value} (unavailable)`)
 				.join(', ');
 		case 'regex':
 			return guard.patterns.join(' · ');
